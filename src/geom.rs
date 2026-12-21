@@ -219,16 +219,15 @@ impl Geometry {
         // Only vertices a triangle references are part of the surface.
         let used_vertices = used.iter().filter(|is_used| **is_used).count();
 
-        let volume: f64 = self
-            .indices
-            .chunks_exact(3)
-            .map(|triangle| {
-                let a = self.positions[triangle[0] as usize].as_dvec3();
-                let b = self.positions[triangle[1] as usize].as_dvec3();
-                let c = self.positions[triangle[2] as usize].as_dvec3();
-                a.dot(b.cross(c)) / 6.0
-            })
-            .sum();
+        let mut volume = 0.0;
+        let mut surface_area = 0.0;
+        for triangle in self.indices.chunks_exact(3) {
+            let a = self.positions[triangle[0] as usize].as_dvec3();
+            let b = self.positions[triangle[1] as usize].as_dvec3();
+            let c = self.positions[triangle[2] as usize].as_dvec3();
+            volume += a.dot(b.cross(c)) / 6.0;
+            surface_area += (b - a).cross(c - a).length() * 0.5;
+        }
 
         let (bbox_min, bbox_max) = self.bounds().unwrap_or_default();
 
@@ -247,6 +246,7 @@ impl Geometry {
             non_manifold_edges,
             shells,
             volume,
+            surface_area,
             bbox_min,
             bbox_max,
             genus,
@@ -266,6 +266,8 @@ pub struct Stats {
     pub shells: usize,
     /// Signed volume; the sum over shells, so overlapping shells count twice.
     pub volume: f64,
+    /// Total area of the triangles (Bob's `surface_area`).
+    pub surface_area: f64,
     pub bbox_min: Vec3,
     pub bbox_max: Vec3,
     /// Euler-characteristic genus when watertight and a single shell.
@@ -1453,6 +1455,25 @@ mod tests {
         let s = box_mesh(1.0, 1.0, 2.0, Some(0.5)).stats();
         assert!((s.bbox_min.z - 0.5).abs() < 1e-6);
         assert!((s.bbox_max.z - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stats_report_surface_area() {
+        // A 2 x 4 x 6 box: 2 * (8 + 12 + 24).
+        let s = box_mesh(2.0, 4.0, 6.0, None).stats();
+        assert!((s.surface_area - 88.0).abs() < 1e-4, "{}", s.surface_area);
+        // A faceted unit sphere is close to 4 pi.
+        let sphere = sphere_mesh(1.0, 32, None).stats();
+        let expected = 4.0 * std::f64::consts::PI;
+        assert!(
+            (sphere.surface_area - expected).abs() / expected < 0.05,
+            "sphere area {}",
+            sphere.surface_area
+        );
+        // Scaling by 2 scales the area by 4.
+        let mut g = box_mesh(1.0, 1.0, 1.0, None);
+        g.transform(Mat4::from_scale(Vec3::splat(2.0)));
+        assert!((g.stats().surface_area - 24.0).abs() < 1e-4, "{}", g.stats().surface_area);
     }
 
     #[test]

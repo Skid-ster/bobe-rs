@@ -978,6 +978,7 @@ fn part_json(part: &Part, full: bool) -> serde_json::Value {
     if full {
         map.insert("verts".into(), stats.vertices.into());
         map.insert("tris".into(), stats.triangles.into());
+        map.insert("surface_area".into(), stats.surface_area.into());
     }
     map.insert(
         "material".into(),
@@ -1142,6 +1143,21 @@ mod tests {
         assert!(run(&args).is_err());
         let args = ["inspect".to_string()];
         assert!(run(&args).is_err());
+    }
+
+    #[test]
+    fn surface_area_is_a_full_json_field() {
+        let part = Part {
+            name: Some("box".into()),
+            geometry: bobe_rs::geom::box_mesh(1.0, 1.0, 1.0, None),
+            material: Material::default(),
+            group: None,
+            shared: None,
+        };
+        // Bob writes it only with --full.
+        assert!(part_json(&part, false).get("surface_area").is_none());
+        let full = part_json(&part, true);
+        assert!((full["surface_area"].as_f64().unwrap() - 6.0).abs() < 1e-6, "{full}");
     }
 
     #[test]

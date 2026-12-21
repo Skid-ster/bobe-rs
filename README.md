@@ -259,10 +259,11 @@ that requires a picture output. `--json` prints one JSON line per run in Bob's s
 `{"script":..., "ok":true, "elapsed_ms":..., "parts": {"mug": {...}}, ...}`, where each part has
 Bob's fields - `faces`, `watertight`, `volume`, `bbox_min`, `bbox_max`, `components` (when not
 one), `genus` (when not 0), `boundary_edges`/`non_manifold_edges` (when not watertight) -
-plus `verts` and `tris`, and the `lights`, `warnings`, `written` and `render` summaries when
+plus `verts`, `tris` and `surface_area` (full only, as in Bob), and the `lights`, `warnings`,
+`written` and `render` summaries when
 there is something to report. `--full` implies `--json` and keeps every field, with exact
 numbers and `eval_ms`. bobeRS adds `script`, `set`, `units` and a `material` object;
-it has no `log`, `open_at`, `surface_area` or material-name data (see Known limits). `--quiet`/`-q` silences a run (files are still written; as in Bob it also silences
+it has no `log`, `open_at` or material-name data (see Known limits). `--quiet`/`-q` silences a run (files are still written; as in Bob it also silences
 `--json`).
 `--out-dir DIR` is Bob's batch: every script (and every `--variant` of it) runs and writes
 `DIR/<stem>.<ext>` (`DIR/<stem>_<k>.<ext>` for variant k), with one JSON line per run;
@@ -994,7 +995,7 @@ The project itself is MIT licensed.
 - CLI parity is partial. A `--variant` with `--out` keeps bobeRS's numbered
   outputs instead of Bob's batch error, and `inspect` reads OBJ and STL only
   (no GLB/3MF/STEP).
-  The JSON has no `log`, `open_at` (where a leak is), `surface_area` or material
+  The JSON has no `log`, `open_at` (where a leak is) or material
   name (`material` is a bobeRS object of colour/metallic/roughness), and its numbers are
   full-precision serde_json while Bob's compact form rounds to 4 significant digits
   (`--full` is exact in both).
@@ -1008,4 +1009,4 @@ The project itself is MIT licensed.
 3. **Animation, deeper**: IK, physics, smooth skin weights, and an MCP server so agents can
    drive Studio directly.
 4. **CLI parity, remaining**: the JSON fields the
-   base has no data for (`warnings`, `log`, `open_at`, `surface_area`, material names).
+   base has no data for (`log`, `open_at`, material names).
