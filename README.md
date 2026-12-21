@@ -22,9 +22,10 @@ y4m), with the geometry checks Bob-style tools report.
   with positional and named arguments, and `|` pipe chains.
 - Shapes: `box`, `cylinder` (alias `cyl`), `cone`, `sphere`, `icosphere`, `torus`, `tube`,
   `revolve`, `pipe` (hollow cylinder), `polygon` (regular prism), `extrude2d` (an outline
-  extruded between two z values) and `plane`, with Bob's defaults, `axis=x|y|z`, `z0=`,
+  extruded between two z values, with optional `holes=`), `sweep`, `loft`, `sheet`,
+  `text3d`, `gear`, `thread` and `plane`, with Bob's defaults, `axis=x|y|z`, `z0=`,
   `at=` and `rot=`. Sculta's shape names work too: `cube`, `uvsphere`, `lathe`, `ngon`,
-  `tube_cyl`, `prism`.
+  `tube_cyl`, `prism`, `text`, `helix`.
 - Operations: `move`, `rot`, `scale`, `add` (mesh concatenation), `union`, `cut`,
   `intersect` (true booleans, all taking `at=`), `join` (plain merge), `bevel` (and `fillet`,
   the same cut with a rounded default), `shell`/`solidify`, `offset`, `deform` (bend, twist,
@@ -120,7 +121,17 @@ shapes      box(w, d=w, h=d, z0=, at=, rot=)   centred in X/Y; z0= sets the bott
             revolve(profile, segs=)       profile = [(r, z), ...] counter-clockwise; also lathe
             pipe(ro=0.5, ri=0.4, h=1, segs=, axis=)   hollow cylinder, also tube_cyl
             polygon(n=6, r=0.5, h=1)       regular prism, also spelled ngon
-            extrude2d(pts, z0=0, z1=1)     extrude a 2D outline, also spelled prism
+            extrude2d(pts, z0=0, z1=1, holes=)  extrude a 2D outline, also spelled prism
+            sweep(profile, path, scale=, twist=, closed=)
+                                          sweep a 2D profile [(x,y),...] along a path
+            loft(sections, segs=, t=, align=, closed=, exact=)
+                                          (z, [(x, y), ...]) sections, or 3D rings
+            sheet(rows, t=0.02, wrap_u=false)  a thickened grid of (x,y,z) rows
+            text3d(text, size=0.5, depth=0.1)  block letters, also spelled text
+            gear(teeth, module=1, h=1, pressure_angle=20, bore=0)
+                                          involute spur gear
+            thread(r_minor, r_major=1.15*r_minor, pitch=0.3*r_minor, turns=4, segs=28)
+                                          screw thread, also spelled helix
             plane(sx=1, sy=sx, t=0.001)    thin slab
             every shape takes z0=, at=(x,y,z)|[points] and rot=(rx,ry,rz)
 
@@ -342,6 +353,12 @@ the added primitives have their own tests: `cube`/`uvsphere`/`lathe`/`ngon`/`tub
 `plane`, `chamfer`/`translate`/`rotate`/`material`/`subtract`/`instance`, and keyword aliases
 (`radius=`, `segments=`, `count=`), with `pipe`, `polygon` and `prism` also checked directly in
 `geom` (watertight, genus, volume; `prism` includes a concave L outline through ear clipping).
+The modelling primitives have their own tests: `sweep` (a mitred L path keeping its volume,
+a taper, a closed ring of genus 1), `thread` (watertight between its minor and major
+cylinders), `text3d` (glyph lookup and per-glyph extents), `sheet` thickening a grid (and a
+wrapped one into a tube), `loft` between z sections and 3D rings (a cone from a tip),
+`gear` (between its root and tip cylinders, a bore making it genus 1, Sculta's validation)
+and `extrude2d` holes through the evaluator.
 Bevel has its own
 tests: chamfered and rounded boxes (watertight, genus 0, volume shrinks), a top-rim-only cut
 that leaves the bottom footprint, per-selector differences, a chamfered cylinder rim, a width
@@ -796,11 +813,12 @@ The project itself is MIT licensed.
   call, and a later part that reuses the name is not tagged.
 - `inst` copies share one GLB mesh through a node matrix; each copy is still a separate part
   in the checks and in OBJ (one object each).
-- No sweep, loft, sheet, gear, thread or text3d. `extrude2d`/`prism` takes a simple
-  outline without holes.
 - `deform` follows Sculta's five modes, but its shading is angle-based (35 degrees) rather
   than Bob's per-face normals, and `offset` welds through the plane solve without Bob's
   separate report of folded faces.
+- `sweep`, `loft`, `sheet`, `text3d`, `gear` and `thread` follow Sculta's parameters and
+  checks, but they are shaded at an angle (35 degrees) rather than Bob's exact per-face
+  normals, and `thread` caps its ends flat instead of Sculta's exact cap faces.
 - `smooth()`/`flat()` are applied to vertex normals: `flat()` splits vertices per face (so
   counts grow), and `smooth(angle)` averages normals at shared positions within the angle.
 - Error positions use Bob's 1-based line and byte column, but render as `line:column:` rather
@@ -819,10 +837,9 @@ The project itself is MIT licensed.
 
 1. **Materials**: full PBR options (transmission, ior, clearcoat, sheen, textures),
    per-part material warnings on `add`, and sRGB tuple/hex parity everywhere.
-2. **More modelling**: sweep, loft, sheet, gear, thread, text3d, and `extrude2d` holes.
-3. **Renderer depth**: MIS and emissive-mesh light sampling, textures and HDRI,
+2. **Renderer depth**: MIS and emissive-mesh light sampling, textures and HDRI,
    depth of field, glass, bloom and lens effects, and Bob's physical sky.
-4. **Animation, deeper**: R15 joint data from real avatar descriptions, IK, physics,
+3. **Animation, deeper**: R15 joint data from real avatar descriptions, IK, physics,
    `CurveAnimation`, face tracks, an MCP server so agents can drive Studio directly, and
    armature/skin export in the GLB.
-5. **CLI parity**: batch `--out-dir`, `--ext`, `--json` field-for-field parity with Bob.
+4. **CLI parity**: batch `--out-dir`, `--ext`, `--json` field-for-field parity with Bob.

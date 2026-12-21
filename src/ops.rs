@@ -975,6 +975,376 @@ pub fn deform_curve(
     Ok(deformed_geometry(out, out_triangles))
 }
 
+// ---------------------------------------------------------------------------
+// More modelling: sheet, loft, gear
+// ---------------------------------------------------------------------------
+
+/// Assemble polygon faces into a shaded solid, orienting it outward.
+fn solid_from_faces(positions: &[Vec3], faces: &[Vec<u32>]) -> Geometry {
+    let mut g = Geometry::new();
+    let mut volume = 0.0f64;
+    for f in faces {
+        if f.len() < 3 {
+            continue;
+        }
+        let normal = face_normal(positions, f);
+        for i in 1..f.len() - 1 {
+            let (a, b, c) = (
+                positions[f[0] as usize],
+                positions[f[i] as usize],
+                positions[f[i + 1] as usize],
+            );
+            volume += a.as_dvec3().dot(b.as_dvec3().cross(c.as_dvec3())) / 6.0;
+            let base = g.positions.len() as u32;
+            g.positions.extend_from_slice(&[a, b, c]);
+            g.normals.extend_from_slice(&[normal, normal, normal]);
+            g.indices.extend_from_slice(&[base, base + 1, base + 2]);
+        }
+    }
+    if volume < 0.0 {
+        for triangle in g.indices.chunks_exact_mut(3) {
+            triangle.swap(1, 2);
+        }
+        for normal in &mut g.normals {
+            *normal = -*normal;
+        }
+    }
+    g.smooth_normals(35.0);
+    g
+}
+
+/// Vertex of grid point (r, c) in `thicken_grid`: its front, or its back.
+fn gid(cols: usize, r: usize, c: usize, back: usize) -> u32 {
+    ((r * cols + c) * 2 + back) as u32
+}
+
+/// The (unnormalised) normal of quad (r, c) of a grid: from point (r, c) to
+/// (r + 1, c + 1), the last column wrapping round; zero when there is no such
+/// quad.
+fn quad_normal(g: &[Vec<Vec3>], r: usize, c: usize, nu: usize) -> Vec3 {
+    if r >= g.len().saturating_sub(1) || c >= nu {
+        return Vec3::ZERO;
+    }
+    let (a, b) = (&g[r], &g[r + 1]);
+    let cn = (c + 1) % a.len();
+    let p0 = a[c];
+    let p2 = b[cn] - p0;
+    (a[cn] - p0).cross(p2) + p2.cross(b[c] - p0)
+}
+
+/// Thicken a grid of points (rows of one length) into a solid: each point
+/// moves `front` along its normal for the front and `back` against it for the
+/// back, and rims join the two round the edge. `wrap` joins each row's last
+/// point to its first (Sculta's `sheet`, and its `loft` with a wall).
+pub fn thicken_grid(grid: &[Vec<Vec3>], front: f32, back: f32, wrap: bool) -> Geometry {
+    let rows = grid.len();
+    let cols = grid.first().map_or(0, |r| r.len());
+    if rows < 2 || cols < 2 || (wrap && cols < 3) || grid.iter().any(|r| r.len() != cols) {
+        return Geometry::new();
+    }
+    // Each point's normal: the sum of its quads' normals.
+    let nu = if wrap { cols } else { cols - 1 };
+    let mut normals: Vec<Vec3> = Vec::with_capacity(rows * cols);
+    let mut any = Vec3::ZERO;
+    for r in 0..rows {
+        for c in 0..cols {
+            let cm = if c > 0 {
+                c - 1
+            } else if wrap {
+                cols - 1
+            } else {
+                cols
+            };
+            let n = quad_normal(grid, r, c, nu)
+                + quad_normal(grid, r, cm, nu)
+                + quad_normal(grid, r.wrapping_sub(1), c, nu)
+                + quad_normal(grid, r.wrapping_sub(1), cm, nu);
+            if any.length() == 0.0 && n.length() > 1e-12 {
+                any = n;
+            }
+            normals.push(n);
+        }
+    }
+    let mut positions: Vec<Vec3> = Vec::with_capacity(rows * cols * 2);
+    for (r, row) in grid.iter().enumerate() {
+        for (c, p) in row.iter().enumerate() {
+            let n = normals[r * cols + c];
+            let n = if n.length() > 1e-12 { n } else { any }.normalize_or_zero();
+            positions.push(*p + n * front);
+            positions.push(*p - n * back);
+        }
+    }
+    let l = rows - 1;
+    let mut faces: Vec<Vec<u32>> = Vec::new();
+    for c in 0..nu {
+        let cn = (c + 1) % cols;
+        for r in 0..l {
+            faces.push(vec![
+                gid(cols, r, c, 0),
+                gid(cols, r, cn, 0),
+                gid(cols, r + 1, cn, 0),
+                gid(cols, r + 1, c, 0),
+            ]);
+            faces.push(vec![
+                gid(cols, r, c, 1),
+                gid(cols, r + 1, c, 1),
+                gid(cols, r + 1, cn, 1),
+                gid(cols, r, cn, 1),
+            ]);
+        }
+        faces.push(vec![
+            gid(cols, 0, c, 0),
+            gid(cols, 0, c, 1),
+            gid(cols, 0, cn, 1),
+            gid(cols, 0, cn, 0),
+        ]);
+        faces.push(vec![
+            gid(cols, l, c, 0),
+            gid(cols, l, cn, 0),
+            gid(cols, l, cn, 1),
+            gid(cols, l, c, 1),
+        ]);
+    }
+    if !wrap {
+        for r in 0..l {
+            faces.push(vec![
+                gid(cols, r, 0, 0),
+                gid(cols, r + 1, 0, 0),
+                gid(cols, r + 1, 0, 1),
+                gid(cols, r, 0, 1),
+            ]);
+            faces.push(vec![
+                gid(cols, r, nu, 0),
+                gid(cols, r, nu, 1),
+                gid(cols, r + 1, nu, 1),
+                gid(cols, r + 1, nu, 0),
+            ]);
+        }
+    }
+    solid_from_faces(&positions, &faces)
+}
+
+/// A loft section as Sculta takes it: counter-clockwise (keeping the first
+/// point) and with points added along its longest edges up to `n`, so its
+/// corners stay.
+fn loft_ring(p: &[(f64, f64)], n: usize) -> Vec<Vec3> {
+    let m = p.len();
+    let mut a2 = 0.0;
+    for i in 0..m {
+        let (x0, y0) = p[i];
+        let (x1, y1) = p[(i + 1) % m];
+        a2 += x0 * y1 - x1 * y0;
+    }
+    let mut q: Vec<Vec3> = Vec::with_capacity(m);
+    for i in 0..m {
+        let (x, y) = p[if a2 < 0.0 { (m - i) % m } else { i }];
+        q.push(Vec3::new(x as f32, y as f32, 0.0));
+    }
+    let mut cnt = vec![1usize; m];
+    let mut extra = m;
+    while extra < n {
+        let mut best = 0;
+        let mut step = -1.0f32;
+        for i in 0..m {
+            let s = q[(i + 1) % m].distance(q[i]) / cnt[i] as f32;
+            if s > step {
+                step = s;
+                best = i;
+            }
+        }
+        cnt[best] += 1;
+        extra += 1;
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..m {
+        let count = cnt[i];
+        for k in 0..count {
+            out.push(q[i].lerp(q[(i + 1) % m], k as f32 / count as f32));
+        }
+    }
+    out
+}
+
+/// `cur` turned round (its start moved) to lie closest to `prev`, both about
+/// their centres.
+fn align_ring(prev: &[Vec3], cur: &[Vec3]) -> Vec<Vec3> {
+    let n = prev.len();
+    let mut pc = Vec3::ZERO;
+    let mut cc = Vec3::ZERO;
+    for i in 0..n {
+        pc += prev[i];
+        cc += cur[i];
+    }
+    let (pc, cc) = (pc / n as f32, cc / n as f32);
+    let mut best = 0;
+    let mut best_cost = f32::MAX;
+    for s in 0..n {
+        let mut cost = 0.0f32;
+        let mut i = 0;
+        while i < n && cost < best_cost {
+            cost += (cur[(i + s) % n] - cc - (prev[i] - pc)).length_squared();
+            i += 1;
+        }
+        if cost < best_cost - 1e-12 {
+            best_cost = cost;
+            best = s;
+        }
+    }
+    (0..n).map(|i| cur[(i + best) % n]).collect()
+}
+
+/// Sculta's loft: sections (z, profile) in rising z, each with `n` points or
+/// more (shorter ones gain points along their edges), turned to line up with
+/// the one below when `align`, joined with flat caps or as an open wall `t`
+/// thick.
+pub fn loft_z(sections: &[(f64, Vec<(f64, f64)>)], n: usize, t: f64, align: bool) -> Geometry {
+    let mut rings: Vec<Vec<Vec3>> = Vec::new();
+    for (z, p) in sections {
+        if p.len() < 3 {
+            return Geometry::new();
+        }
+        let mut r = loft_ring(p, n);
+        if align {
+            if let Some(previous) = rings.last() {
+                r = align_ring(previous, &r);
+            }
+        }
+        for q in &mut r {
+            q.z = *z as f32;
+        }
+        rings.push(r);
+    }
+    if t > 1e-9 {
+        thicken_grid(&rings, 0.0, t as f32, true)
+    } else {
+        crate::geom::skin_rings(&rings, false)
+    }
+}
+
+/// Loft between ring sections of 3D points: a section of one point is a tip,
+/// repeated to the others' length, then the rings are skinned.
+pub fn loft_sections(sections: &[Vec<Vec3>], closed: bool) -> Geometry {
+    let k = sections.iter().map(|s| s.len()).max().unwrap_or(0);
+    let mut rings: Vec<Vec<Vec3>> = Vec::with_capacity(sections.len());
+    for s in sections {
+        let mut s = s.clone();
+        if s.len() == 1 {
+            while s.len() < k {
+                s.push(s[0]);
+            }
+        }
+        rings.push(s);
+    }
+    crate::geom::skin_rings(&rings, closed)
+}
+
+/// Half the angle one tooth of an involute gear spans at radius `r`:
+/// `pitch_half` less the involute function at `r`. Inside the base circle the
+/// flank runs radially, so the angle stays `pitch_half`.
+fn tooth_half_angle(pitch_half: f64, rb: f64, r: f64) -> f64 {
+    if r <= rb {
+        return pitch_half;
+    }
+    let phi = (rb / r).clamp(-1.0, 1.0).acos();
+    pitch_half - (phi.tan() - phi)
+}
+
+/// An involute spur gear with standard full-depth teeth (addendum `module`,
+/// dedendum 1.25 `module`) and 0.04 `module` of backlash, centred on z = 0
+/// with tooth 0 on +x. `bore` cuts a 32-sided round hole through the middle.
+pub fn gear(
+    teeth: f64,
+    module: f64,
+    h: f64,
+    pressure_angle: f64,
+    bore: f64,
+) -> Result<Geometry, String> {
+    if !(teeth >= 4.0 && teeth <= 200.0) || teeth != teeth.floor() {
+        return Err(format!("gear: teeth must be a whole number from 4 to 200, not {teeth}"));
+    }
+    if !(module > 0.0) || !module.is_finite() {
+        return Err("gear: module must be a positive number".into());
+    }
+    if !(h > 0.0) || !h.is_finite() {
+        return Err("gear: h must be a positive number".into());
+    }
+    if !(5.0..=45.0).contains(&pressure_angle) {
+        return Err("gear: pressure_angle must be from 5 to 45 degrees".into());
+    }
+    let z = teeth;
+    let rp = module * z * 0.5;
+    let ra = rp + module;
+    // At least 0.75 module, since teeth >= 4.
+    let rf = rp - module * 1.25;
+    let alpha = pressure_angle.to_radians();
+    let rb = rp * alpha.cos();
+    if !(bore >= 0.0) || !(bore < rf) {
+        return Err(format!("gear: bore must be from 0 to below the root radius {rf:.4}"));
+    }
+    let half_pitch = std::f64::consts::PI / z;
+    // Each flank gives up half of the backlash at the pitch circle.
+    let pitch_half = half_pitch * 0.5 - module * 0.02 / rp + (alpha.tan() - alpha);
+    // The tooth is never thinner than `thin` nor wider than 0.9 of its pitch.
+    let thin = half_pitch * 0.05;
+    let wide = half_pitch * 0.9;
+    let low = rb.max(rf);
+    let mut tip = ra;
+    if tooth_half_angle(pitch_half, rb, ra) < thin {
+        let (mut lo, mut hi) = (low, ra);
+        for _ in 0..40 {
+            let mid = (lo + hi) * 0.5;
+            if tooth_half_angle(pitch_half, rb, mid) < thin {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        tip = lo;
+    }
+    let n = z as usize;
+    // Points along each flank, from the root (or base circle) to the tip.
+    let nf: usize = if n <= 64 { 4 } else { 3 };
+    let mut flank: Vec<(f64, f64)> = Vec::with_capacity(nf);
+    for j in 0..nf {
+        let r = low + (tip - low) * j as f64 / (nf - 1) as f64;
+        flank.push((r, tooth_half_angle(pitch_half, rb, r).clamp(thin, wide)));
+    }
+    let root_step = rf < rb;
+    let root_half = flank[0].1;
+    let polar = |r: f64, t: f64| (r * t.cos(), r * t.sin());
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    for k in 0..n {
+        let c = std::f64::consts::TAU * k as f64 / z;
+        pts.push(polar(rf, c - half_pitch));
+        if root_step {
+            pts.push(polar(rf, c - root_half));
+        }
+        for p in &flank {
+            pts.push(polar(p.0, c - p.1));
+        }
+        pts.push(polar(tip, c));
+        for j in (0..nf).rev() {
+            let p = flank[j];
+            pts.push(polar(p.0, c + p.1));
+        }
+        if root_step {
+            pts.push(polar(rf, c + root_half));
+        }
+    }
+    let g = crate::geom::prism_mesh(&pts, -h * 0.5, h * 0.5);
+    if bore > 0.0 {
+        let circle: Vec<(f64, f64)> = (0..32)
+            .map(|i| {
+                let a = std::f64::consts::TAU * i as f64 / 32.0;
+                (bore * a.cos(), bore * a.sin())
+            })
+            .collect();
+        let hole = crate::geom::prism_mesh(&circle, -h, h);
+        return boolean::boolean(&g, &hole, BoolOp::Cut).map_err(|error| format!("gear: {error}"));
+    }
+    Ok(g)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1256,6 +1626,84 @@ mod tests {
         assert!(s.bbox_max.x > 0.9, "{s:?}");
         // A degenerate path is refused.
         assert!(deform_curve(&bar, &[Vec3::ZERO, Vec3::ZERO], 2, 0).is_err());
+    }
+
+    #[test]
+    fn sheet_thickens_a_grid() {
+        let grid = vec![
+            vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)],
+            vec![Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 0.0)],
+        ];
+        let g = thicken_grid(&grid, 0.025, 0.025, false);
+        let s = stats(&g);
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.genus, Some(0));
+        assert!((s.volume - 0.05).abs() < 1e-4, "volume {}", s.volume);
+        // A wrapped row is an open tube: a through-hole.
+        let wrapped = vec![
+            vec![Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(-1.0, 0.0, 0.0)],
+            vec![Vec3::new(1.0, 0.0, 1.0), Vec3::new(0.0, 1.0, 1.0), Vec3::new(-1.0, 0.0, 1.0)],
+        ];
+        let s = stats(&thicken_grid(&wrapped, 0.05, 0.05, true));
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.genus, Some(1));
+        // Fewer than two rows makes nothing.
+        assert!(thicken_grid(&grid[0..1], 0.1, 0.1, false).triangle_count() == 0);
+    }
+
+    #[test]
+    fn loft_between_sections() {
+        // Two squares, 1 wide at z=0 and 0.5 at z=1: a frustum.
+        let sections = vec![
+            (0.0, vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]),
+            (1.0, vec![(0.0, 0.0), (0.5, 0.0), (0.5, 0.5), (0.0, 0.5)]),
+        ];
+        let s = stats(&loft_z(&sections, 16, 0.0, true));
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.genus, Some(0));
+        assert!((s.volume - (1.0 + 0.5 + 0.25) / 3.0).abs() < 1e-3, "volume {}", s.volume);
+        // With a wall thickness it is still a closed solid, with more material.
+        let wall = stats(&loft_z(&sections, 16, 0.05, true));
+        assert!(wall.watertight(), "{wall:?}");
+        // Ring sections of 3D points: a triangle up to a tip is a cone.
+        let cone = loft_sections(
+            &[
+                vec![Vec3::new(-1.0, -1.0, 0.0), Vec3::new(1.0, -1.0, 0.0), Vec3::new(0.0, 1.0, 0.0)],
+                vec![Vec3::new(0.0, 0.0, 1.0)],
+            ],
+            false,
+        );
+        let s = stats(&cone);
+        assert!(s.watertight(), "{s:?}");
+        let base = 2.0;
+        assert!((s.volume - base / 3.0).abs() < 0.05, "volume {}", s.volume);
+    }
+
+    #[test]
+    fn gear_has_teeth_and_an_optional_bore() {
+        let g = gear(12.0, 0.1, 0.2, 20.0, 0.0).unwrap();
+        let s = stats(&g);
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.shells, 1);
+        assert_eq!(s.genus, Some(0));
+        // Between the root cylinder and the tip cylinder.
+        let root = std::f64::consts::PI * 0.475 * 0.475 * 0.2;
+        let tip = std::f64::consts::PI * 0.7 * 0.7 * 0.2;
+        assert!(s.volume > root && s.volume < tip, "volume {} not in {root}..{tip}", s.volume);
+        assert!((s.bbox_max.x - 0.7).abs() < 1e-3, "{s:?}");
+
+        let bored = gear(12.0, 0.1, 0.2, 20.0, 0.2).unwrap();
+        let b = stats(&bored);
+        assert!(b.watertight(), "{b:?}");
+        assert_eq!(b.genus, Some(1), "{b:?}");
+        assert!(b.volume < s.volume);
+
+        // Validation follows Sculta's.
+        assert!(gear(3.0, 0.1, 0.2, 20.0, 0.0).unwrap_err().contains("4 to 200"));
+        assert!(gear(12.5, 0.1, 0.2, 20.0, 0.0).unwrap_err().contains("whole number"));
+        assert!(gear(12.0, 0.0, 0.2, 20.0, 0.0).unwrap_err().contains("module"));
+        assert!(gear(12.0, 0.1, 0.2, 90.0, 0.0).unwrap_err().contains("pressure_angle"));
+        assert!(gear(12.0, 0.1, 0.2, 20.0, 10.0).unwrap_err().contains("bore"));
     }
 
     #[test]

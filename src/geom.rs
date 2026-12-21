@@ -1062,6 +1062,374 @@ pub fn revolve_mesh(profile: &[(f64, f64)], segs: usize) -> Geometry {
     g
 }
 
+/// The value at fraction `f` (0..1) of values spread evenly from start to end,
+/// linearly between them.
+fn spread(values: &[f64], f: f64) -> f64 {
+    let n = values.len();
+    if n < 2 {
+        return if n == 1 { values[0] } else { 1.0 };
+    }
+    let x = f.clamp(0.0, 1.0) * (n - 1) as f64;
+    let i = (x as usize).min(n - 2);
+    let a = values[i];
+    a + (values[i + 1] - a) * (x - i as f64)
+}
+
+/// A vector perpendicular to n.
+fn perpendicular_to(n: Vec3) -> Vec3 {
+    if n.x.abs() < 0.9 {
+        n.cross(Vec3::X).normalize_or_zero()
+    } else {
+        n.cross(Vec3::Y).normalize_or_zero()
+    }
+}
+
+/// Turn v by the rotation that takes direction a to b (unchanged when parallel).
+pub(crate) fn turn(v: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+    let axis = a.cross(b);
+    let s = axis.length();
+    if s <= 1e-9 {
+        return v;
+    }
+    let k = axis / s;
+    let g = s.atan2(a.dot(b).clamp(-1.0, 1.0));
+    (v * g.cos() + k.cross(v) * g.sin() + k * (k.dot(v) * (1.0 - g.cos()))).normalize_or_zero()
+}
+
+/// Push a triangle with its face normal.
+fn push_flat_triangle(g: &mut Geometry, a: Vec3, b: Vec3, c: Vec3) {
+    let normal = (b - a).cross(c - a).normalize_or_zero();
+    let base = g.positions.len() as u32;
+    g.positions.extend_from_slice(&[a, b, c]);
+    g.normals.extend_from_slice(&[normal, normal, normal]);
+    g.indices.extend_from_slice(&[base, base + 1, base + 2]);
+}
+
+/// Push a polygon with its Newell normal as triangles, collapsing repeated
+/// positions (a tip ring repeats its point) and triangulating properly so
+/// collinear boundary points never leave a hole.
+fn push_polygon(g: &mut Geometry, points: &[Vec3]) {
+    let mut ring: Vec<Vec3> = Vec::with_capacity(points.len());
+    for &p in points {
+        if ring.last().is_none_or(|last| last.distance_squared(p) > 1e-20) {
+            ring.push(p);
+        }
+    }
+    while ring.len() > 1 && ring[0].distance_squared(*ring.last().unwrap()) <= 1e-20 {
+        ring.pop();
+    }
+    if ring.len() < 3 {
+        return;
+    }
+    let mut normal = Vec3::ZERO;
+    for i in 0..ring.len() {
+        let a = ring[i];
+        let b = ring[(i + 1) % ring.len()];
+        normal.x += (a.y - b.y) * (a.z + b.z);
+        normal.y += (a.z - b.z) * (a.x + b.x);
+        normal.z += (a.x - b.x) * (a.y + b.y);
+    }
+    let normal = normal.normalize_or_zero();
+    let mut triangles: Vec<[usize; 3]> = Vec::new();
+    if ring.len() == 3 {
+        triangles.push([0, 1, 2]);
+    } else {
+        // Project to the polygon's plane and ear clip.
+        let u = perpendicular_to(normal);
+        let v = normal.cross(u);
+        let mut flat: Vec<(f64, f64)> =
+            ring.iter().map(|p| (p.dot(u) as f64, p.dot(v) as f64)).collect();
+        let area: f64 = (0..flat.len())
+            .map(|i| flat[i].0 * flat[(i + 1) % flat.len()].1 - flat[(i + 1) % flat.len()].0 * flat[i].1)
+            .sum();
+        if area < 0.0 {
+            for p in &mut flat {
+                p.0 = -p.0;
+            }
+        }
+        let clipped = triangulate_polygon(&flat);
+        let expected_area = area.abs() * 0.5;
+        let clipped_area: f64 = clipped
+            .iter()
+            .map(|[a, b, c]| {
+                ((flat[*b].0 - flat[*a].0) * (flat[*c].1 - flat[*a].1)
+                    - (flat[*b].1 - flat[*a].1) * (flat[*c].0 - flat[*a].0))
+                    .abs()
+                    * 0.5
+            })
+            .sum();
+        if clipped.len() == ring.len() - 2 && (clipped_area - expected_area).abs() <= 1e-9 * expected_area.max(1.0) {
+            triangles = clipped;
+        } else {
+            // A fan keeps the surface closed even where it is degenerate.
+            for i in 1..ring.len() - 1 {
+                triangles.push([0, i, i + 1]);
+            }
+        }
+    }
+    for [a, b, c] in triangles {
+        let base = g.positions.len() as u32;
+        g.positions.extend_from_slice(&[ring[a], ring[b], ring[c]]);
+        g.normals.extend_from_slice(&[normal, normal, normal]);
+        g.indices.extend_from_slice(&[base, base + 1, base + 2]);
+    }
+}
+
+/// Join rings of equal length into a tube: quads between neighbours and flat
+/// caps at the ends, or the last ring joined back to the first when `closed`.
+/// The result is shaded at 35 degrees (Bob's `mesh::skin`, shaded).
+pub(crate) fn skin_rings(rings: &[Vec<Vec3>], closed: bool) -> Geometry {
+    let n = rings.len();
+    let k = rings.first().map_or(0, |r| r.len());
+    if n < 2 || k < 3 || rings.iter().any(|r| r.len() != k) {
+        return Geometry::new();
+    }
+    let mut g = Geometry::new();
+    let spans = if closed { n } else { n - 1 };
+    for i in 0..spans {
+        let a = &rings[i];
+        let b = &rings[(i + 1) % n];
+        for j in 0..k {
+            let jn = (j + 1) % k;
+            push_polygon(&mut g, &[a[j], a[jn], b[jn], b[j]]);
+        }
+    }
+    if !closed {
+        for (ring, start) in [(rings[0].as_slice(), true), (rings[n - 1].as_slice(), false)] {
+            let mut cap: Vec<Vec3> = ring.to_vec();
+            if start {
+                cap.reverse();
+            }
+            push_polygon(&mut g, &cap);
+        }
+    }
+    // Orient outward, then shade.
+    if signed_volume(&g) < 0.0 {
+        for triangle in g.indices.chunks_exact_mut(3) {
+            triangle.swap(1, 2);
+        }
+        for normal in &mut g.normals {
+            *normal = -*normal;
+        }
+    }
+    g.smooth_normals(35.0);
+    g
+}
+
+/// Signed volume of a closed triangle mesh.
+pub(crate) fn signed_volume(g: &Geometry) -> f64 {
+    g.indices
+        .chunks_exact(3)
+        .map(|triangle| {
+            let a = g.positions[triangle[0] as usize].as_dvec3();
+            let b = g.positions[triangle[1] as usize].as_dvec3();
+            let c = g.positions[triangle[2] as usize].as_dvec3();
+            a.dot(b.cross(c)) / 6.0
+        })
+        .sum()
+}
+
+/// Sweep a closed 2D profile along a polyline (Bob's `mesh::sweep`): the
+/// profile's x and y lie across the path, carried along by parallel transport.
+/// Ring i of n is scaled by `scales` (spread evenly) and twisted by `twist`
+/// degrees times i / (n - 1). `up` starts the frame as Sculta does: x along
+/// d x Z (d x X when the start is within about 26 degrees of vertical) and y
+/// along d x x, where d is the start direction.
+pub fn sweep_mesh(
+    path_in: &[Vec3],
+    profile: &[(f64, f64)],
+    scales: &[f64],
+    twist: f64,
+    closed: bool,
+    up: bool,
+) -> Geometry {
+    let mut size = 1.0f64;
+    for p in profile {
+        size = size.max(p.0.abs()).max(p.1.abs());
+    }
+    let tol = 1e-12 * size;
+    let mut path: Vec<Vec3> = Vec::with_capacity(path_in.len());
+    for p in path_in {
+        if path.last().is_none_or(|last| ((*p - *last).length() as f64) > tol) {
+            path.push(*p);
+        }
+    }
+    if closed && path.len() > 2 && ((path[0] - *path.last().unwrap()).length() as f64) <= tol {
+        path.pop();
+    }
+    let n = path.len();
+    if n < 2 || profile.len() < 3 {
+        return Geometry::new();
+    }
+    let d0 = (path[1] - path[0]).normalize_or_zero();
+    let sd = if closed { (path[1] - path[n - 1]).normalize_or_zero() } else { d0 };
+    let mut prev_u = if !up {
+        perpendicular_to(d0)
+    } else {
+        sd.cross(if sd.z.abs() < 0.9 { Vec3::Z } else { Vec3::X })
+            .normalize_or_zero()
+    };
+    let mut rings: Vec<Vec<Vec3>> = Vec::with_capacity(n);
+    let mut prev_t = d0;
+    for i in 0..n {
+        // Incoming and outgoing directions; an open path's ends have only one.
+        let has_in = closed || i > 0;
+        let has_out = closed || i + 1 < n;
+        let p = path[i];
+        let d_in = if has_in { (p - path[(i + n - 1) % n]).normalize_or_zero() } else { d0 };
+        let d_out = if has_out { (path[(i + 1) % n] - p).normalize_or_zero() } else { d_in };
+        let d_in = if has_in { d_in } else { d_out };
+        let bis = d_in + d_out;
+        let t = if bis.length() as f64 > 1e-9 { bis.normalize_or_zero() } else { d_in };
+        // Mitre a bend: the ring lies in the bisecting plane, stretched along
+        // the bend so the tube keeps its size on both sides. Very sharp bends
+        // are capped at 4x.
+        let c = (t.dot(d_in) as f64).max(0.25);
+        let bend = d_out - d_in;
+        let k = if bend.length() as f64 > 1e-9 { bend.normalize_or_zero() } else { Vec3::ZERO };
+        // Parallel transport of the frame: turned with the path, or projected.
+        let u = if up && i > 0 {
+            turn(prev_u, prev_t, t)
+        } else {
+            let proj = prev_u - t * prev_u.dot(t);
+            if i > 0 && proj.length() as f64 <= 1e-2 {
+                turn(prev_u, prev_t, t)
+            } else {
+                proj.normalize_or_zero()
+            }
+        };
+        prev_t = t;
+        let w = t.cross(u);
+        prev_u = u;
+        let f = i as f64 / (n - 1) as f64;
+        let s = spread(scales, f);
+        let ang = twist.to_radians() * f;
+        let mut ring = Vec::with_capacity(profile.len());
+        for pp in profile {
+            let (x, y) = if ang == 0.0 {
+                *pp
+            } else {
+                (pp.0 * ang.cos() - pp.1 * ang.sin(), pp.0 * ang.sin() + pp.1 * ang.cos())
+            };
+            let q = (u * (x as f32) + w * (y as f32)) * (s as f32);
+            let q = q + k * (q.dot(k) * (1.0 / (c as f32) - 1.0));
+            ring.push(p + q);
+        }
+        rings.push(ring);
+    }
+    skin_rings(&rings, closed)
+}
+
+/// A screw thread along Z from 0 to `height`, radius fading from `r0` between
+/// turns to `r1` on them (Bob's `mesh::make_thread`).
+pub fn thread_mesh(r0: f64, r1: f64, pitch: f64, height: f64, segs: usize, rings: usize) -> Geometry {
+    let segs = segs.max(3);
+    let rings = rings.max(1);
+    let mut g = Geometry::new();
+    let mut positions: Vec<Vec3> = Vec::with_capacity((rings + 1) * segs);
+    for i in 0..=rings {
+        let z = i as f64 / rings as f64 * height;
+        let fade = (z.min(height - z) / (pitch * 0.35)).clamp(0.0, 1.0);
+        for j in 0..segs {
+            let f = j as f64 / segs as f64;
+            let a = std::f64::consts::TAU * f;
+            let mut ph = z / pitch - f;
+            ph -= ph.floor();
+            let w = ((ph - 0.12).min(0.88 - ph) / 0.32).clamp(0.0, 1.0);
+            let r = r0 + (r1 - r0) * w * fade;
+            positions.push(Vec3::new((r * a.cos()) as f32, (r * a.sin()) as f32, z as f32));
+        }
+    }
+    let at = |i: usize, j: usize| positions[i * segs + j % segs];
+    for i in 0..rings {
+        for j in 0..segs {
+            let (p0, p1, p2, p3) = (
+                at(i, j),
+                at(i, j + 1),
+                at(i + 1, j + 1),
+                at(i + 1, j),
+            );
+            // Split along the shorter diagonal, as Sculta does.
+            if p0.distance_squared(p2) <= p1.distance_squared(p3) {
+                push_flat_triangle(&mut g, p0, p1, p2);
+                push_flat_triangle(&mut g, p0, p2, p3);
+            } else {
+                push_flat_triangle(&mut g, p1, p2, p3);
+                push_flat_triangle(&mut g, p1, p3, p0);
+            }
+        }
+    }
+    // Caps.
+    for (ring, z, sign) in [(0usize, 0.0f32, -1.0f32), (rings, height as f32, 1.0f32)] {
+        let center = Vec3::new(0.0, 0.0, z);
+        for j in 0..segs {
+            let a = at(ring, j);
+            let b = at(ring, j + 1);
+            if sign < 0.0 {
+                push_flat_triangle(&mut g, center, b, a);
+            } else {
+                push_flat_triangle(&mut g, center, a, b);
+            }
+        }
+    }
+    g.smooth_normals(35.0);
+    g
+}
+
+/// The characters of Sculta's 5x7 text font, and each one's 7 rows (top
+/// first), 5 bits a row (left in the high bit), stored as 48 + bits.
+pub const FONT_CHARS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._:";
+const FONT: &str = ">AAOAAANAANAAN?@@@@@?NAAAAANO@@N@@OO@@N@@@?@@GAA>AAAOAAAO44444O7222BB<ABDHDBA@@@@@@OAKEEAAAAIECAAA>AAAAA>NAAN@@@>AAAEB=NAANDBA?@@>11NO444444AAAAAA>AAAAA:4AAAEEKAAA:4:AAAA:4444O1248@O>ACEIA>4<4444>>A168@ON11>11NBBBO222O@N11A>>@NAAA>O124888>AA>AA>>AA?11>000O00000000<<000000O0440440";
+
+/// Where byte `b` (upper-cased) is in `FONT_CHARS`, or 99 for a byte not there.
+pub fn glyph(b: u8) -> usize {
+    let u = if b.is_ascii_lowercase() { b - 32 } else { b };
+    FONT_CHARS.as_bytes().iter().position(|x| *x == u).unwrap_or(99)
+}
+
+/// Sculta's text3d: each row run of a glyph a box, a cell (`size` / 7) high
+/// less a 4% gap, `depth` deep on z = 0, glyphs 6 cells apart, centred.
+pub fn text3d_mesh(text: &str, size: f64, depth: f64) -> Geometry {
+    let cell = size / 7.0;
+    let mut gx = (cell - text.len() as f64 * cell * 6.0) * 0.5;
+    let mut out = Geometry::new();
+    for ch in text.bytes() {
+        let k = glyph(ch);
+        for r in 0..7 {
+            if k >= 99 {
+                break;
+            }
+            let bits = FONT
+                .as_bytes()
+                .get(k * 7 + r)
+                .map(|b| *b as usize - 48)
+                .unwrap_or(0);
+            let mut c = 0usize;
+            while c < 5 {
+                let a = c;
+                while c < 5 && bits & (16usize >> c) != 0 {
+                    c += 1;
+                }
+                if c > a {
+                    let w = (c - a) as f64;
+                    let p = Vec3::new(
+                        (gx + (a as f64 + w * 0.5) * cell) as f32,
+                        ((3.0 - r as f64) * cell) as f32,
+                        (depth * 0.5) as f32,
+                    );
+                    let mut b = box_mesh(w * cell - cell * 0.04, cell * 0.96, depth, None);
+                    b.transform(Mat4::from_translation(p));
+                    out.append(&b);
+                } else {
+                    c += 1;
+                }
+            }
+        }
+        gx += cell * 6.0;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1368,6 +1736,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sweep_follows_a_path_with_a_mitre() {
+        // A square profile 0.2 x 0.2 along an L path of length 2: the mitred
+        // joint keeps the cross-section, so the volume is area x length.
+        let profile = [(-0.1, -0.1), (0.1, -0.1), (0.1, 0.1), (-0.1, 0.1)];
+        let path = [Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 1.0)];
+        let g = sweep_mesh(&path, &profile, &[1.0], 0.0, false, true);
+        let s = g.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.shells, 1);
+        assert_eq!(s.genus, Some(0));
+        assert!((s.volume - 0.08).abs() < 1e-4, "volume {}", s.volume);
+        // Tapering to half at the far end removes material.
+        let tapered = sweep_mesh(&path, &profile, &[1.0, 0.5], 0.0, false, true);
+        assert!(tapered.stats().watertight());
+        assert!(tapered.stats().volume < s.volume);
+        // A closed path is a ring: one through-hole.
+        let ring = [
+            Vec3::new(0.5, 0.0, 0.0),
+            Vec3::new(0.0, 0.5, 0.0),
+            Vec3::new(-0.5, 0.0, 0.0),
+            Vec3::new(0.0, -0.5, 0.0),
+        ];
+        let g = sweep_mesh(&ring, &profile, &[1.0], 0.0, true, true);
+        let s = g.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.genus, Some(1));
+        // Too few points makes nothing.
+        assert_eq!(sweep_mesh(&path, &[(0.0, 0.0), (1.0, 0.0)], &[1.0], 0.0, false, true).triangle_count(), 0);
+    }
+
+    #[test]
+    fn thread_is_a_watertight_screw() {
+        let g = thread_mesh(0.3, 0.345, 0.09, 0.27, 32, 24);
+        let s = g.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.shells, 1);
+        assert_eq!(s.genus, Some(0));
+        assert!((s.bbox_min.z - 0.0).abs() < 1e-5 && (s.bbox_max.z - 0.27).abs() < 1e-5, "{s:?}");
+        assert!(s.bbox_max.x <= 0.345 + 1e-4, "{s:?}");
+        // Between the minor and the major cylinder.
+        let low = std::f64::consts::PI * 0.3 * 0.3 * 0.27;
+        let high = std::f64::consts::PI * 0.345 * 0.345 * 0.27;
+        assert!(s.volume > low && s.volume < high, "volume {} not in {low}..{high}", s.volume);
+    }
+
+    #[test]
+    fn text3d_builds_one_box_per_row_run() {
+        assert!(glyph(b'A') < 99);
+        assert_eq!(glyph(b'a'), glyph(b'A'));
+        assert_eq!(glyph(b'!'), 99);
+        let g = text3d_mesh("B", 7.0, 0.1);
+        let s = g.stats();
+        assert!(s.watertight(), "{s:?}");
+        // 7 units tall (one cell per unit), 5 wide, 0.1 deep; runs are a cell
+        // wide less a 4% gap, so the extents stop half a gap short.
+        assert!((s.bbox_max.z - s.bbox_min.z - 0.1).abs() < 1e-5);
+        assert!((s.bbox_min.x + 2.48).abs() < 1e-2 && (s.bbox_max.x - 2.48).abs() < 1e-2, "{s:?}");
+        assert!((s.bbox_min.y + 3.48).abs() < 1e-2 && (s.bbox_max.y - 3.48).abs() < 1e-2, "{s:?}");
+        // A space adds no geometry; two letters are two sets of boxes.
+        let two = text3d_mesh("AB", 7.0, 0.1).stats();
+        assert!(two.watertight());
+        assert!(text3d_mesh(" ", 7.0, 0.1).triangle_count() == 0);
     }
 
     #[test]
