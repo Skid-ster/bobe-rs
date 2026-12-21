@@ -1021,7 +1021,9 @@ The project itself is MIT licensed.
   same way: the roughness map's luminance replaces the material roughness, and the bump map
   tilts the shading normal by its height gradient one texel apart, scaled by `bump=`. Bob
   samples all three triplanar in world space (bobeRS has UVs); as in Bob, a texture's alpha
-  channel is ignored - his images are RGB - and only `mat(alpha=)` makes a surface see-through.
+  channel is ignored - his images are RGB. Material alpha (`mat(alpha=)`) is carried but the
+  renderer has no alpha cutout/blend yet (Bob does), so only transmission makes a surface
+  see-through.
   The maps are renderer inputs: GLB still embeds only the colour map.
 - Procedural shaders (`part | shader("checker", color2=, scale=, bump=)` or `mat(shader=)`) are
   Bob's patterns, ported from his source: checker, noise, marble, wood, gradient, brick,
