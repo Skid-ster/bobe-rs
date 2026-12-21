@@ -223,8 +223,14 @@ cargo run -- spec
 ```
 
 `--out` writes the last part (as `bob --out` does); `--scene` writes every part, and
-`--out anim.json` writes the animation clip. `--json` prints
-the checks as JSON. `--set name=value` replaces the expression of the script's first top-level
+`--out anim.json` writes the animation clip. `--out` and `--render` may repeat, and a
+`.png`/`.gif`/`.y4m` `--out` is a render (`--render` is the same). `bobers render` is `eval`
+that requires a picture output. `--json` prints the checks as JSON, and `--quiet`/`-q`
+silences a run (files are still written; as in Bob it also silences `--json`).
+`--size` takes `WxH` or one number for a square. A script path of `-` reads stdin, `bobers
+spec TOPIC` prints one section of the spec, and `bobers version` prints the version.
+`--strict`/`--no-strict` are accepted, but bobeRS does not validate outlines strictly yet, so
+they change nothing. `--set name=value` replaces the expression of the script's first top-level
 `name = ...` and `--variant "a=1;b=2"` is one more run on top of `--set` (with `--out`,
 variant k goes to `<stem>_<k>.<ext>`, as in Bob's batch mode). Parts are every top-level
 statement that produces a mesh, so helper assignments count too - keep knobs as numbers and

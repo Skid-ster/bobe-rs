@@ -126,10 +126,13 @@ cli         bobers eval script.pipe                    build and print part chec
             bobers eval script.pipe --render frames.gif       the frames as a GIF (or .y4m)
             bobers eval script.pipe --frames 12 --fps 12      override render(frames=, fps=)
             bobers eval script.pipe --json             checks as JSON
+            bobers eval script.pipe --quiet            no output (files are still written)
+            bobers eval script.pipe --out out.png      a picture path is a render
             bobers eval script.pipe --set w=2          replace the script's top-level w
             bobers eval script.pipe --variant "a=1;b=2"  one more run per variant (out_0,
                                           out_1, ... with --out)
-            bobers spec                                this text
+            bobers render script.pipe --out out.png   eval that needs a picture output
+            bobers spec [topic]                        this text, or one section
 "##;
 
 fn main() -> ExitCode {
@@ -149,16 +152,18 @@ fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     };
     match command.as_str() {
-        "eval" => eval_command(&args[1..]),
+        "eval" => eval_command(&args[1..], false),
+        "render" => eval_command(&args[1..], true),
         "spec" => {
-            println!("{SPEC}");
+            let topic = args.get(1).map(String::as_str).unwrap_or("");
+            println!("{}", spec_text(topic)?);
             Ok(())
         }
         "help" | "-h" | "--help" => {
             print_help();
             Ok(())
         }
-        "-V" | "--version" => {
+        "version" | "-V" | "--version" => {
             println!("bobers {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
@@ -170,18 +175,21 @@ fn print_help() {
     println!("bobeRS {} - Bob's base, natively in Rust", env!("CARGO_PKG_VERSION"));
     println!();
     println!("usage:");
-    println!("  bobers eval <script.pipe> [--out model.obj|model.glb|anim.json] [--scene] [--json]");
-    println!("               [--render out.png|out.gif|out.y4m [--preview] [--size WxH] [--spp N]]");
-    println!("               [--denoise] [--frames N] [--fps F]");
+    println!("  bobers eval <script.pipe> [--out FILE]... [--render FILE]... [--scene] [--json]");
+    println!("               [--preview] [--size WxH|W] [--spp N] [--denoise]");
+    println!("               [--frames N] [--fps F] [--quiet]");
     println!("               [--set name=value]... [--variant \"a=1;b=2\"]...");
-    println!("  bobers spec     print the supported subset grammar");
-    println!("  bobers help     this text");
+    println!("  bobers render <script.pipe> --out out.png [options]");
+    println!("  bobers spec [topic]   print the supported subset grammar (or one section)");
+    println!("  bobers version        the version");
+    println!("  bobers help           this text");
 }
 
-fn eval_command(args: &[String]) -> Result<(), String> {
+fn eval_command(args: &[String], render_command: bool) -> Result<(), String> {
     let mut script: Option<String> = None;
-    let mut out: Option<String> = None;
-    let mut render_out: Option<String> = None;
+    let mut outs: Vec<String> = Vec::new();
+    let mut renders: Vec<String> = Vec::new();
+    let mut quiet = false;
     let mut preview = false;
     let mut size: Option<(usize, usize)> = None;
     let mut spp: Option<usize> = None;
@@ -198,12 +206,21 @@ fn eval_command(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "--out" | "-o" => {
                 i += 1;
-                out = Some(args.get(i).ok_or("`--out` needs a path")?.clone());
+                let value = args.get(i).ok_or("`--out` needs a path")?;
+                // As in Bob: a picture path is a render, anything else an export.
+                if is_render_path(value) {
+                    renders.push(value.clone());
+                } else {
+                    outs.push(value.clone());
+                }
             }
             "--render" | "-r" => {
                 i += 1;
-                render_out = Some(args.get(i).ok_or("`--render` needs a path")?.clone());
+                renders.push(args.get(i).ok_or("`--render` needs a path")?.clone());
             }
+            "--quiet" | "-q" => quiet = true,
+            // bobeRS has no strictness switch yet: outlines are not validated either way.
+            "--strict" | "--no-strict" => {}
             "--preview" => preview = true,
             "--denoise" => denoise = true,
             "--spp" => {
@@ -213,12 +230,7 @@ fn eval_command(args: &[String]) -> Result<(), String> {
             }
             "--size" => {
                 i += 1;
-                let value = args.get(i).ok_or("`--size` needs WxH")?;
-                let (w, h) = value
-                    .split_once(['x', 'X', ','])
-                    .ok_or_else(|| format!("`--size {value}` must be WxH"))?;
-                let parse = |s: &str| s.trim().parse::<usize>().map_err(|_| format!("`--size {value}` must be WxH"));
-                size = Some((parse(w)?, parse(h)?));
+                size = Some(parse_size(args.get(i).ok_or("`--size` needs WxH")?)?);
             }
             "--scene" => scene = true,
             "--json" => json_output = true,
@@ -249,7 +261,9 @@ fn eval_command(args: &[String]) -> Result<(), String> {
                     args.get(i).ok_or("`--variant` needs name=value[;name=value]")?.clone(),
                 );
             }
-            flag if flag.starts_with('-') => return Err(format!("unknown option `{flag}`")),
+            flag if flag.starts_with('-') && flag != "-" => {
+                return Err(format!("unknown option `{flag}`"))
+            }
             path => {
                 if script.replace(path.to_string()).is_some() {
                     return Err("the base build evaluates one script at a time".into());
@@ -260,10 +274,13 @@ fn eval_command(args: &[String]) -> Result<(), String> {
     }
 
     let script = script.ok_or("no script given: `bobers eval model.pipe`")?;
-    if preview && render_out.is_none() {
+    if render_command && renders.is_empty() {
+        return Err("render needs --out FILE.png".into());
+    }
+    if preview && renders.is_empty() {
         return Err("`--preview` needs `--render out.png`".into());
     }
-    let source = fs::read_to_string(&script).map_err(|e| format!("{script}: {e}"))?;
+    let source = read_script(&script)?;
     let tokens = lexer::tokenize(&source).map_err(|e| format!("{script}: {e}"))?;
     let program = parser::parse_program(&tokens).map_err(|e| format!("{script}: {e}"))?;
 
@@ -291,18 +308,20 @@ fn eval_command(args: &[String]) -> Result<(), String> {
         let output = eval::eval(&run_program).map_err(|e| format!("{script}: {e}"))?;
 
         if json_output {
-            let parts: Vec<serde_json::Value> =
-                output.parts.iter().enumerate().map(|(i, part)| part_json(part, i)).collect();
-            let mut value = serde_json::json!({
-                "script": script,
-                "units": output.units,
-                "parts": parts,
-            });
-            if multiple {
-                value["set"] = serde_json::Value::String(label.clone());
+            if !quiet {
+                let parts: Vec<serde_json::Value> =
+                    output.parts.iter().enumerate().map(|(i, part)| part_json(part, i)).collect();
+                let mut value = serde_json::json!({
+                    "script": script,
+                    "units": output.units,
+                    "parts": parts,
+                });
+                if multiple {
+                    value["set"] = serde_json::Value::String(label.clone());
+                }
+                println!("{value}");
             }
-            println!("{value}");
-        } else {
+        } else if !quiet {
             if multiple {
                 println!("-- set: {label}");
             }
@@ -314,7 +333,7 @@ fn eval_command(args: &[String]) -> Result<(), String> {
             }
         }
 
-        if let Some(out_path) = &out {
+        for out_path in &outs {
             let out_path = if multiple { run_path(out_path, k) } else { out_path.clone() };
             if let Some(parent) = Path::new(&out_path).parent() {
                 if !parent.as_os_str().is_empty() {
@@ -358,10 +377,12 @@ fn eval_command(args: &[String]) -> Result<(), String> {
                 }
                 _ => return Err(format!("`--out {out_path}` must end in .obj, .glb or .json")),
             }
-            println!("wrote {out_path}");
+            if !quiet {
+                println!("wrote {out_path}");
+            }
         }
 
-        if let Some(render_path) = &render_out {
+        for render_path in &renders {
             let path = if multiple { run_path(render_path, k) } else { render_path.clone() };
             let total_frames = frames_override.unwrap_or(output.scene.settings.frames).max(1);
             let fps = fps_override.unwrap_or(output.scene.settings.fps).max(1e-6);
@@ -397,20 +418,24 @@ fn eval_command(args: &[String]) -> Result<(), String> {
                         &mut image,
                         render::denoise::quality_for(preview),
                     )?;
-                    println!(
-                        "denoised on {} in {:.0} ms",
-                        device.name(),
-                        started.elapsed().as_secs_f64() * 1000.0
-                    );
+                    if !quiet {
+                        println!(
+                            "denoised on {} in {:.0} ms",
+                            device.name(),
+                            started.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
                 }
                 image.save_png(&path, scene.settings.exposure, scene.settings.tonemap)?;
-                println!(
-                    "rendered {}x{} at {} spp in {:.2} s -> {path}",
-                    scene.settings.width,
-                    scene.settings.height,
-                    scene.settings.spp,
-                    started.elapsed().as_secs_f64()
-                );
+                if !quiet {
+                    println!(
+                        "rendered {}x{} at {} spp in {:.2} s -> {path}",
+                        scene.settings.width,
+                        scene.settings.height,
+                        scene.settings.spp,
+                        started.elapsed().as_secs_f64()
+                    );
+                }
             } else {
                 render_frames(
                     &run_program,
@@ -421,6 +446,7 @@ fn eval_command(args: &[String]) -> Result<(), String> {
                     size,
                     spp,
                     denoise,
+                    quiet,
                 )?;
             }
         }
@@ -479,6 +505,7 @@ fn render_frames(
     size: Option<(usize, usize)>,
     spp: Option<usize>,
     denoise: bool,
+    quiet: bool,
 ) -> Result<(), String> {
     let extension = Path::new(path)
         .extension()
@@ -518,7 +545,9 @@ fn render_frames(
         } else {
             let frame_path = frame_path(path, frame);
             image.save_png(&frame_path, scene.settings.exposure, scene.settings.tonemap)?;
-            println!("frame {frame}/{frames}: wrote {frame_path}");
+            if !quiet {
+                println!("frame {frame}/{frames}: wrote {frame_path}");
+            }
         }
     }
     if animated {
@@ -527,11 +556,13 @@ fn render_frames(
             Some("y4m") => y4m::write_y4m(path, &images, fps, look.0, look.1)?,
             _ => unreachable!("animated is gif or y4m"),
         }
-        println!(
-            "wrote {path}: {frames} frames at {fps} fps in {:.2} s",
-            started.elapsed().as_secs_f64()
-        );
-    } else {
+        if !quiet {
+            println!(
+                "wrote {path}: {frames} frames at {fps} fps in {:.2} s",
+                started.elapsed().as_secs_f64()
+            );
+        }
+    } else if !quiet {
         println!(
             "rendered {frames} frames in {:.2} s",
             started.elapsed().as_secs_f64()
@@ -645,4 +676,83 @@ fn part_json(part: &Part, index: usize) -> serde_json::Value {
             "roughness": part.material.roughness,
         },
     })
+}
+
+fn read_script(path: &str) -> Result<String, String> {
+    if path == "-" {
+        let mut source = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut source)
+            .map_err(|e| format!("reading stdin: {e}"))?;
+        Ok(source)
+    } else {
+        fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+    }
+}
+
+/// `WxH`, `W,H` or one number for a square.
+fn parse_size(value: &str) -> Result<(usize, usize), String> {
+    let bad = || format!("`--size {value}` must be WxH");
+    match value.split_once(['x', 'X', ',']) {
+        Some((w, h)) => {
+            let parse = |s: &str| s.trim().parse::<usize>().map_err(|_| bad());
+            Ok((parse(w)?, parse(h)?))
+        }
+        None => {
+            let side = value.parse::<usize>().map_err(|_| bad())?;
+            Ok((side, side))
+        }
+    }
+}
+
+fn extension(path: &str) -> Option<String> {
+    Path::new(path).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase())
+}
+
+fn is_render_path(path: &str) -> bool {
+    matches!(extension(path).as_deref(), Some("png") | Some("gif") | Some("y4m"))
+}
+
+/// One section of the spec text (the first word of a section names it), or all of it.
+fn spec_text(topic: &str) -> Result<String, String> {
+    if topic.is_empty() {
+        return Ok(SPEC.trim_end().to_string());
+    }
+    for section in SPEC.split("\n\n") {
+        let first = section.split_whitespace().next().unwrap_or("");
+        if first == topic {
+            return Ok(section.trim_end().to_string());
+        }
+    }
+    Err(format!("no spec topic '{topic}' (see `bobers spec`)"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_paths_are_pictures() {
+        assert!(is_render_path("out.png"));
+        assert!(is_render_path("OUT.GIF"));
+        assert!(!is_render_path("out.glb"));
+        assert!(!is_render_path("anim.json"));
+    }
+
+    #[test]
+    fn square_sizes_are_accepted() {
+        assert_eq!(parse_size("64").unwrap(), (64, 64));
+        assert_eq!(parse_size("64x48").unwrap(), (64, 48));
+        assert_eq!(parse_size("64,48").unwrap(), (64, 48));
+        assert!(parse_size("64x").is_err());
+    }
+
+    #[test]
+    fn spec_topics_are_sections() {
+        let cli = spec_text("cli").unwrap();
+        assert!(cli.starts_with("cli "), "{cli}");
+        assert!(cli.contains("bobers eval script.pipe"));
+        assert!(!cli.contains("shapes"));
+        assert!(spec_text("shapes").unwrap().contains("box(w"));
+        assert!(spec_text("nope").is_err());
+    }
 }
