@@ -865,6 +865,9 @@ fn triangle_area(triangle: &Triangle) -> f32 {
 /// The solid angle of the spherical triangle `a, b, c` (unit vectors) on the
 /// unit sphere: Van Oosterom-Strackee's form of Girard's theorem,
 /// `tan(Ω/2) = |a·(b×c)| / (1 + a·b + b·c + c·a)` with atan2 for the quadrant.
+/// The solid-angle sampler works in the bounding cone, so only the tests
+/// (which check the sampler against the exact rectangle solid angle) use it.
+#[cfg(test)]
 fn spherical_triangle_area(a: Vec3, b: Vec3, c: Vec3) -> f32 {
     let numerator = a.dot(b.cross(c)).abs();
     let denominator = 1.0 + a.dot(b) + b.dot(c) + c.dot(a);
@@ -900,6 +903,9 @@ fn sample_by_solid_angle(
 
 /// The solid angle a rectangle (centre `center`, half-extent vectors `edge_u`
 /// and `edge_v`) subtends from `p`, as the sum of its two spherical triangles.
+/// The sampler itself works in the bounding cone; the tests use this to check
+/// that the cone sampler's accepted directions cover exactly the rectangle.
+#[cfg(test)]
 fn rectangle_solid_angle(p: Vec3, center: Vec3, edge_u: Vec3, edge_v: Vec3) -> f32 {
     let corner = |a: f32, b: f32| (center + edge_u * a + edge_v * b - p).normalize_or_zero();
     let (p0, p1, p2, p3) =
