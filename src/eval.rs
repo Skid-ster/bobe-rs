@@ -39,8 +39,14 @@ pub struct Material {
     pub ior: f32,
     /// A smooth glossy coat over the base: 0 none, 1 a full coat.
     pub clearcoat: f32,
+    /// The coat layer's own roughness (a true coat lobe needs one; the renderer
+    /// lane owns how it shades).
+    pub clearcoat_roughness: f32,
     /// A grazing-angle fabric sheen: 0 none, 1 a full sheen.
     pub sheen: f32,
+    /// The sheen lobe's roughness and tint (sRGB), for a true sheen BRDF.
+    pub sheen_roughness: f32,
+    pub sheen_color: [f32; 3],
 }
 
 impl Default for Material {
@@ -55,7 +61,10 @@ impl Default for Material {
             transmission: 0.0,
             ior: 1.5,
             clearcoat: 0.0,
+            clearcoat_roughness: 0.03,
             sheen: 0.0,
+            sheen_roughness: 0.5,
+            sheen_color: [1.0, 1.0, 1.0],
         }
     }
 }
@@ -1962,6 +1971,7 @@ impl Evaluator {
                     &[
                         "name", "color", "metallic", "roughness", // stored
                         "emission", "emissive", "transmission", "ior", "clearcoat", "sheen",
+                        "clearcoat_roughness", "sheen_roughness", "sheen_color",
                         "scale", "alpha", "depth", "shader", "color2", "bump", // checked, not stored
                     ],
                 )?;
@@ -2019,8 +2029,18 @@ impl Evaluator {
                 if let Some(clearcoat) = self.num_optional(&map, "clearcoat")? {
                     mesh.material.clearcoat = clearcoat.clamp(0.0, 1.0) as f32;
                 }
+                if let Some(roughness) = self.num_optional(&map, "clearcoat_roughness")? {
+                    mesh.material.clearcoat_roughness = roughness.clamp(0.0, 1.0) as f32;
+                }
                 if let Some(sheen) = self.num_optional(&map, "sheen")? {
                     mesh.material.sheen = sheen.clamp(0.0, 1.0) as f32;
+                }
+                if let Some(roughness) = self.num_optional(&map, "sheen_roughness")? {
+                    mesh.material.sheen_roughness = roughness.clamp(0.0, 1.0) as f32;
+                }
+                if let Some((expr, span)) = map.get("sheen_color") {
+                    let value = self.eval_expr(expr)?;
+                    mesh.material.sheen_color = parse_color(&value, *span)?;
                 }
             }
             other => {
@@ -5438,5 +5458,33 @@ mod tests {
         .unwrap();
         assert_eq!(out.scene.lights[0].color, [1.0, 0.5, 0.25]);
         assert_eq!(out.scene.world.top, [0.2, 0.4, 0.6]);
+    }
+
+    #[test]
+    fn coat_and_sheen_parameters_are_material_data() {
+        let out = eval_src(
+            "a = box(1,1,1) | mat(clearcoat=1, clearcoat_roughness=0.2, sheen=1, sheen_roughness=0.8, sheen_color=\"#ff8000\")",
+        )
+        .unwrap();
+        let m = &out.parts[0].material;
+        assert_eq!(m.clearcoat, 1.0);
+        assert!((m.clearcoat_roughness - 0.2).abs() < 1e-6);
+        assert_eq!(m.sheen, 1.0);
+        assert!((m.sheen_roughness - 0.8).abs() < 1e-6);
+        assert!((m.sheen_color[0] - 1.0).abs() < 1e-6);
+        assert!((m.sheen_color[1] - 128.0 / 255.0).abs() < 1e-6);
+        assert_eq!(m.sheen_color[2], 0.0);
+        // Out of range values clamp.
+        let out = eval_src("a = box(1,1,1) | mat(clearcoat_roughness=2, sheen_roughness=-1)").unwrap();
+        assert_eq!(out.parts[0].material.clearcoat_roughness, 1.0);
+        assert_eq!(out.parts[0].material.sheen_roughness, 0.0);
+        // The defaults: a sharp coat and a mid sheen, white.
+        let out = eval_src("a = box(1,1,1)").unwrap();
+        assert_eq!(out.parts[0].material.clearcoat_roughness, 0.03);
+        assert_eq!(out.parts[0].material.sheen_roughness, 0.5);
+        assert_eq!(out.parts[0].material.sheen_color, [1.0, 1.0, 1.0]);
+        // A bad value is an error naming the option.
+        let err = eval_src("a = box(1,1,1) | mat(sheen_color=1)").unwrap_err();
+        assert!(err.to_string().contains("colour must be"), "{err}");
     }
 }

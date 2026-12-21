@@ -163,7 +163,8 @@ operations  move(x, y, z)
             group("a/b", [names], pivot=)  GLB node hierarchy over the named parts
             smooth(angle=35) / flat()      shading; with no mesh they set the default
             mat(name|color=, metallic=, roughness=, emissive=, emission=,
-                transmission=, ior=, clearcoat=, sheen=)
+                transmission=, ior=, clearcoat=, clearcoat_roughness=, sheen=,
+                sheen_roughness=, sheen_color=)
             inst(part, at=, rot=, scale=, name=)   copies as name_0, name_1, ... (a count)
             units("m"|"cm"|"mm"|"um"|"in"|"ft")   the scene's unit name (geometry stays metres)
             del("name")                   drop a part and its variable
@@ -921,8 +922,10 @@ The project itself is MIT licensed.
 - `mat` carries colour/metallic/roughness/emission plus transmission/ior and clearcoat/sheen.
   Transmission is a smooth dielectric interface (Fresnel reflection or Snell refraction; its
   roughness is not used), so glass caustics are noisy. Clearcoat is an approximation (a sharper,
-  stronger specular lobe), sheen a grazing diffuse lobe, not full coat/sheen BRDFs, and
-  textures are still dropped.
+  stronger specular lobe), sheen a grazing diffuse lobe, not full coat/sheen BRDFs. The extra
+  coat/sheen data a true lobe needs (`clearcoat_roughness=`, `sheen_roughness=`,
+  `sheen_color=`) is carried in the material, but the renderer does not use it yet: how the
+  lobes shade is the renderer's. Textures are still dropped.
 - The path tracer is a subset of Bob's renderer. It has HDRI environments
   (`world(hdri="sky.hdr")`, an equirectangular Radiance `.hdr` replacing the
   gradient sky and importance-sampled by luminance) and bloom/lens effects
