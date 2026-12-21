@@ -29,6 +29,15 @@ pub struct Material {
     /// render ray hits the surface.
     pub emissive: [f32; 3],
     pub emission: f32,
+    /// How much of the surface is a dielectric interface (glass): 1 is fully
+    /// transmissive, 0 opaque.
+    pub transmission: f32,
+    /// The index of refraction of the transmissive part (1.5 is glass).
+    pub ior: f32,
+    /// A smooth glossy coat over the base: 0 none, 1 a full coat.
+    pub clearcoat: f32,
+    /// A grazing-angle fabric sheen: 0 none, 1 a full sheen.
+    pub sheen: f32,
 }
 
 impl Default for Material {
@@ -39,6 +48,10 @@ impl Default for Material {
             roughness: 0.5,
             emissive: [0.0, 0.0, 0.0],
             emission: 0.0,
+            transmission: 0.0,
+            ior: 1.5,
+            clearcoat: 0.0,
+            sheen: 0.0,
         }
     }
 }
@@ -1596,17 +1609,13 @@ impl Evaluator {
                     &["name"],
                     &[
                         "name", "color", "metallic", "roughness", // stored
-                        "scale", "emission", "emissive", "transmission", "ior", "clearcoat",
-                        "sheen", "alpha", "depth", "shader", "color2", "bump", // checked, not stored
+                        "emission", "emissive", "transmission", "ior", "clearcoat", "sheen",
+                        "scale", "alpha", "depth", "shader", "color2", "bump", // checked, not stored
                     ],
                 )?;
-                // The material fields bobeRS has are colour, metallic, roughness
-                // and emission; the rest are evaluated (so errors still surface)
-                // and ignored.
-                for key in [
-                    "scale", "transmission", "ior", "clearcoat", "sheen", "alpha", "depth",
-                    "shader", "color2", "bump",
-                ] {
+                // These material fields are evaluated (so errors still surface)
+                // but have no effect yet.
+                for key in ["scale", "alpha", "depth", "shader", "color2", "bump"] {
                     if let Some((expr, _)) = map.get(key) {
                         let _ = self.eval_expr(expr)?;
                     }
@@ -1645,6 +1654,18 @@ impl Evaluator {
                 }
                 if let Some(emission) = self.num_optional(&map, "emission")? {
                     mesh.material.emission = emission.max(0.0) as f32;
+                }
+                if let Some(transmission) = self.num_optional(&map, "transmission")? {
+                    mesh.material.transmission = transmission.clamp(0.0, 1.0) as f32;
+                }
+                if let Some(ior) = self.num_optional(&map, "ior")? {
+                    mesh.material.ior = ior.clamp(1.0, 4.0) as f32;
+                }
+                if let Some(clearcoat) = self.num_optional(&map, "clearcoat")? {
+                    mesh.material.clearcoat = clearcoat.clamp(0.0, 1.0) as f32;
+                }
+                if let Some(sheen) = self.num_optional(&map, "sheen")? {
+                    mesh.material.sheen = sheen.clamp(0.0, 1.0) as f32;
                 }
             }
             other => {
@@ -2799,9 +2820,13 @@ fn material_preset(name: &str) -> Option<Material> {
     } else if has("glass") {
         material.roughness = 0.0;
         material.color = [0.98, 0.99, 1.0];
+        material.transmission = 1.0;
+        material.ior = 1.5;
     } else if has("water") {
         material.roughness = 0.0;
         material.color = [0.45, 0.8, 0.85];
+        material.transmission = 1.0;
+        material.ior = 1.33;
     } else if has("plastic") {
         material.roughness = 0.35;
     } else if has("rubber") {
@@ -3723,6 +3748,34 @@ mod tests {
         assert_eq!(material.metallic, 0.0);
         assert_eq!(material.color, [0.5, 0.6, 0.3]);
         assert!((material.roughness - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mat_carries_the_dielectric_fields() {
+        let out = eval_src(
+            "box(1, 1, 1) | mat(color=(0.5, 0.6, 0.9), transmission=1, ior=1.33, clearcoat=0.4, sheen=0.2)",
+        )
+        .unwrap();
+        let material = &out.parts[0].material;
+        assert_eq!(material.transmission, 1.0);
+        assert!((material.ior - 1.33).abs() < 1e-5);
+        assert!((material.clearcoat - 0.4).abs() < 1e-5);
+        assert!((material.sheen - 0.2).abs() < 1e-5);
+        // Defaults: opaque, glass-like ior, no coat or sheen.
+        let out = eval_src("box(1, 1, 1) | mat(color=(1, 0, 0))").unwrap();
+        let material = &out.parts[0].material;
+        assert_eq!(material.transmission, 0.0);
+        assert_eq!(material.ior, 1.5);
+        assert_eq!(material.clearcoat, 0.0);
+        assert_eq!(material.sheen, 0.0);
+        // The glass preset is actually transmissive now.
+        let out = eval_src("box(1, 1, 1) | mat(\"glass\")").unwrap();
+        assert_eq!(out.parts[0].material.transmission, 1.0);
+        assert_eq!(out.parts[0].material.ior, 1.5);
+        // Out-of-range values are clamped, not kept.
+        let out = eval_src("box(1, 1, 1) | mat(transmission=2, ior=0.5)").unwrap();
+        assert_eq!(out.parts[0].material.transmission, 1.0);
+        assert_eq!(out.parts[0].material.ior, 1.0);
     }
 
     #[test]

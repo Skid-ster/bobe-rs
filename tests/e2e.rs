@@ -435,6 +435,7 @@ fn path_traced_scene_writes_a_png() {
                 roughness: part.material.roughness,
                 emission: part.material.emissive,
                 emission_strength: part.material.emission,
+                ..render::Surface::default()
             },
         })
         .collect();

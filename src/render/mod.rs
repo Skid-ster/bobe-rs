@@ -24,7 +24,8 @@ use bvh::{Bvh, Triangle};
 use sampling::{SampleSource, Sampler, PI, TAU};
 
 /// A surface as the script's `mat` describes it: sRGB colour, metal and
-/// roughness, and an emissive colour (sRGB) with a strength.
+/// roughness, an emissive colour (sRGB) with a strength, and the dielectric
+/// layer (transmission, ior) plus the coat and the fabric sheen.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Surface {
     pub color: [f32; 3],
@@ -32,6 +33,10 @@ pub struct Surface {
     pub roughness: f32,
     pub emission: [f32; 3],
     pub emission_strength: f32,
+    pub transmission: f32,
+    pub ior: f32,
+    pub clearcoat: f32,
+    pub sheen: f32,
 }
 
 impl Default for Surface {
@@ -42,6 +47,10 @@ impl Default for Surface {
             roughness: 0.5,
             emission: [0.0, 0.0, 0.0],
             emission_strength: 0.0,
+            transmission: 0.0,
+            ior: 1.5,
+            clearcoat: 0.0,
+            sheen: 0.0,
         }
     }
 }
@@ -333,11 +342,18 @@ struct Material {
     metallic: f32,
     /// `alpha_of(roughness)`, the GGX alpha.
     alpha: f32,
-    /// `0.04` lerped to the albedo by the metalness.
+    /// `0.04` lerped to the albedo by the metalness, plus the clearcoat's.
     f0: Vec3,
-    /// `(1 - metallic) / pi`, the Lambertian lobe's scale.
+    /// `(1 - metallic) / pi`, the Lambertian lobe's scale (times the opaque
+    /// share).
     diffuse: f32,
     emission: Vec3,
+    /// The share of the surface that is a dielectric interface.
+    transmission: f32,
+    /// The interface's index of refraction.
+    ior: f32,
+    /// The grazing fabric sheen (0..1).
+    sheen: f32,
 }
 
 impl Material {
@@ -345,14 +361,29 @@ impl Material {
         let albedo = sampling::srgb_to_linear(surface.color);
         let metallic = surface.metallic.clamp(0.0, 1.0);
         let roughness = surface.roughness.clamp(0.0, 1.0);
+        let transmission = surface.transmission.clamp(0.0, 1.0);
+        let clearcoat = surface.clearcoat.clamp(0.0, 1.0);
+        // A clearcoat is a glossy dielectric layer: it sharpens the specular
+        // lobe and adds its own 4% Fresnel reflection over the base (an
+        // approximation of a real coat lobe, which would need a third sampled
+        // lobe).
+        let f0 = Vec3::splat(0.04).lerp(albedo, metallic)
+            + Vec3::splat(0.04) * (clearcoat * (1.0 - metallic));
         Self {
             albedo,
             metallic,
-            alpha: alpha_of(roughness),
-            f0: Vec3::splat(0.04).lerp(albedo, metallic),
-            diffuse: (1.0 - metallic) / PI,
+            alpha: {
+                let base = alpha_of(roughness);
+                base + (alpha_of(0.03) - base) * clearcoat
+            },
+            f0,
+            // The opaque share of a partly transmissive surface.
+            diffuse: (1.0 - metallic) / PI * (1.0 - transmission),
             emission: sampling::srgb_to_linear(surface.emission)
                 * surface.emission_strength.max(0.0),
+            transmission,
+            ior: surface.ior.clamp(1.0, 4.0),
+            sheen: surface.sheen.clamp(0.0, 1.0),
         }
     }
 
@@ -389,15 +420,25 @@ impl Material {
         if p_spec < 1.0 {
             pdf += (1.0 - p_spec) * (nl / PI);
         }
-        pdf
+        // The transmissive share is a delta lobe: at a finite direction only
+        // the opaque share has density.
+        pdf * (1.0 - self.transmission)
     }
 
     /// The BSDF value at `l` (no cosine): the Lambertian lobe plus the GGX
     /// microfacet lobe.
     fn eval(&self, n: Vec3, v: Vec3, l: Vec3) -> Vec3 {
+        let opaque = 1.0 - self.transmission;
         let mut brdf = Vec3::ZERO;
         if self.metallic < 1.0 {
             brdf += self.albedo * self.diffuse;
+            if self.sheen > 0.0 {
+                // A fabric sheen: a grazing lobe on top of the diffuse one.
+                // The cosine sampler covers it, so the estimator stays
+                // unbiased; only its variance sees the extra term.
+                let nv = n.dot(v).max(0.0);
+                brdf += self.albedo * (self.sheen * (1.0 - nv).powi(5) / PI);
+            }
         }
         let h = (v + l).normalize_or_zero();
         if h != Vec3::ZERO {
@@ -408,7 +449,7 @@ impl Material {
             let fresnel = sampling::schlick(self.f0, vh);
             let d = sampling::ggx_d(nh, self.alpha);
             let g = sampling::smith_g2(nv, nl, self.alpha);
-            brdf += fresnel * (d * g / (4.0 * nv * nl));
+            brdf += fresnel * (d * g / (4.0 * nv * nl)) * opaque;
         }
         brdf
     }
@@ -455,6 +496,28 @@ impl Material {
             };
             let pdf = ((1.0 - p_spec) * pdf_diffuse + p_spec * pdf_spec).max(1e-8);
             Some((l, self.eval(n, v, l) * (nl / pdf), pdf))
+        }
+    }
+
+    /// One sample of the smooth dielectric interface: Fresnel chooses between
+    /// reflection and Snell refraction (total internal reflection always
+    /// reflects). `n` is the geometric normal oriented against `dir` and
+    /// `entering` says the ray crosses from the outside in. Returns the next
+    /// direction and the throughput factor; the choice is exact, so the
+    /// weight is only the radiance compression `(eta_i / eta_t)^2`, which
+    /// nets to one across a closed object.
+    fn sample_glass(&self, n: Vec3, dir: Vec3, entering: bool, u: f32) -> (Vec3, Vec3) {
+        let eta = if entering { 1.0 / self.ior } else { self.ior };
+        let cos_i = (-dir).dot(n).max(1e-4);
+        let fresnel = sampling::fresnel_dielectric(cos_i, eta);
+        let reflected = dir - n * (2.0 * dir.dot(n));
+        if u < fresnel {
+            (reflected, Vec3::ONE)
+        } else {
+            match sampling::refract(dir, n, eta) {
+                Some(next) => (next, Vec3::splat(eta * eta)),
+                None => (reflected, Vec3::ONE),
+            }
         }
     }
 }
@@ -792,8 +855,11 @@ impl Prepared {
         *aov = AovSample::default();
         let mut first_hit = true;
         // The BSDF density of the last sampled direction, for MIS against the
-        // light sampled at the next vertex.
+        // light sampled at the next vertex, and whether it was a delta lobe
+        // (glass): a delta direction cannot be hit by light sampling, so its
+        // MIS weight is one.
         let mut bsdf_pdf = 0.0f32;
+        let mut bsdf_delta = false;
         // Only the indirect tail is clamped: the first vertex's direct light
         // and whatever the camera sees are left exact (Bob's `acc` clamp).
         let clamp = |c: Vec3, depth: usize| {
@@ -812,7 +878,11 @@ impl Prepared {
                             self.light_emission(light, light_hit.point, ray.origin)
                         {
                             let select = light.weight.max(1e-6) / self.select_total;
-                            let weight = power_heuristic(bsdf_pdf, select * light_pdf);
+                            let weight = if bsdf_delta {
+                                1.0
+                            } else {
+                                power_heuristic(bsdf_pdf, select * light_pdf)
+                            };
                             radiance += clamp(throughput * emission * weight, depth);
                             break;
                         }
@@ -823,7 +893,7 @@ impl Prepared {
                 // MIS against sky NEE (the same table density), except the
                 // camera ray, which is not part of any MIS pair.
                 let mut weight = 1.0;
-                if depth > 0 && bsdf_pdf > 0.0 && self.sky_weight > 0.0 {
+                if depth > 0 && bsdf_pdf > 0.0 && !bsdf_delta && self.sky_weight > 0.0 {
                     let select = self.sky_weight / self.select_total;
                     weight = power_heuristic(bsdf_pdf, select * self.sky_pdf(ray.dir));
                 }
@@ -856,7 +926,7 @@ impl Prepared {
                 // MIS against the emitter-sampling strategy at the previous
                 // vertex: a camera ray (depth 0) sees the emission as is.
                 let mut weight = 1.0;
-                if depth > 0 && bsdf_pdf > 0.0 {
+                if depth > 0 && bsdf_pdf > 0.0 && !bsdf_delta {
                     let area = triangle_area(triangle);
                     let select = (luminance(material.emission) * area).max(0.0)
                         / self.select_total.max(1e-6);
@@ -867,7 +937,15 @@ impl Prepared {
                 }
                 radiance += clamp(throughput * material.emission * weight, depth);
             }
-            radiance += clamp(throughput * self.direct(p, n, v, material, bias, sampler), depth);
+            if material.transmission < 1.0 {
+                radiance +=
+                    clamp(throughput * self.direct(p, n, v, material, bias, sampler), depth);
+            } else {
+                // Keep the dimension slots aligned: the light sample is drawn
+                // and unused (a pure glass surface has no NEE).
+                let _ = sampler.next();
+                let _ = sampler.pair();
+            }
             if depth + 1 >= bounces {
                 break;
             }
@@ -877,15 +955,39 @@ impl Prepared {
             // aligned across samples even as paths diverge.
             let u_lobe = sampler.next();
             let (u1, u2) = sampler.pair();
-            let Some((next, weight, pdf)) = material.sample(n, v, u_lobe, u1, u2) else {
-                break;
+            let transmission = material.transmission;
+            let (next, weight, pdf, delta) = if transmission > 0.0 && u_lobe < transmission {
+                // The dielectric interface: smooth, so its pdf is a delta.
+                let (next, weight) = material.sample_glass(ng, ray.dir, hit.front, u1);
+                (next, weight / transmission, 0.0, true)
+            } else {
+                let u_lobe = if transmission > 0.0 {
+                    (u_lobe - transmission) / (1.0 - transmission)
+                } else {
+                    u_lobe
+                };
+                let Some((next, weight, pdf)) = material.sample(n, v, u_lobe, u1, u2) else {
+                    break;
+                };
+                (
+                    next,
+                    weight / (1.0 - transmission).max(1e-6),
+                    (1.0 - transmission) * pdf,
+                    false,
+                )
             };
             bsdf_pdf = pdf;
+            bsdf_delta = delta;
             throughput *= weight;
             if !throughput.is_finite() || throughput.max_element() > 1e4 {
                 break;
             }
-            ray = Ray { origin: p + ng * bias, dir: next };
+            // Offset the next ray's origin on the side it leaves toward: a
+            // refracted ray crosses to the other side of the surface, where
+            // the unflipped normal would put the origin in front of it and
+            // re-hit the same triangle.
+            let side = if next.dot(ng) >= 0.0 { ng } else { -ng };
+            ray = Ray { origin: p + side * bias, dir: next };
             // Russian roulette from the fourth vertex: the survival
             // probability is the throughput's own magnitude (capped at one),
             // so a bright path is never killed and a dim one rarely survives.
@@ -1453,6 +1555,38 @@ mod tests {
         let bottom = image.pixels[8 * 7];
         assert!(top.length() > 0.0);
         assert_ne!(top, bottom);
+    }
+
+    /// Glass is energy conserving: in a uniform furnace every path ends in
+    /// the environment with weight one, because the radiance compression
+    /// entering the glass (1/ior^2) is undone leaving it (ior^2). A sign error
+    /// or a missing factor shows up as a dark or bright sphere.
+    #[test]
+    fn glass_conserves_energy_in_a_uniform_furnace() {
+        let mut scene = Scene::default();
+        scene.settings.width = 16;
+        scene.settings.height = 12;
+        scene.settings.spp = 192;
+        scene.settings.bounces = 24;
+        scene.settings.ground = false;
+        scene.settings.clamp = 0.0;
+        scene.world.top = [1.0; 3];
+        scene.world.horizon = [1.0; 3];
+        scene.world.bottom = [1.0; 3];
+        scene.world.strength = 1.0;
+        // Zero power keeps the default sun out.
+        scene.lights.push(Light { kind: LightKind::Point, power: 0.0, ..Light::default() });
+        let sphere = geom::sphere_mesh_rings(0.5, 24, 16);
+        for (label, ior, tolerance) in [("glass", 1.5f32, 0.02f32), ("index matched", 1.0, 1e-4)] {
+            let mesh = [MeshSource {
+                geometry: &sphere,
+                surface: Surface { transmission: 1.0, ior, ..Surface::default() },
+            }];
+            let image = render_scene(&scene, &mesh);
+            let mean = image.pixels.iter().map(|p| luminance(*p)).sum::<f32>()
+                / image.pixels.len() as f32;
+            assert!((mean - 1.0).abs() < tolerance, "{label}: furnace mean {mean}");
+        }
     }
 
     #[test]
@@ -2426,6 +2560,10 @@ mod tests {
             roughness: material.roughness,
             emission: material.emissive,
             emission_strength: material.emission,
+            transmission: material.transmission,
+            ior: material.ior,
+            clearcoat: material.clearcoat,
+            sheen: material.sheen,
         }
     }
 

@@ -76,7 +76,8 @@ operations  move(x, y, z)                  translate
             on(base) / align_z0(z)         stack on another part / set the bottom
             group("a/b", [names], pivot=)  GLB node hierarchy over the named parts
             smooth(angle=35) / flat()      shading; with no mesh they set the default
-            mat(name|color=, metallic=, roughness=)
+            mat(name|color=, metallic=, roughness=, transmission=, ior=,
+                clearcoat=, sheen=)
                                           presets: steel gold copper glass ceramic wood ...
             inst(part, at=, rot=, scale=, name=)   copies as name_0, name_1, ... (a count)
             units("m"|"cm"|"mm"|"um"|"in"|"ft")   the scene's unit name (geometry stays metres)
@@ -560,6 +561,10 @@ fn surface(material: &Material) -> render::Surface {
         roughness: material.roughness,
         emission: material.emissive,
         emission_strength: material.emission,
+        transmission: material.transmission,
+        ior: material.ior,
+        clearcoat: material.clearcoat,
+        sheen: material.sheen,
     }
 }
 

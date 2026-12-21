@@ -146,7 +146,8 @@ operations  move(x, y, z)
             on(base) / align_z0(z)         stack on another part / set the bottom
             group("a/b", [names], pivot=)  GLB node hierarchy over the named parts
             smooth(angle=35) / flat()      shading; with no mesh they set the default
-            mat(name|color=, metallic=, roughness=, emissive=, emission=)
+            mat(name|color=, metallic=, roughness=, emissive=, emission=,
+                transmission=, ior=, clearcoat=, sheen=)
             inst(part, at=, rot=, scale=, name=)   copies as name_0, name_1, ... (a count)
             units("m"|"cm"|"mm"|"um"|"in"|"ft")   the scene's unit name (geometry stays metres)
             del("name")                   drop a part and its variable
@@ -735,6 +736,17 @@ shows the room's blue and a red patch), the matte rows read flat, and every sphe
 contact shadow down-right. The emissive ball is a sampled light now: its warm glow tints the
 wall and the nearby balls, where it used to be visible to camera rays only.
 
+`proof/glass_render.png`: `examples/glass.pipe` - a glass ball and a low-ior
+"water" ball on a plinth before a warm wall. The big ball shows the wall
+refracted and inverted, its edge band is total internal reflection, and the
+specular highlight is the area light; the fireflies around the contact shadows
+are glass caustics, which a smooth dielectric path tracer resolves only slowly.
+The material model is `mat(transmission=, ior=)`: exact Fresnel picks
+reflection or Snell refraction, and the radiance compression entering
+`(1/ior^2)` is undone leaving `(ior^2)`, so a closed object nets to one - pinned
+by `glass_conserves_energy_in_a_uniform_furnace` (a uniform environment and a
+glass sphere must stay at 1.0; at `ior=1` the sphere is invisible).
+
 `proof/trace_test.png` (160x120, 8 spp) is written by the `path_traced_scene_writes_a_png`
 end-to-end test: a red ball and a gold cube on a grey floor. The test checks the PNG exists with
 its requested size, that every pixel is finite and non-negative, that the frame is neither black
@@ -768,6 +780,9 @@ bobe-rs/
   examples/ops.pipe      shell/subdivide/mirror/array/radial/group/solidify
   examples/character.pipe  the character proof scene (camera, lights, world)
   examples/materials.pipe the material-grid proof scene
+  examples/emissive.pipe the emitter-lit proof scene (emissive panel)
+  examples/sky.pipe     the sky-lit proof scene (sky as the only light)
+  examples/glass.pipe   the glass/ior proof scene
   examples/r6_anim.pipe  the R6 wave + walk + idle proof
   examples/r6_rig.pipe   the R6 rig alone (GLB joint hierarchy)
   proof/render_proof.py  Blender import/render proof
@@ -795,10 +810,13 @@ The project itself is MIT licensed.
   `union` for a real union. `join` is a plain merge, as Bob's is.
 - One material per part: `add` and the booleans keep the left side's material, and the right
   side's is dropped (a cut's new inner surface is not given the cutter's material).
-- `mat` presets map onto colour/metallic/roughness/emission: transmission, ior, clearcoat,
-  sheen and textures are parsed and dropped (glass is just white and smooth).
-- The path tracer is a subset of Bob's renderer. It has no textures or HDRI, no
-  glass/transmission/refraction, no depth of field (`aperture=`/`focus=` are ignored), no bloom,
+- `mat` carries colour/metallic/roughness/emission plus transmission/ior and clearcoat/sheen.
+  Transmission is a smooth dielectric interface (Fresnel reflection or Snell refraction; its
+  roughness is not used), so glass caustics are noisy. Clearcoat is an approximation (a sharper,
+  stronger specular lobe), sheen a grazing diffuse lobe, not full coat/sheen BRDFs, and
+  textures are still dropped.
+- The path tracer is a subset of Bob's renderer. It has no textures or HDRI,
+  no depth of field (`aperture=`/`focus=` are ignored), no bloom,
   lens effects or transparent RGBA output, and no spot lights (a spot is a point light). Direct
   light comes from next-event estimation, MIS-weighted against BSDF sampling for analytic
   lights and emissive triangles (the sun stays a delta, NEE-only); the sky is a three-band
@@ -858,10 +876,10 @@ The project itself is MIT licensed.
 1. **Bevel, generalised**: the boolean-cutter path for non-convex solids (edges swept as
    cutters, fills for concave edges), z-prism rebuilds, and chained edge runs.
 2. **Deform / offset**: Bob's bend, twist, taper, lattice and curve deform, and `offset(t)`.
-3. **Materials**: full PBR options (transmission, ior, clearcoat, sheen, textures),
+3. **Materials**: textures and texture coordinates, true coat/sheen BRDFs,
    per-part material warnings on `add`, and sRGB tuple/hex parity everywhere.
 4. **More modelling**: sweep, loft, sheet, gear, thread, text3d, and `extrude2d` holes.
-5. **Renderer depth**: textures and HDRI, depth of field, glass, bloom and lens
+5. **Renderer depth**: textures and HDRI, depth of field, bloom and lens
    effects, and Bob's physical sky.
 6. **Animation, deeper**: R15 joint data from real avatar descriptions, IK, physics,
    `CurveAnimation`, face tracks, an MCP server so agents can drive Studio directly, and
