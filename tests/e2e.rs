@@ -514,6 +514,51 @@ fn path_traced_scene_writes_a_png() {
 }
 
 #[test]
+fn cli_renders_a_textured_part() {
+    let dir = std::env::temp_dir().join(format!("bobe-rs-e2e-texture-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // A 2x2 checker PNG.
+    let png_path = dir.join("checker.png");
+    {
+        let file = std::fs::File::create(&png_path).unwrap();
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 2, 2);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]).unwrap();
+        writer.finish().unwrap();
+    }
+    // Forward slashes: a Windows path in a double-quoted script string would
+    // read its backslashes as escapes.
+    let path = png_path.to_string_lossy().replace('\\', "/");
+    let script = dir.join("scene.pipe");
+    std::fs::write(
+        &script,
+        format!(
+            "b = box(1, 1, 1, z0=0) | mat(color=(1, 1, 1), texture=\"{path}\")\n\
+             light(\"point\", at=(2, -2, 3), power=30)\n\
+             camera((3, -4, 2.5), (0, 0, 0.5))\n\
+             render(size=(64, 48), spp=8)\n"
+        ),
+    )
+    .unwrap();
+    let image = dir.join("textured.png");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_bobers"))
+        .arg("eval")
+        .arg(&script)
+        .arg("--render")
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let bytes = std::fs::read(&image).unwrap();
+    assert_eq!(&bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), 64);
+    assert_eq!(u32::from_be_bytes(bytes[20..24].try_into().unwrap()), 48);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
 fn cli_renders_a_png_preview() {
     let dir = std::env::temp_dir().join(format!("bobe-rs-e2e-render-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

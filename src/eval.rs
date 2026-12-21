@@ -38,6 +38,10 @@ pub struct Material {
     pub clearcoat: f32,
     /// A grazing-angle fabric sheen: 0 none, 1 a full sheen.
     pub sheen: f32,
+    /// An image texture (PNG path) modulating the colour, and how many metres
+    /// one tile covers (larger tiles = smaller pattern).
+    pub texture: Option<String>,
+    pub tscale: f32,
 }
 
 impl Default for Material {
@@ -52,6 +56,8 @@ impl Default for Material {
             ior: 1.5,
             clearcoat: 0.0,
             sheen: 0.0,
+            texture: None,
+            tscale: 1.0,
         }
     }
 }
@@ -1900,6 +1906,7 @@ impl Evaluator {
                     &[
                         "name", "color", "metallic", "roughness", // stored
                         "emission", "emissive", "transmission", "ior", "clearcoat", "sheen",
+                        "texture", "tscale", // stored: the colour map and its tile size
                         "scale", "alpha", "depth", "shader", "color2", "bump", // checked, not stored
                     ],
                 )?;
@@ -1956,6 +1963,30 @@ impl Evaluator {
                 }
                 if let Some(sheen) = self.num_optional(&map, "sheen")? {
                     mesh.material.sheen = sheen.clamp(0.0, 1.0) as f32;
+                }
+                // A colour map: an image path (PNG), sampled through the mesh's
+                // texture coordinates; one tile spans `tscale` metres.
+                if let Some((expr, span)) = map.get("texture") {
+                    let value = self.eval_expr(expr)?;
+                    match &value {
+                        Value::Str(path) | Value::Sym(path) => {
+                            mesh.material.texture = Some(path.clone());
+                        }
+                        Value::Bool(false) | Value::None => mesh.material.texture = None,
+                        Value::Num(n) if *n == 0.0 => mesh.material.texture = None,
+                        other => {
+                            return Err(EvalError::new(
+                                format!(
+                                    "texture= must be an image file name, found {}",
+                                    other.type_name()
+                                ),
+                                *span,
+                            ));
+                        }
+                    }
+                }
+                if let Some(tscale) = self.num_optional(&map, "tscale")? {
+                    mesh.material.tscale = tscale.max(1e-3) as f32;
                 }
             }
             other => {
@@ -4437,6 +4468,22 @@ mod tests {
         let out = eval_src("box(1, 1, 1) | mat(transmission=2, ior=0.5)").unwrap();
         assert_eq!(out.parts[0].material.transmission, 1.0);
         assert_eq!(out.parts[0].material.ior, 1.0);
+    }
+
+    #[test]
+    fn mat_carries_the_colour_map() {
+        let out = eval_src("box(1, 1, 1) | mat(texture=\"brick.png\", tscale=2)").unwrap();
+        let material = &out.parts[0].material;
+        assert_eq!(material.texture.as_deref(), Some("brick.png"));
+        assert_eq!(material.tscale, 2.0);
+        // A bare material has no map, and mat(0) clears one.
+        let out = eval_src("box(1, 1, 1) | mat(color=(1, 0, 0))").unwrap();
+        assert_eq!(out.parts[0].material.texture, None);
+        let out = eval_src("box(1, 1, 1) | mat(texture=\"a.png\") | mat(texture=0)").unwrap();
+        assert_eq!(out.parts[0].material.texture, None);
+        // A non-string is an error that names the field.
+        let err = eval_src("box(1, 1, 1) | mat(texture=(1, 2))").unwrap_err();
+        assert!(err.to_string().contains("texture="), "{err}");
     }
 
     #[test]

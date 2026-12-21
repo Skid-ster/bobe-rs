@@ -4,7 +4,7 @@
 //! explicit stack. Rays are two-sided: a hit on a back face is still a hit,
 //! flagged so shading can flip the normal.
 
-use glam::{Vec3, Vec3A};
+use glam::{Vec2, Vec3, Vec3A};
 
 /// One triangle with interpolated vertex normals and the material it shades
 /// with (an index into the renderer's material table). The vectors are `Vec3A`
@@ -14,6 +14,8 @@ use glam::{Vec3, Vec3A};
 pub struct Triangle {
     pub v: [Vec3A; 3],
     pub n: [Vec3A; 3],
+    /// Texture coordinates per corner (from the geometry's UV channel).
+    pub uv: [Vec2; 3],
     pub material: u32,
     /// The edges out of `v[0]`, kept so a ray test does not recompute them.
     edge1: Vec3A,
@@ -25,13 +27,13 @@ pub struct Triangle {
 }
 
 impl Triangle {
-    pub fn new(v: [Vec3; 3], n: [Vec3; 3], material: u32) -> Self {
+    pub fn new(v: [Vec3; 3], n: [Vec3; 3], uv: [Vec2; 3], material: u32) -> Self {
         let v = v.map(Vec3A::from);
         let n = n.map(Vec3A::from);
         let edge1 = v[1] - v[0];
         let edge2 = v[2] - v[0];
         let face = edge1.cross(edge2);
-        Self { v, n, material, edge1, edge2, face, face_n: face.normalize_or_zero() }
+        Self { v, n, uv, material, edge1, edge2, face, face_n: face.normalize_or_zero() }
     }
 
     pub fn centroid(&self) -> Vec3 {
@@ -120,6 +122,12 @@ impl Hit {
     pub fn geometric_normal(&self, triangle: &Triangle) -> Vec3 {
         let ng = Vec3::from(triangle.face_n);
         if self.front { ng } else { -ng }
+    }
+
+    /// The interpolated texture coordinate at the hit.
+    pub fn uv(&self, triangle: &Triangle) -> Vec2 {
+        let w = 1.0 - self.u - self.v;
+        triangle.uv[0] * w + triangle.uv[1] * self.u + triangle.uv[2] * self.v
     }
 }
 
@@ -450,8 +458,8 @@ mod tests {
         let c = Vec3::new(1.0, 1.0, 0.0);
         let d = Vec3::new(-1.0, 1.0, 0.0);
         vec![
-            Triangle::new([a, b, c], [Vec3::Z; 3], 0),
-            Triangle::new([a, c, d], [Vec3::Z; 3], 1),
+            Triangle::new([a, b, c], [Vec3::Z; 3], [Vec2::ZERO; 3], 0),
+            Triangle::new([a, c, d], [Vec3::Z; 3], [Vec2::ZERO; 3], 1),
         ]
     }
 
@@ -499,6 +507,21 @@ mod tests {
         assert!(!hit.front, "seen from below it is a back face");
     }
 
+    #[test]
+    fn a_hit_interpolates_uvs() {
+        let tri = Triangle::new(
+            [Vec3::ZERO, Vec3::X, Vec3::Y],
+            [Vec3::Z; 3],
+            [Vec2::ZERO, Vec2::X, Vec2::Y],
+            0,
+        );
+        let bvh = Bvh::new(vec![tri]);
+        // Through the centroid: barycentrics (1/3, 1/3) on the two edge corners.
+        let hit = bvh.intersect(Vec3::new(1.0 / 3.0, 1.0 / 3.0, 1.0), -Vec3::Z, f32::INFINITY).unwrap();
+        let uv = hit.uv(&bvh.triangles()[hit.triangle as usize]);
+        assert!((uv - Vec2::new(1.0 / 3.0, 1.0 / 3.0)).length() < 1e-5, "{uv:?}");
+    }
+
     /// A deterministic pseudo-random stream for the property test.
     fn next(state: &mut u64) -> f32 {
         *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -512,7 +535,7 @@ mod tests {
         for _ in 0..200 {
             let mut vertex = || Vec3::new(next(&mut state) * 4.0 - 2.0, next(&mut state) * 4.0 - 2.0, next(&mut state) * 4.0 - 2.0);
             let v = [vertex(), vertex(), vertex()];
-            triangles.push(Triangle::new(v, [Vec3::Z; 3], 0));
+            triangles.push(Triangle::new(v, [Vec3::Z; 3], [Vec2::ZERO; 3], 0));
         }
         let bvh = Bvh::new(triangles.clone());
         for _ in 0..500 {

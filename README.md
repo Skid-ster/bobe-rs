@@ -161,7 +161,7 @@ operations  move(x, y, z)
             group("a/b", [names], pivot=)  GLB node hierarchy over the named parts
             smooth(angle=35) / flat()      shading; with no mesh they set the default
             mat(name|color=, metallic=, roughness=, emissive=, emission=,
-                transmission=, ior=, clearcoat=, sheen=)
+                transmission=, ior=, clearcoat=, sheen=, texture=, tscale=)
             inst(part, at=, rot=, scale=, name=)   copies as name_0, name_1, ... (a count)
             units("m"|"cm"|"mm"|"um"|"in"|"ft")   the scene's unit name (geometry stays metres)
             del("name")                   drop a part and its variable
@@ -917,12 +917,14 @@ The project itself is MIT licensed.
 - `mat` carries colour/metallic/roughness/emission plus transmission/ior and clearcoat/sheen.
   Transmission is a smooth dielectric interface (Fresnel reflection or Snell refraction; its
   roughness is not used), so glass caustics are noisy. Clearcoat is an approximation (a sharper,
-  stronger specular lobe), sheen a grazing diffuse lobe, not full coat/sheen BRDFs, and
-  textures are still dropped.
+  stronger specular lobe), sheen a grazing diffuse lobe, not full coat/sheen BRDFs. A colour map
+  is a PNG (`mat(texture="file.png", tscale=metres_per_tile)`), sampled through the geometry's
+  texture coordinates; roughness and bump maps are not read.
 - The path tracer is a subset of Bob's renderer. It has HDRI environments
   (`world(hdri="sky.hdr")`, an equirectangular Radiance `.hdr` replacing the
   gradient sky and importance-sampled by luminance) and bloom/lens effects
-  (`render(bloom=, lens=)`), but no material textures,
+  (`render(bloom=, lens=)`), and material colour maps (PNG, through
+  box-projected UVs),
   no transparent RGBA output, and no spot lights (a spot is a point light). Direct
   light comes from next-event estimation, MIS-weighted against BSDF sampling for analytic
   lights and emissive triangles (the sun stays a delta, NEE-only); the sky is a three-band
@@ -982,7 +984,10 @@ The project itself is MIT licensed.
 - A comprehension's iterable, `and`/`or` operands, and `def` bodies follow Bob; a list of
   meshes assigned to a name merges into one part when used as a mesh (unioned, or
   concatenated by `join`), as Bob's `to_mesh` does.
-- GLB uses unsigned-int indices and one primitive per part; no texture coordinates. Group
+- GLB uses unsigned-int indices and one primitive per part. A textured part carries
+  TEXCOORD_0 and its PNG is embedded as the material's baseColorTexture; UVs are
+  box-projected per vertex (the dominant normal axis picks the plane), so a boolean that
+  rebuilds a mesh loses the channel and it is regenerated. Group
   nodes and inst sharing are GLB-only (OBJ writes flat objects).
 - CLI parity is partial. `inspect` is missing (there is no OBJ/STL mesh loader in the base),
   `--strict`/`--no-strict` are accepted but bobeRS has no strict outline validation to switch,
@@ -994,7 +999,7 @@ The project itself is MIT licensed.
 
 ## Next steps
 
-1. **Materials**: textures and texture coordinates, true coat/sheen BRDFs,
+1. **Materials**: true coat/sheen BRDFs, roughness and bump maps,
    per-part material warnings on `add`, and sRGB tuple/hex parity everywhere.
 2. **Renderer depth**: solid-angle light sampling, contribution-aware light selection,
    spot lights, transparent RGBA output, and Bob's physical sky.

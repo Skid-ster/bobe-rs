@@ -847,6 +847,8 @@ fn surface(material: &Material) -> render::Surface {
         ior: material.ior,
         clearcoat: material.clearcoat,
         sheen: material.sheen,
+        texture: material.texture.clone(),
+        tscale: material.tscale,
     }
 }
 

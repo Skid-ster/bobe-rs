@@ -12,17 +12,19 @@ pub mod bvh;
 pub mod denoise;
 pub mod hdr;
 pub mod sampling;
+pub mod texture;
 
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
 
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use rayon::prelude::*;
 
-use crate::geom::Geometry;
+use crate::geom::{self, Geometry};
 use bvh::{Bvh, Triangle};
 use sampling::{SampleSource, Sampler, PI, TAU};
+use texture::Texture;
 
 /// A surface as the script's `mat` describes it: sRGB colour, metal and
 /// roughness, an emissive colour (sRGB) with a strength, and the dielectric
@@ -38,6 +40,10 @@ pub struct Surface {
     pub ior: f32,
     pub clearcoat: f32,
     pub sheen: f32,
+    /// An image texture (PNG path) modulating the colour, and how many metres
+    /// one tile covers.
+    pub texture: Option<String>,
+    pub tscale: f32,
 }
 
 impl Default for Surface {
@@ -52,6 +58,8 @@ impl Default for Surface {
             ior: 1.5,
             clearcoat: 0.0,
             sheen: 0.0,
+            texture: None,
+            tscale: 1.0,
         }
     }
 }
@@ -451,10 +459,14 @@ struct Material {
     ior: f32,
     /// The grazing fabric sheen (0..1).
     sheen: f32,
+    /// The colour map's slot in the renderer's texture table, if any.
+    texture: Option<u32>,
+    /// UV multiplier: `1 / tscale`, so a bigger tile size shrinks the pattern.
+    uv_scale: f32,
 }
 
 impl Material {
-    fn prepare(surface: &Surface) -> Self {
+    fn prepare(surface: &Surface, textures: &[String]) -> Self {
         let albedo = sampling::srgb_to_linear(surface.color);
         let metallic = surface.metallic.clamp(0.0, 1.0);
         let roughness = surface.roughness.clamp(0.0, 1.0);
@@ -481,7 +493,24 @@ impl Material {
             transmission,
             ior: surface.ior.clamp(1.0, 4.0),
             sheen: surface.sheen.clamp(0.0, 1.0),
+            texture: surface
+                .texture
+                .as_ref()
+                .and_then(|path| textures.iter().position(|known| known == path))
+                .map(|slot| slot as u32),
+            uv_scale: 1.0 / surface.tscale.max(1e-3),
         }
+    }
+
+    /// This material with its colour map sampled at `uv` folded into the
+    /// albedo (Bob multiplies the photo texture into the material colour).
+    fn shaded(&self, textures: &[Texture], uv: Vec2) -> Self {
+        let Some(slot) = self.texture else {
+            return *self;
+        };
+        let mut shaded = *self;
+        shaded.albedo *= textures[slot as usize].sample(uv * self.uv_scale);
+        shaded
     }
 
     /// The probability of picking the specular lobe when scattering at
@@ -880,6 +909,9 @@ impl EnvDistribution {
 struct Prepared {
     bvh: Bvh,
     materials: Vec<Material>,
+    /// The colour maps the materials sample, in the slots `Material::texture`
+    /// indexes.
+    textures: Vec<Texture>,
     lights: Vec<PreparedLight>,
     light_total: f32,
     /// Every emissive triangle, by emitted power.
@@ -1137,7 +1169,10 @@ impl Prepared {
                 break;
             };
             let triangle = &self.bvh.triangles()[hit.triangle as usize];
-            let material = &self.materials[triangle.material as usize];
+            let base = &self.materials[triangle.material as usize];
+            let uv = hit.uv(triangle);
+            let material = base.shaded(&self.textures, uv);
+            let material = &material;
             let p = ray.at(hit.t);
             let n = hit.normal(triangle, ray.dir);
             let ng = hit.geometric_normal(triangle);
@@ -1486,11 +1521,31 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
     let camera = prepare_camera(&scene.camera, lo, hi, aspect);
 
     // Materials and triangles: one material slot per mesh, plus the ground.
+    // Colour maps load once per distinct path; a failed load stays white so
+    // the material colour shows through, and the slot order is unchanged.
+    let mut texture_paths: Vec<String> = Vec::new();
+    for mesh in meshes {
+        if let Some(path) = &mesh.surface.texture {
+            if !texture_paths.contains(path) {
+                texture_paths.push(path.clone());
+            }
+        }
+    }
+    let textures: Vec<Texture> = texture_paths
+        .iter()
+        .map(|path| match Texture::load(path) {
+            Ok(texture) => texture,
+            Err(error) => {
+                eprintln!("warning: texture {error}; using the material colour");
+                Texture::white()
+            }
+        })
+        .collect();
     let mut materials = Vec::new();
     let mut triangles = Vec::new();
     for mesh in meshes {
         let slot = materials.len() as u32;
-        materials.push(Material::prepare(&mesh.surface));
+        materials.push(Material::prepare(&mesh.surface, &texture_paths));
         let indices = &mesh.geometry.indices;
         for triangle in indices.chunks_exact(3) {
             let (a, b, c) =
@@ -1504,6 +1559,15 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
             let normal = |i: usize| {
                 mesh.geometry.normals.get(i).copied().unwrap_or(Vec3::ZERO)
             };
+            // The UV channel when the geometry carries one, box projection
+            // otherwise (a mesh rebuilt by a boolean).
+            let uv = |i: usize| {
+                mesh.geometry
+                    .uvs
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| geom::box_uv(mesh.geometry.positions[i], normal(i)))
+            };
             triangles.push(Triangle::new(
                 [
                     mesh.geometry.positions[a],
@@ -1511,6 +1575,7 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
                     mesh.geometry.positions[c],
                 ],
                 [normal(a), normal(b), normal(c)],
+                [uv(a), uv(b), uv(c)],
                 slot,
             ));
         }
@@ -1526,12 +1591,15 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
             10.0
         };
         let slot = materials.len() as u32;
-        materials.push(Material::prepare(&Surface {
-            color: scene.ground.color,
-            metallic: scene.ground.metallic,
-            roughness: scene.ground.roughness,
-            ..Surface::default()
-        }));
+        materials.push(Material::prepare(
+            &Surface {
+                color: scene.ground.color,
+                metallic: scene.ground.metallic,
+                roughness: scene.ground.roughness,
+                ..Surface::default()
+            },
+            &texture_paths,
+        ));
         let corners = [
             Vec3::new(-extent, -extent, z),
             Vec3::new(extent, -extent, z),
@@ -1542,6 +1610,7 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
             triangles.push(Triangle::new(
                 [corners[a], corners[b], corners[c]],
                 [Vec3::Z; 3],
+                [corners[a], corners[b], corners[c]].map(|corner| geom::box_uv(corner, Vec3::Z)),
                 slot,
             ));
         }
@@ -1646,6 +1715,7 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
     let prepared = Prepared {
         bvh: Bvh::new(triangles),
         materials,
+        textures,
         lights,
         light_total: total,
         emitters,
@@ -1789,6 +1859,95 @@ mod tests {
         let a = render_scene(&scene, &mesh);
         let b = render_scene(&scene, &mesh);
         assert_eq!(a.pixels, b.pixels);
+    }
+
+    /// A flat-colour PNG written to a temp file; returns its path.
+    fn flat_texture(name: &str, value: u8) -> std::path::PathBuf {
+        let path = std::env::temp_dir()
+            .join(format!("bobe-render-tex-{}-{name}.png", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 2, 2);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[value; 12]).unwrap();
+        writer.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn a_flat_texture_matches_the_same_flat_colour() {
+        // A flat map times white is the map's colour: the same image as the
+        // material colour the map encodes.
+        let value = 128u8;
+        let path = flat_texture("grey", value);
+        let scene = simple_scene();
+        let sphere = geom::sphere_mesh_rings(0.5, 16, 12);
+        let s = value as f32 / 255.0;
+        let plain = render_scene(
+            &scene,
+            &[MeshSource { geometry: &sphere, surface: Surface { color: [s, s, s], ..Surface::default() } }],
+        );
+        let textured = render_scene(
+            &scene,
+            &[MeshSource {
+                geometry: &sphere,
+                surface: Surface {
+                    color: [1.0, 1.0, 1.0],
+                    texture: Some(path.to_string_lossy().into_owned()),
+                    ..Surface::default()
+                },
+            }],
+        );
+        std::fs::remove_file(&path).ok();
+        for (a, b) in plain.pixels.iter().zip(&textured.pixels) {
+            assert!((*a - *b).abs().max_element() < 1e-4, "{a:?} vs {b:?}");
+        }
+    }
+
+    #[test]
+    fn texture_coordinates_come_from_the_geometry() {
+        // A 2x2 checker: any change of UV shows.
+        let path = std::env::temp_dir()
+            .join(format!("bobe-render-checker-{}.png", std::process::id()));
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 2, 2);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255])
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let scene = simple_scene();
+        let surface = Surface {
+            color: [1.0, 1.0, 1.0],
+            texture: Some(path.to_string_lossy().into_owned()),
+            ..Surface::default()
+        };
+        let plane = geom::box_mesh(2.0, 2.0, 0.01, None);
+        let boxed = render_scene(&scene, &[MeshSource { geometry: &plane, surface: surface.clone() }]);
+        // The same mesh with its UVs stretched four times in u: a different image.
+        let mut stretched = plane.clone();
+        for uv in &mut stretched.uvs {
+            uv.x *= 4.0;
+        }
+        let stretched =
+            render_scene(&scene, &[MeshSource { geometry: &stretched, surface: surface.clone() }]);
+        // Without a UV channel the renderer box-projects, matching the original.
+        let mut bare = plane.clone();
+        bare.uvs.clear();
+        let bare = render_scene(&scene, &[MeshSource { geometry: &bare, surface }]);
+        std::fs::remove_file(&path).ok();
+        assert!(
+            boxed.pixels.iter().zip(&stretched.pixels).any(|(a, b)| (*a - *b).abs().max_element() > 1e-3),
+            "stretched uvs should change the image"
+        );
+        for (a, b) in boxed.pixels.iter().zip(&bare.pixels) {
+            assert!((*a - *b).abs().max_element() < 1e-5, "the fallback is the box projection");
+        }
     }
 
     #[test]
@@ -2399,7 +2558,7 @@ mod tests {
                 Vec3::new(0.5, 0.5, 0.707).normalize(),
             ),
         ] {
-            let material = Material::prepare(&surface);
+            let material = Material::prepare(&surface, &[]);
             // Brute force: quadrature over the rectangle, Le cos_l / d^2 dA,
             // split by each strategy's MIS weight at the same direction.
             let steps = 160;
@@ -2552,7 +2711,7 @@ mod tests {
                 Vec3::new(0.5, 0.5, 0.707).normalize(),
             ),
         ] {
-            let material = Material::prepare(&surface);
+            let material = Material::prepare(&surface, &[]);
             // Brute force: quadrature over the triangle (fold the square into
             // it, which preserves the average), split by MIS weight.
             let steps = 160;
@@ -2728,7 +2887,7 @@ mod tests {
                 Vec3::new(0.5, 0.5, 0.707).normalize(),
             ),
         ] {
-            let material = Material::prepare(&surface);
+            let material = Material::prepare(&surface, &[]);
             // Brute force: quadrature over the hemisphere, split by MIS weight.
             let steps = 160;
             let (mut truth, mut truth_nee, mut truth_bsdf) = (0.0f64, 0.0f64, 0.0f64);
@@ -2820,11 +2979,10 @@ mod tests {
         let p = Vec3::ZERO;
         let n = Vec3::Z;
         let v = Vec3::Z;
-        let material = Material::prepare(&Surface {
-            color: [0.6, 0.5, 0.4],
-            roughness: 0.35,
-            ..Surface::default()
-        });
+        let material = Material::prepare(
+            &Surface { color: [0.6, 0.5, 0.4], roughness: 0.35, ..Surface::default() },
+            &[],
+        );
         // The same disk the sampler uses: through the centre, facing p.
         let to_center = light.at - p;
         let center_distance = to_center.length();
@@ -3018,7 +3176,7 @@ mod tests {
             Surface { color: [0.8, 0.8, 0.8], roughness: 0.8, ..Surface::default() },
             Surface { color: [0.9, 0.9, 0.9], metallic: 0.5, roughness: 0.15, ..Surface::default() },
         ] {
-            let material = Material::prepare(&surface);
+            let material = Material::prepare(&surface, &[]);
             let mut rng = Rng::new(3);
             let count = 200_000;
             let (mut sum, mut sum2) = (0.0f64, 0.0f64);
@@ -3081,6 +3239,8 @@ mod tests {
             ior: material.ior,
             clearcoat: material.clearcoat,
             sheen: material.sheen,
+            texture: material.texture.clone(),
+            tscale: material.tscale,
         }
     }
 

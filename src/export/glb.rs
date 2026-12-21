@@ -88,6 +88,10 @@ pub fn export_glb_scene_with_skin(
     let mut nodes: Vec<Json> = Vec::new();
     let mut materials: Vec<Json> = Vec::new();
     let mut material_slots: Vec<Material> = Vec::new();
+    // Embedded colour maps: one glTF image/texture per distinct PNG path.
+    let mut images: Vec<Json> = Vec::new();
+    let mut textures: Vec<Json> = Vec::new();
+    let mut texture_slots: HashMap<String, usize> = HashMap::new();
     // Shared mesh id -> (mesh index, transform of the first copy that wrote it).
     let mut shared_meshes: HashMap<u64, (usize, Mat4)> = HashMap::new();
     let mut node_of_part: Vec<usize> = Vec::with_capacity(parts.len());
@@ -158,6 +162,25 @@ pub fn export_glb_scene_with_skin(
                 "POSITION": position_accessor,
                 "NORMAL": normal_accessor,
             });
+            // A textured part also carries its texture coordinates: the
+            // geometry's UV channel, or box projection when a boolean
+            // rebuilt the mesh without one.
+            if part.material.texture.is_some() && !positions.is_empty() {
+                let uvs: Vec<[f32; 2]> =
+                    if part.geometry.uvs.len() == part.geometry.positions.len() {
+                        part.geometry.uvs.iter().map(|uv| uv.to_array()).collect()
+                    } else {
+                        part.geometry
+                            .positions
+                            .iter()
+                            .zip(&part.geometry.normals)
+                            .map(|(p, n)| crate::geom::box_uv(*p, *n).to_array())
+                            .collect()
+                    };
+                let uv_accessor =
+                    push_vec2(&mut bin, &mut buffer_views, &mut accessors, &uvs);
+                attributes["TEXCOORD_0"] = json!(uv_accessor);
+            }
             if let Some(joint) = skinned_joint {
                 // A blocky body part is rigid: every vertex follows its joint
                 // with weight 1.
@@ -179,18 +202,32 @@ pub fn export_glb_scene_with_skin(
                 Some(slot) => slot,
                 None => {
                     material_slots.push(material.clone());
+                    let mut pbr = json!({
+                        "baseColorFactor": [
+                            srgb_to_linear(material.color[0]),
+                            srgb_to_linear(material.color[1]),
+                            srgb_to_linear(material.color[2]),
+                            1.0,
+                        ],
+                        "metallicFactor": material.metallic,
+                        "roughnessFactor": material.roughness,
+                    });
+                    if let Some(path) = &material.texture {
+                        match embed_texture(
+                            path,
+                            &mut bin,
+                            &mut buffer_views,
+                            &mut images,
+                            &mut textures,
+                            &mut texture_slots,
+                        ) {
+                            Ok(index) => pbr["baseColorTexture"] = json!({ "index": index }),
+                            Err(error) => eprintln!("warning: {error}; the GLB keeps the flat colour"),
+                        }
+                    }
                     materials.push(json!({
                         "name": format!("material_{}", material_slots.len() - 1),
-                        "pbrMetallicRoughness": {
-                            "baseColorFactor": [
-                                srgb_to_linear(material.color[0]),
-                                srgb_to_linear(material.color[1]),
-                                srgb_to_linear(material.color[2]),
-                                1.0,
-                            ],
-                            "metallicFactor": material.metallic,
-                            "roughnessFactor": material.roughness,
-                        },
+                        "pbrMetallicRoughness": pbr,
                         "doubleSided": true,
                     }));
                     material_slots.len() - 1
@@ -310,6 +347,16 @@ pub fn export_glb_scene_with_skin(
     if !skins.is_empty() {
         document["skins"] = json!(skins);
     }
+    if !images.is_empty() {
+        document["images"] = json!(images);
+        document["textures"] = json!(textures);
+        document["samplers"] = json!([{
+            "magFilter": 9729, // linear
+            "minFilter": 9729,
+            "wrapS": 10497, // repeat
+            "wrapT": 10497,
+        }]);
+    }
 
     let json_bytes = serde_json::to_vec(&document).expect("GLB JSON is serializable");
     let mut json_padded = json_bytes;
@@ -405,6 +452,68 @@ fn push_indices(
     accessor
 }
 
+/// A `VEC2` float accessor (texture coordinates).
+fn push_vec2(
+    bin: &mut Vec<u8>,
+    buffer_views: &mut Vec<Json>,
+    accessors: &mut Vec<Json>,
+    data: &[[f32; 2]],
+) -> usize {
+    pad_to_4(bin);
+    let offset = bin.len();
+    for vector in data {
+        for component in vector {
+            bin.extend_from_slice(&component.to_le_bytes());
+        }
+    }
+    let view = buffer_views.len();
+    buffer_views.push(json!({
+        "buffer": 0,
+        "byteOffset": offset,
+        "byteLength": data.len() * 8,
+        "target": 34962, // ARRAY_BUFFER
+    }));
+    let accessor = accessors.len();
+    accessors.push(json!({
+        "bufferView": view,
+        "componentType": 5126, // FLOAT
+        "count": data.len(),
+        "type": "VEC2",
+    }));
+    accessor
+}
+
+/// Embed a PNG as a glTF image/texture (deduplicated by path) and return its
+/// texture index.
+fn embed_texture(
+    path: &str,
+    bin: &mut Vec<u8>,
+    buffer_views: &mut Vec<Json>,
+    images: &mut Vec<Json>,
+    textures: &mut Vec<Json>,
+    slots: &mut HashMap<String, usize>,
+) -> Result<usize, String> {
+    if let Some(slot) = slots.get(path) {
+        return Ok(*slot);
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("texture {path}: {e}"))?;
+    pad_to_4(bin);
+    let offset = bin.len();
+    bin.extend_from_slice(&bytes);
+    pad_to_4(bin);
+    let view = buffer_views.len();
+    buffer_views.push(json!({
+        "buffer": 0,
+        "byteOffset": offset,
+        "byteLength": bytes.len(),
+    }));
+    let image = images.len();
+    images.push(json!({ "bufferView": view, "mimeType": "image/png" }));
+    let index = textures.len();
+    textures.push(json!({ "source": image, "sampler": 0 }));
+    slots.insert(path.to_string(), index);
+    Ok(index)
+}
 /// `JOINTS_0` (u16 vec4) and `WEIGHTS_0` (f32 vec4) for a rigidly skinned
 /// part: every vertex is joint `joint` at weight 1. Returns the two accessors.
 fn push_skin_attributes(
@@ -540,6 +649,7 @@ mod tests {
         let offset = view["byteOffset"].as_u64().unwrap() as usize;
         let components = match entry["type"].as_str().unwrap() {
             "SCALAR" => 1,
+            "VEC2" => 2,
             "VEC3" => 3,
             "VEC4" => 4,
             "MAT4" => 16,
@@ -599,6 +709,43 @@ mod tests {
         let doc = read_glb(&export_glb(&parts));
         assert_eq!(doc["materials"].as_array().unwrap().len(), 2);
         assert_eq!(doc["meshes"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_textured_part_exports_texcoords_and_an_embedded_image() {
+        // A 2x2 PNG on disk.
+        let path = std::env::temp_dir().join(format!("bobe-glb-tex-{}.png", std::process::id()));
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 2, 2);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]).unwrap();
+            writer.finish().unwrap();
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let material = Material {
+            texture: Some(path.to_string_lossy().into_owned()),
+            ..Material::default()
+        };
+        let (doc, bin) = read_glb_bin(&export_glb(&[box_part("box", material, None)]));
+        std::fs::remove_file(&path).ok();
+
+        let attributes = &doc["meshes"][0]["primitives"][0]["attributes"];
+        let uv_accessor = attributes["TEXCOORD_0"].as_u64().expect("TEXCOORD_0") as usize;
+        let uv = accessor_f32(&doc, &bin, uv_accessor);
+        assert_eq!(uv.len(), 24 * 2, "one uv per vertex");
+
+        let pbr = &doc["materials"][0]["pbrMetallicRoughness"];
+        let texture = pbr["baseColorTexture"]["index"].as_u64().unwrap() as usize;
+        assert_eq!(doc["textures"][texture]["source"].as_u64(), Some(0));
+        assert_eq!(doc["images"][0]["mimeType"].as_str(), Some("image/png"));
+        // The embedded bytes are the PNG file's.
+        let view = doc["images"][0]["bufferView"].as_u64().unwrap() as usize;
+        let offset = doc["bufferViews"][view]["byteOffset"].as_u64().unwrap() as usize;
+        let length = doc["bufferViews"][view]["byteLength"].as_u64().unwrap() as usize;
+        assert_eq!(&bin[offset..offset + length], &bytes[..]);
     }
 
     #[test]
