@@ -62,8 +62,8 @@ cmake involved. The project itself is MIT licensed.
 
 ## How it is checked
 
-- Unit and property tests plus end-to-end tests: 301 total (266 lib, 5 main, 11 cli,
-  2 corpus, 15 e2e, 2 mcp), run by `cargo test`.
+- Unit and property tests plus end-to-end tests: 378 total (332 lib, 12 main, 13 cli,
+  2 corpus, 17 e2e, 2 mcp), 369 passing (9 lib tests are ignored), run by `cargo test`.
 - Corpus tests over real Bob scripts: eight upstream `.pipe` files checked in under
   `tests/corpus/` with their upstream paths, URLs and sha256 sums in `MANIFEST.md`. Two of
   them are recorded expected failures (a parser depth guard and an eval depth guard), so a
@@ -84,12 +84,12 @@ cmake involved. The project itself is MIT licensed.
 **Bob feature parity is not complete.** The README's "Known limits (honest)" and "Next
 steps" sections are the full list; the biggest items are:
 
-- The path tracer is a subset of Bob's renderer: no textures or texture coordinates, no
-  spot lights, no transparent RGBA output, and the sky is a gradient, not Bob's physical sky
-  (HDRI environments are supported). It has a QMC sampler, an OIDN denoiser, MIS for
-  analytic lights, emissive triangles and the sky, a smooth dielectric interface for
-  `transmission=`/`ior=` glass, depth of field, bloom and lens effects, and approximate
-  clearcoat/sheen.
+- The path tracer is a subset of Bob's renderer: the material texture is one PNG colour map
+  through box-projected UVs, and roughness/bump maps are not read. It has spot lights,
+  transparent RGBA output, Bob's physical sky and HDRI environments, a QMC sampler, an OIDN
+  denoiser, MIS for analytic lights, emissive triangles and the sky, a smooth dielectric
+  interface for `transmission=`/`ior=` glass, depth of field, bloom and lens effects, and
+  approximate clearcoat/sheen.
   Animation is the R6/R15 slice: no IK or physics, because Bob has none either - his
   `@anim` is per-frame script re-evaluation (`t`, `frame`, `frames`, `fps`) and his sources
   have no rig, joint, IK solver or physics step, so there is nothing to port; markers, `CurveAnimation` curves and face
