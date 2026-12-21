@@ -397,7 +397,11 @@ fn cli_exports_animation_json() {
         "r = rig(\"r6\")\n\
          clip(length=1, fps=30, name=\"E2E\")\n\
          pose(0, \"Neck\", (0, 0, 0))\n\
-         pose(1, \"Neck\", (0, 0, 20), style=\"Sine\", dir=\"InOut\")\n",
+         pose(1, \"Neck\", (0, 0, 20), style=\"Sine\", dir=\"InOut\", pos=(0, 0.5, 0))\n\
+         marker(0.5, \"beat\", value=2)\n\
+         curve(0, \"Right Shoulder\", (0, 0, 0, 1))\n\
+         curve(1, \"Right Shoulder\", (0, 0, 0.3827, 0.9239))\n\
+         face(0.25, \"JawDrop\", 0.5)\n",
     )
     .unwrap();
     let json_path = dir.join("anim.json");
@@ -417,6 +421,14 @@ fn cli_exports_animation_json() {
     let head = &value["keyframes"][1]["poses"][0]["children"][0]["children"][0];
     assert_eq!(head["name"], "Head");
     assert_eq!(head["easingStyle"], "Sine");
+    // The pose translation, marker, curve and face track all reach the file.
+    let position: Vec<f64> =
+        head["position"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert_eq!(position, [0.0, 0.5, 0.0]);
+    assert_eq!(value["markers"][0]["name"], "beat");
+    assert_eq!(value["markers"][0]["value"], 2.0);
+    assert_eq!(value["curveAnimation"]["curves"][0]["type"], "RotationCurve");
+    assert_eq!(value["faceTracks"][0]["name"], "JawDrop");
     // A script with no pose keys has nothing to export.
     let plain = dir.join("plain.pipe");
     std::fs::write(&plain, "box(1, 1, 1)\n").unwrap();
