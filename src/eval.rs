@@ -2851,32 +2851,15 @@ impl Evaluator {
         })?;
         let easing = easing_args(&args, span)?;
         let part = self.pose_part(&joint, span, "pose")?;
-        // A new keyframe is a snapshot of the pose around it (the nearest
-        // earlier key, else the nearest later one, else the rig's rest tree):
-        // keying one joint must not silently reset the others to identity.
-        let nearest = self
-            .clip
-            .keys
-            .iter()
-            .rev()
-            .find(|k| k.time <= time)
-            .or_else(|| self.clip.keys.first())
-            .map(|k| k.root.clone());
-        let default_tree = nearest.or_else(|| self.rig.as_ref().map(Rig::pose_tree));
-        let key = self.clip.key_mut(time, default_tree, None);
-        if key.root.find(&part).is_none() {
-            key.root.children.push(anim::PoseNode::identity(&part));
-        }
-        let node = key.root.find_mut(&part).expect("the part node exists");
+        // A new keyframe is a snapshot of the pose around it (see
+        // `Clip::key_part`): keying one joint must not reset the others.
         let euler = [euler.x as f64, euler.y as f64, euler.z as f64];
-        match args.point(99, "pos").or_else(|| args.point(99, "position")) {
-            Some(position) => node.set_pose(
-                euler,
-                [position.x as f64, position.y as f64, position.z as f64],
-                easing,
-            ),
-            None => node.set_euler(euler, easing),
-        }
+        let position = args
+            .point(99, "pos")
+            .or_else(|| args.point(99, "position"))
+            .map(|position| [position.x as f64, position.y as f64, position.z as f64]);
+        let default_tree = self.rig.as_ref().map(Rig::pose_tree);
+        self.clip.key_part(time, &part, euler, position, easing, default_tree);
         Ok(Value::None)
     }
 
@@ -2952,27 +2935,8 @@ impl Evaluator {
                 ));
             }
         };
-        let value = match kind {
-            CurveKind::Rotation => match numbers.len() {
-                4 => numbers,
-                3 => {
-                    let q = anim::euler_to_quat([numbers[0], numbers[1], numbers[2]]);
-                    vec![q.x as f64, q.y as f64, q.z as f64, q.w as f64]
-                }
-                _ => {
-                    return Err(EvalError::new(
-                        "curve: a rotation is (qx, qy, qz, qw) or an euler (rx, ry, rz)",
-                        span,
-                    ));
-                }
-            },
-            _ => {
-                if numbers.len() != 3 {
-                    return Err(EvalError::new("curve: a position is (x, y, z)", span));
-                }
-                numbers
-            }
-        };
+        let value = anim::curve_value(kind, &numbers)
+            .map_err(|message| EvalError::new(format!("curve: {message}"), span))?;
         self.clip.curve_mut(&part, kind).key_mut(time).value = value;
         Ok(Value::None)
     }

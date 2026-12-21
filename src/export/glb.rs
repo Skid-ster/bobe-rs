@@ -70,8 +70,14 @@ pub fn export_glb_scene(parts: &[Part], pivots: &[(String, Vec3)]) -> Vec<u8> {
 /// Write parts as a GLB, with the group pivots from `group(..., pivot=)` and,
 /// when `skin` is given, a glTF skin: the rig's joint nodes become an
 /// armature (joint list + inverse bind matrices) and each body part carries
-/// `JOINTS_0`/`WEIGHTS_0` (rigid, one joint per part), so Blender imports it
-/// as a skinned mesh on a real armature.
+/// `JOINTS_0`/`WEIGHTS_0`, so Blender imports it as a skinned mesh on a real
+/// armature.
+///
+/// The weights are smooth, not rigid: a vertex blends between its part's
+/// joint and the joint across a seam (the parent or a child in the pose tree)
+/// by its signed distance to that seam's plane, so the seam stays closed when
+/// a joint bends instead of splitting into two rigid blocks. Away from every
+/// seam a vertex is rigid on its own joint.
 ///
 /// A skinned part's mesh is written in world space and its node is a scene
 /// root: glTF ignores the transform of a node holding a skinned mesh, so a
@@ -98,6 +104,22 @@ pub fn export_glb_scene_with_skin(
             joint_slot.insert(path.as_str(), joint_slot.len() as u16);
         }
     }
+    // The rest-pose centre and smallest extent of every skinned body part, by
+    // joint path, and the blend seams between them: what the smooth weights
+    // need beyond the joint tree.
+    let mut rest_by_path: HashMap<String, (Vec3, f32)> = HashMap::new();
+    if let Some(skin) = skin {
+        for (index, part) in parts.iter().enumerate() {
+            let name = part.display_name(index);
+            if let (Some(path), Some(rest)) = (skin.joint_of(&name), part_rest(part)) {
+                rest_by_path.insert(path.to_string(), rest);
+            }
+        }
+    }
+    let seams = match skin {
+        Some(skin) => build_seams(skin, &rest_by_path, pivots, &joint_slot),
+        None => HashMap::new(),
+    };
     let mut skinned_part: Vec<bool> = vec![false; parts.len()];
 
     for (index, part) in parts.iter().enumerate() {
@@ -159,14 +181,20 @@ pub fn export_glb_scene_with_skin(
                 "NORMAL": normal_accessor,
             });
             if let Some(joint) = skinned_joint {
-                // A blocky body part is rigid: every vertex follows its joint
-                // with weight 1.
+                // Smooth across the seams: a vertex near the joint between
+                // this part and a neighbour blends the two joints, so a
+                // bent joint deforms instead of splitting.
+                let slot = joint_slot[joint];
+                let per_vertex = smooth_weights(
+                    &part.geometry.positions,
+                    slot,
+                    seams.get(&slot).map(Vec::as_slice).unwrap_or(&[]),
+                );
                 let (joints, weights) = push_skin_attributes(
                     &mut bin,
                     &mut buffer_views,
                     &mut accessors,
-                    joint_slot[joint] as u32,
-                    part.geometry.positions.len(),
+                    &per_vertex,
                 );
                 attributes["JOINTS_0"] = json!(joints);
                 attributes["WEIGHTS_0"] = json!(weights);
@@ -405,59 +433,177 @@ fn push_indices(
     accessor
 }
 
-/// `JOINTS_0` (u16 vec4) and `WEIGHTS_0` (f32 vec4) for a rigidly skinned
-/// part: every vertex is joint `joint` at weight 1. Returns the two accessors.
+/// The rest-pose centre and smallest bbox extent of a part, bob metres.
+/// Empty geometry has no rest box.
+fn part_rest(part: &Part) -> Option<(Vec3, f32)> {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for point in &part.geometry.positions {
+        min = min.min(*point);
+        max = max.max(*point);
+    }
+    if !min.is_finite() || !max.is_finite() {
+        return None;
+    }
+    Some(((min + max) * 0.5, (max - min).min_element().max(1e-6)))
+}
+
+/// A blend seam between one joint and an adjacent one (its parent or a child
+/// in the pose tree): vertices near it share the two joints.
+struct Seam {
+    /// The adjacent joint, as a slot in the glTF skin's joint list.
+    joint: u16,
+    /// Unit normal from this part's centre toward the neighbour's.
+    normal: Vec3,
+    /// The adjacent joint's pivot, bob metres.
+    pivot: Vec3,
+    /// Distance over which the blend falls from the neighbour to this joint.
+    half_width: f32,
+}
+
+/// The seams of every joint, keyed by its slot in the skin's joint list.
+fn build_seams(
+    skin: &Skin,
+    rest: &HashMap<String, (Vec3, f32)>,
+    pivots: &[(String, Vec3)],
+    slots: &HashMap<&str, u16>,
+) -> HashMap<u16, Vec<Seam>> {
+    let mut seams: HashMap<u16, Vec<Seam>> = HashMap::new();
+    fn parent(path: &str) -> Option<&str> {
+        path.rfind('/').map(|index| &path[..index])
+    }
+    for path in &skin.joints {
+        let (Some((centre, extent)), Some(&slot)) = (rest.get(path), slots.get(path.as_str()))
+        else {
+            continue;
+        };
+        let mut neighbours: Vec<(&str, bool)> = Vec::new();
+        if let Some(above) = parent(path) {
+            if skin.joints.iter().any(|joint| joint == above) {
+                neighbours.push((above, false));
+            }
+        }
+        for other in &skin.joints {
+            if parent(other) == Some(path.as_str()) {
+                neighbours.push((other, true));
+            }
+        }
+        for (other, is_child) in neighbours {
+            let (Some((other_centre, other_extent)), Some(&other_slot)) =
+                (rest.get(other), slots.get(other))
+            else {
+                continue;
+            };
+            let delta = *other_centre - *centre;
+            if delta.length() < 1e-6 {
+                continue;
+            }
+            // The seam is where the connecting motor sits: a child's pivot
+            // for a child, this joint's own pivot for the parent.
+            let seam_path = if is_child { other } else { path.as_str() };
+            seams.entry(slot).or_default().push(Seam {
+                joint: other_slot,
+                normal: delta.normalize(),
+                pivot: origin(pivots, seam_path),
+                half_width: 0.5 * extent.min(*other_extent),
+            });
+        }
+    }
+    seams
+}
+
+/// Smooth skin weights for one part's vertices: each vertex starts rigid on
+/// its own joint and takes half a neighbour's weight on the seam plane,
+/// falling to none one half-width away on its own side and to all of it on
+/// the neighbour's. Overlapping seams (a corner near two joints) share the
+/// weight and the four largest entries are kept, normalized to 1.
+fn smooth_weights(positions: &[Vec3], own: u16, seams: &[Seam]) -> Vec<[(u16, f32); 4]> {
+    positions
+        .iter()
+        .map(|vertex| {
+            let mut blends: Vec<(u16, f32)> = Vec::new();
+            let mut total = 0.0f32;
+            for seam in seams {
+                let distance = (*vertex - seam.pivot).dot(seam.normal);
+                let u = (distance / seam.half_width).clamp(-1.0, 1.0);
+                // An odd smoothstep: 0 on the seam, +/-1 at the ends.
+                let smooth = 0.5 * u * (3.0 - u * u);
+                let weight = 0.5 * (1.0 + smooth);
+                if weight > 1e-4 {
+                    blends.push((seam.joint, weight));
+                    total += weight;
+                }
+            }
+            let mut entries: Vec<(u16, f32)> = Vec::with_capacity(blends.len() + 1);
+            if total > 1.0 {
+                entries.extend(blends.iter().map(|(joint, weight)| (*joint, weight / total)));
+            } else {
+                entries.push((own, 1.0 - total));
+                entries.extend(blends);
+            }
+            entries.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let mut out = [(0u16, 0.0f32); 4];
+            let sum: f32 = entries.iter().take(4).map(|entry| entry.1).sum();
+            for (slot, entry) in out.iter_mut().zip(entries.iter().take(4)) {
+                *slot = (entry.0, entry.1 / sum);
+            }
+            out
+        })
+        .collect()
+}
+
+/// `JOINTS_0` (u16 vec4) and `WEIGHTS_0` (f32 vec4) from per-vertex
+/// joint/weight pairs. Returns the two accessors.
 fn push_skin_attributes(
     bin: &mut Vec<u8>,
     buffer_views: &mut Vec<Json>,
     accessors: &mut Vec<Json>,
-    joint: u32,
-    count: usize,
+    weights: &[[(u16, f32); 4]],
 ) -> (usize, usize) {
     pad_to_4(bin);
     let offset = bin.len();
-    for _ in 0..count {
-        for value in [joint as u16, 0, 0, 0] {
-            bin.extend_from_slice(&value.to_le_bytes());
+    for entry in weights {
+        for (joint, _) in entry {
+            bin.extend_from_slice(&joint.to_le_bytes());
         }
     }
     let view = buffer_views.len();
     buffer_views.push(json!({
         "buffer": 0,
         "byteOffset": offset,
-        "byteLength": count * 8,
+        "byteLength": weights.len() * 8,
         "target": 34962, // ARRAY_BUFFER
     }));
     let joints = accessors.len();
     accessors.push(json!({
         "bufferView": view,
         "componentType": 5123, // UNSIGNED_SHORT
-        "count": count,
+        "count": weights.len(),
         "type": "VEC4",
     }));
 
     pad_to_4(bin);
     let offset = bin.len();
-    for _ in 0..count {
-        for value in [1.0f32, 0.0, 0.0, 0.0] {
-            bin.extend_from_slice(&value.to_le_bytes());
+    for entry in weights {
+        for (_, weight) in entry {
+            bin.extend_from_slice(&weight.to_le_bytes());
         }
     }
     let view = buffer_views.len();
     buffer_views.push(json!({
         "buffer": 0,
         "byteOffset": offset,
-        "byteLength": count * 16,
+        "byteLength": weights.len() * 16,
         "target": 34962, // ARRAY_BUFFER
     }));
-    let weights = accessors.len();
+    let weight_accessor = accessors.len();
     accessors.push(json!({
         "bufferView": view,
         "componentType": 5126, // FLOAT
-        "count": count,
+        "count": weights.len(),
         "type": "VEC4",
     }));
-    (joints, weights)
+    (joints, weight_accessor)
 }
 
 /// A `MAT4` float accessor (inverse bind matrices), column-major.
@@ -559,6 +705,24 @@ mod tests {
         let count = entry["count"].as_u64().unwrap() as usize;
         (0..count * 4)
             .map(|i| u16::from_le_bytes(bin[offset + 2 * i..offset + 2 * i + 2].try_into().unwrap()))
+            .collect()
+    }
+
+    /// One mesh's vertices as (position, joints, weights).
+    fn skin_vertices(doc: &Json, bin: &[u8], mesh: usize) -> Vec<([f32; 3], [u16; 4], [f32; 4])> {
+        let attributes = &doc["meshes"][mesh]["primitives"][0]["attributes"];
+        let accessor = |name: &str| attributes[name].as_u64().unwrap() as usize;
+        let positions = accessor_f32(doc, bin, accessor("POSITION"));
+        let joints = accessor_u16(doc, bin, accessor("JOINTS_0"));
+        let weights = accessor_f32(doc, bin, accessor("WEIGHTS_0"));
+        (0..positions.len() / 3)
+            .map(|i| {
+                (
+                    [positions[3 * i], positions[3 * i + 1], positions[3 * i + 2]],
+                    [joints[4 * i], joints[4 * i + 1], joints[4 * i + 2], joints[4 * i + 3]],
+                    [weights[4 * i], weights[4 * i + 1], weights[4 * i + 2], weights[4 * i + 3]],
+                )
+            })
             .collect()
     }
 
@@ -675,8 +839,10 @@ mod tests {
     }
 
     #[test]
-    fn a_skin_writes_an_armature_and_rigid_weights() {
-        // Two joints a metre apart, one box part bound to the second.
+    fn a_skin_without_neighbours_writes_rigid_weights() {
+        // Two joints a metre apart, one box part bound to the second: the
+        // first joint has no geometry, so there is no seam to blend and the
+        // part stays rigid on its own joint.
         let mut hand = box_part("hand", Material::default(), Some(0.0));
         hand.group = Some("rig/root/hand".into());
         let pivots = vec![
@@ -738,6 +904,60 @@ mod tests {
         let accessor = primitive["attributes"]["POSITION"].as_u64().unwrap() as usize;
         assert_eq!(doc["accessors"][accessor]["min"][1].as_f64(), Some(0.0));
         assert_eq!(doc["accessors"][accessor]["max"][1].as_f64(), Some(6.0));
+    }
+
+    #[test]
+    fn a_skin_blends_weights_across_a_seam() {
+        // Two equal boxes meeting at z = 0, each driven by its own joint, both
+        // joint pivots on the seam plane. Across the seam the weights must
+        // blend 50/50 from both sides; away from it each box stays rigid.
+        let boxed = |name: &str, z0: f64, group: &str| Part {
+            name: Some(name.into()),
+            geometry: geom::box_mesh(2.0, 2.0, 2.0, Some(z0)),
+            material: Material::default(),
+            group: Some(group.into()),
+            shared: None,
+        };
+        let parts = [boxed("lower", -2.0, "rig/root/lower"), boxed("upper", 0.0, "rig/root/lower/upper")];
+        let pivots = vec![
+            ("rig/root".to_string(), Vec3::ZERO),
+            ("rig/root/lower".to_string(), Vec3::ZERO),
+            ("rig/root/lower/upper".to_string(), Vec3::ZERO),
+        ];
+        let skin = Skin {
+            root: "rig/root".into(),
+            joints: vec!["rig/root".into(), "rig/root/lower".into(), "rig/root/lower/upper".into()],
+            parts: vec![
+                ("lower".into(), "rig/root/lower".into()),
+                ("upper".into(), "rig/root/lower/upper".into()),
+            ],
+        };
+        let (doc, bin) = read_glb_bin(&export_glb_scene_with_skin(&parts, &pivots, Some(&skin)));
+
+        // Mesh 0 is the lower box (own joint slot 1, neighbour 2), mesh 1 the
+        // upper (own 2, neighbour 1).
+        for (mesh, own, neighbour) in [(0usize, 1u16, 2u16), (1, 2, 1)] {
+            let vertices = skin_vertices(&doc, &bin, mesh);
+            assert_eq!(vertices.len(), 24);
+            let mut blended = 0;
+            for (position, joints, weights) in &vertices {
+                let sum: f32 = weights.iter().sum();
+                assert!((sum - 1.0).abs() < 1e-6, "weights {weights:?} sum {sum}");
+                // Sorted: the largest weight first.
+                assert!(weights[0] >= weights[1] && weights[1] >= weights[2]);
+                // The box spans y -2..2 in glTF space; y = 0 is the seam face.
+                if position[1].abs() < 1e-6 {
+                    blended += 1;
+                    assert_eq!(*joints, [own, neighbour, 0, 0], "{joints:?}");
+                    assert!((weights[0] - 0.5).abs() < 1e-6, "{weights:?}");
+                    assert!((weights[1] - 0.5).abs() < 1e-6, "{weights:?}");
+                } else {
+                    assert_eq!(*joints, [own, 0, 0, 0], "{joints:?}");
+                    assert_eq!(*weights, [1.0, 0.0, 0.0, 0.0], "{weights:?}");
+                }
+            }
+            assert_eq!(blended, 12, "the seam ring: the top face and the top edges of the sides");
+        }
     }
 
     #[test]

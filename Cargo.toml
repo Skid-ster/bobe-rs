@@ -11,6 +11,10 @@ path = "src/lib.rs"
 name = "bobers"
 path = "src/main.rs"
 
+[[bin]]
+name = "bobers-mcp"
+path = "src/bin/bobers_mcp.rs"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
@@ -24,5 +28,10 @@ manifold-rust = "0.19.10"
 oidn = { git = "https://github.com/Twinklebear/oidn-rs", tag = "2.5.1", default-features = false, features = ["bundled"] }
 png = "0.18.1"
 rayon = "1.12.0"
+# The MCP server (bobers-mcp): the official Rust SDK, stdio transport only.
+rmcp = { version = "3.16", default-features = false, features = ["server", "transport-io", "macros"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 sobol_burley = "0.5.0"
+tokio = { version = "1", features = ["rt", "macros", "io-std"] }

@@ -593,6 +593,28 @@ pub fn quat_to_euler(q: Quat) -> [f64; 3] {
     [ex.to_degrees(), ey.to_degrees(), ez.to_degrees()]
 }
 
+/// A curve key's value from the numbers a caller gave: a rotation as a
+/// quaternion `(qx, qy, qz, qw)` or an euler `(rx, ry, rz)` converted to one,
+/// or a position `(x, y, z)`.
+pub fn curve_value(kind: CurveKind, numbers: &[f64]) -> Result<Vec<f64>, String> {
+    match kind {
+        CurveKind::Rotation => match numbers.len() {
+            4 => Ok(numbers.to_vec()),
+            3 => {
+                let q = euler_to_quat([numbers[0], numbers[1], numbers[2]]);
+                Ok(vec![q.x as f64, q.y as f64, q.z as f64, q.w as f64])
+            }
+            _ => Err("a rotation is (qx, qy, qz, qw) or an euler (rx, ry, rz)".into()),
+        },
+        _ => {
+            if numbers.len() != 3 {
+                return Err("a position is (x, y, z)".into());
+            }
+            Ok(numbers.to_vec())
+        }
+    }
+}
+
 /// A pose's `cframe` field: `[pos, X, Y, Look]` with `Look = -Z` (Roblox's
 /// `LookVector` is the part's -Z axis).
 pub fn euler_to_cframe(euler: [f64; 3], position: [f64; 3]) -> [f64; 12] {
@@ -933,6 +955,37 @@ impl Clip {
             }
         };
         &mut self.keys[index]
+    }
+
+    /// Key one part's pose at `time`: the new keyframe is a snapshot of the
+    /// nearest earlier key (else the nearest later one, else `default`), so
+    /// keying one joint does not silently reset the others.
+    pub fn key_part(
+        &mut self,
+        time: f64,
+        part: &str,
+        euler: [f64; 3],
+        position: Option<[f64; 3]>,
+        easing: Easing,
+        default: Option<PoseNode>,
+    ) -> &mut Keyframe {
+        let nearest = self
+            .keys
+            .iter()
+            .rev()
+            .find(|key| key.time <= time)
+            .or_else(|| self.keys.first())
+            .map(|key| key.root.clone());
+        let key = self.key_mut(time, nearest.or(default), None);
+        if key.root.find(part).is_none() {
+            key.root.children.push(PoseNode::identity(part));
+        }
+        let node = key.root.find_mut(part).expect("the part node exists");
+        match position {
+            Some(position) => node.set_pose(euler, position, easing),
+            None => node.set_euler(euler, easing),
+        }
+        key
     }
 
     /// The pose quaternion of `part` at time `t`: a rotation curve when one

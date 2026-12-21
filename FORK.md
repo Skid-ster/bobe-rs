@@ -37,7 +37,9 @@ bobeRS was built in milestones, each one checked against Bob's behaviour and sou
 9. Animation: R6/R15 rigs with Roblox's joint names and Motor6D frames, joint posing with
    per-key Roblox easing, a `KeyframeSequence` JSON reader/writer in the Studio export
    schema, live `t`/`frame`/`frames`/`fps` during a frame sweep, numbered PNG frames plus
-   GIF and y4m output, and a joint-hierarchy GLB export for Blender.
+   GIF and y4m output, and a joint-hierarchy GLB export for Blender with smooth skin
+   weights across joints. A stdio MCP server (`bobers-mcp`, over `rmcp`) exposes the rig
+   and clip tools to agents.
 
 The code was written by an AI agent in OpenCode sessions. Tests were the gate: the suite
 grew with each milestone, and the corpus and Blender proofs were checked separately.
@@ -54,13 +56,14 @@ cargo run -- spec
 ```
 
 Dependencies are `glam` (vector math), `manifold-rust` (boolean geometry), `serde_json`
-(GLB JSON), and `rayon` + `png` (the renderer), all permissive (MIT/Apache-2.0) and pure Rust.
-There is no C++ toolchain or cmake involved. The project itself is MIT licensed.
+(GLB JSON), `rayon` + `png` (the renderer) and `rmcp` + `tokio` + `schemars` + `serde` (the
+MCP server), all permissive (MIT/Apache-2.0) and pure Rust. There is no C++ toolchain or
+cmake involved. The project itself is MIT licensed.
 
 ## How it is checked
 
-- Unit and property tests plus end-to-end tests: 293 total (261 lib, 5 main, 11 cli,
-  2 corpus, 14 e2e), run by `cargo test`.
+- Unit and property tests plus end-to-end tests: 301 total (266 lib, 5 main, 11 cli,
+  2 corpus, 15 e2e, 2 mcp), run by `cargo test`.
 - Corpus tests over real Bob scripts: eight upstream `.pipe` files checked in under
   `tests/corpus/` with their upstream paths, URLs and sha256 sums in `MANIFEST.md`. Two of
   them are recorded expected failures (a parser depth guard and an eval depth guard), so a
@@ -87,12 +90,17 @@ steps" sections are the full list; the biggest items are:
   analytic lights, emissive triangles and the sky, a smooth dielectric interface for
   `transmission=`/`ior=` glass, depth of field, bloom and lens effects, and approximate
   clearcoat/sheen.
-  Animation is the R6/R15 slice: no IK or physics; markers, `CurveAnimation` curves and face
-  tracks are bobeRS clip-JSON data, not Roblox `AnimationClip` assets; the GLB armature is a
-  rigid skin (one joint per part, no smooth weights); R15 uses Studio's real proportions; and
-  the Blender bridge ignores bobeRS easing when it bakes frames. There is no MCP server:
-  driving Studio needs a Studio-side bridge plus an MCP service, which this crate does not
-  ship.
+  Animation is the R6/R15 slice: no IK or physics, because Bob has none either - his
+  `@anim` is per-frame script re-evaluation (`t`, `frame`, `frames`, `fps`) and his sources
+  have no rig, joint, IK solver or physics step, so there is nothing to port; markers, `CurveAnimation` curves and face
+  tracks are bobeRS clip-JSON data, not Roblox `AnimationClip` assets; the GLB armature is
+  skinned with smooth weights across joints (a seam vertex blends the two joints, proven in
+  the r6_rig Blender proof by posing the neck: the seam stays closed where a rigid head
+  would separate by 0.42 m); R15 uses Studio's real proportions; and
+  the Blender bridge ignores bobeRS easing when it bakes frames. `bobers-mcp` serves the rig
+  and clip tools over MCP (rmcp), but there is no Studio-side bridge - a plugin inside Studio
+  to receive the clip - so driving Studio directly is still not possible from this crate
+  alone; the KeyframeSequence JSON it writes is what such a bridge reads.
 - Bevel handles non-convex solids through Bob's boolean-cutter path (see the README); an
   open mesh is still refused, and a bad batch of cutters is skipped rather than forced.
 - One material per part: booleans and `add` keep the left side's material, and `mat` presets

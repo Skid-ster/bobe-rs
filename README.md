@@ -614,12 +614,14 @@ PIVOTS_OK
   part='Head' skinned=armature groups=7
   ...
 SKIN_OK
-BOUNDS min=(-1.0, -0.25, -1.5) max=(1.0, 0.25, 1.0) size=3.240
+WEIGHTS_OK blended={'Torso': 24, 'Head': 12, 'Left Arm': 12, 'Right Arm': 12, 'Left Leg': 12, 'Right Leg': 12}
+DEFORM_OK smooth_gap=0.000000 rigid_gap=0.422618
+BOUNDS min=(-1.0, -0.775, -1.5) max=(1.0, 0.342, 1.204) size=3.544
 ENGINE BLENDER_EEVEE
 RENDER_OK proof/r6_rig_render.png
 ```
 
-The GLB now carries a real glTF skin: the rig's joint nodes are the armature's joints (with inverse bind matrices), so Blender imports a 7-bone armature whose bone parentage is the Motor6D tree, and every body part is a skinned mesh with an armature modifier and one vertex group per joint. The pivots are checked numerically (Head 0.5 m above Torso, shoulders +/-0.5 m at 0.25 m, hips at -0.5 m). The render at `proof/r6_rig_render.png` is the blocky R6 character.
+The GLB now carries a real glTF skin: the rig's joint nodes are the armature's joints (with inverse bind matrices), so Blender imports a 7-bone armature whose bone parentage is the Motor6D tree, and every body part is a skinned mesh with an armature modifier and one vertex group per joint. The pivots are checked numerically (Head 0.5 m above Torso, shoulders +/-0.5 m at 0.25 m, hips at -0.5 m). The weights are smooth, not rigid: each vertex blends between its part's joint and the joint across a seam by signed distance to the seam plane, every vertex's weights sum to 1, and the seam rings carry two joints at half weight each (the Head's whole bottom ring blends with Torso). The proof then poses the neck 50 degrees: the head's bottom ring stays on the torso's top ring (gap 0.000000 m) where a rigid head would separate them by 0.422618 m. The render at `proof/r6_rig_render.png` is the blocky R6 character with the neck turned and the left arm raised, the seams bending smoothly.
 
 ### R6 animation proof
 
@@ -657,6 +659,38 @@ Reproduce the Blender side with:
 & "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" -b --python-exit-code 1 `
   --python proof\r6_anim_proof.py -- proof\r6_wave_walk_idle.json proof\r6_anim
 ```
+
+### MCP server
+
+`bobers-mcp` is a stdio Model Context Protocol server (the official Rust SDK, `rmcp`), so an agent can drive the rig and animation surface directly:
+
+| Tool | What it does |
+|---|---|
+| `rig_info` | a rig's joints (motors, parents, C0/C1 frames) and body parts, in Roblox studs |
+| `pose_clip` | builds a clip from pose keys, markers, `CurveAnimation` curves and face tracks; returns `KeyframeSequence` JSON, or writes it to `path` |
+| `write_rig_glb` | exports the rig as a skinned GLB with smooth weights |
+
+`cargo run --bin bobers-mcp` serves it on stdin/stdout. In OpenCode:
+
+```sh
+opencode mcp add bobers -- cargo run --bin bobers-mcp
+```
+
+or, in `opencode.jsonc`:
+
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "bobers": { "type": "local", "command": ["cargo", "run", "--bin", "bobers-mcp"] }
+    }
+  }
+}
+```
+
+`tests/mcp.rs` spawns the binary and speaks the protocol over stdio: the 2026-07-28 `server/discover` probe followed by requests without `initialize`, and the legacy `initialize` handshake followed by `tools/list` and a `tools/call` of all three tools.
+
+The server does not talk to Roblox Studio itself. Driving Studio needs a Studio-side bridge - a plugin inside Studio that receives the clip - and this crate does not ship one. The `KeyframeSequence` JSON `pose_clip` writes is exactly what such a bridge (the Studio R6 bridge) reads.
 
 ## Path tracer proof
 
@@ -964,15 +998,22 @@ The project itself is MIT licensed.
 - `units(...)` only records the scene's unit name, as in Bob: the geometry stays in metres.
   `t`, `frame`, `frames`, `fps` are live during a frame sweep (`render(frames=N)`) and the
   still-frame values otherwise.
-- Animation is the R6/R15 slice: no IK or physics, and marker events, `CurveAnimation`
+- Animation is the R6/R15 slice: no IK or physics - Bob has none either (his `@anim` is
+  just per-frame re-evaluation of the script with `t`, `frame`, `frames` and `fps`, and his
+  sources contain no rig, joint, IK solver or physics step to port), and marker events, `CurveAnimation`
   quaternion/vector curves and face-control tracks live in bobeRS's own clip JSON rather than
-  being loaded as Roblox `AnimationClip` assets. The GLB armature is a rigid skin (one joint
-  per body part, weight 1 - no smooth skin weights across joints). R15 uses Studio's real part
+  being loaded as Roblox `AnimationClip` assets. The GLB armature has smooth skin weights
+  across joints: a vertex blends between its part's joint and the neighbouring joint (parent
+  or child) by signed distance to the seam plane, so a bent joint deforms instead of
+  splitting (the proof poses the neck and keeps the seam gap at 0 where a rigid head would
+  separate by 0.42 m). R15 uses Studio's real part
   sizes and joint frames (`morpherEditorR15.rbxmx`, rounded to 1e-4 studs, left values on both
   sides), as do its joint names and part tree. The `partScale` default is
   0.5 m/stud, the scale the Studio R6 export uses. Easing is stored per pose (Roblox's
   `Pose.EasingStyle`/`EasingDirection`) and sampled by bobeRS; the Blender bridge bakes linear
-  interpolation and ignores it.
+  interpolation and ignores it. The `bobers-mcp` binary serves the rig and clip tools over
+  MCP, but driving Studio directly still needs a Studio-side bridge (a plugin receiving the
+  clip), which this crate does not ship.
 - Shell is Bob's offset approach (least-squares vertex offset + boolean), so a solid with a face
   narrower than the wall is refused rather than folded. `solidify` hollows a closed solid
   (Bob's closed shell) but thickens an open sheet, which Bob's own solidify (a shell) cannot do.
@@ -1019,7 +1060,9 @@ The project itself is MIT licensed.
 1. **Materials**: textures and texture coordinates, and true coat/sheen BRDFs.
 2. **Renderer depth**: solid-angle light sampling, contribution-aware light selection,
    spot lights, transparent RGBA output, and Bob's physical sky.
-3. **Animation, deeper**: IK, physics, smooth skin weights, and an MCP server so agents can
-   drive Studio directly.
+3. **Animation, deeper**: the Studio-side bridge (a Studio plugin) that lets `bobers-mcp`
+   drive Studio directly - the server itself ships now. IK and physics have no Bob
+   counterpart to port (his animation is the `@anim` frame sweep), so they are not planned
+   as parity work.
 4. **CLI parity, remaining**: `inspect` and strict outline validation (the model lane), and
    Bob's exact compact JSON rounding.
