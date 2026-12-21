@@ -199,15 +199,31 @@ impl Geometry {
 
         let mut boundary_edges = 0;
         let mut non_manifold_edges = 0;
-        for (forward, backward) in edges.values() {
+        // Bob's open_at: the middle of the first open or non-manifold edge in
+        // sorted (u, v) order, so a leak can be pointed at.
+        let mut first_bad: Option<(u32, u32)> = None;
+        for (&(u, v), &(forward, backward)) in &edges {
             let total = forward + backward;
-            if total == 1 {
+            let bad = if total == 1 {
                 boundary_edges += 1;
-            } else if !(*forward == 1 && *backward == 1) {
+                true
+            } else if !(forward == 1 && backward == 1) {
                 // More than two faces, or two faces running the same way.
                 non_manifold_edges += 1;
+                true
+            } else {
+                false
+            };
+            if bad && first_bad.is_none_or(|key| (u, v) < key) {
+                first_bad = Some((u, v));
             }
         }
+        let open_at = match first_bad {
+            Some((u, v)) => {
+                (welded_positions[u as usize] + welded_positions[v as usize]) * 0.5
+            }
+            None => Vec3::ZERO,
+        };
 
         let mut roots = std::collections::HashSet::new();
         for (vertex, is_used) in used.iter().enumerate() {
@@ -230,6 +246,18 @@ impl Geometry {
             })
             .sum();
 
+        // Bob's `area`: the sum of the triangle areas, in square metres.
+        let surface_area: f64 = self
+            .indices
+            .chunks_exact(3)
+            .map(|triangle| {
+                let a = self.positions[triangle[0] as usize].as_dvec3();
+                let b = self.positions[triangle[1] as usize].as_dvec3();
+                let c = self.positions[triangle[2] as usize].as_dvec3();
+                (b - a).cross(c - a).length() / 2.0
+            })
+            .sum();
+
         let (bbox_min, bbox_max) = self.bounds().unwrap_or_default();
 
         let watertight = boundary_edges == 0 && non_manifold_edges == 0;
@@ -247,9 +275,11 @@ impl Geometry {
             non_manifold_edges,
             shells,
             volume,
+            surface_area,
             bbox_min,
             bbox_max,
             genus,
+            open_at,
         }
     }
 }
@@ -266,10 +296,15 @@ pub struct Stats {
     pub shells: usize,
     /// Signed volume; the sum over shells, so overlapping shells count twice.
     pub volume: f64,
+    /// The total triangle area in square metres (Bob's `area`).
+    pub surface_area: f64,
     pub bbox_min: Vec3,
     pub bbox_max: Vec3,
     /// Euler-characteristic genus when watertight and a single shell.
     pub genus: Option<i64>,
+    /// The middle of the first open or non-manifold edge, to say where a leak
+    /// is (Bob's `open_at`); zero when the mesh is watertight.
+    pub open_at: Vec3,
 }
 
 impl Stats {
@@ -1446,6 +1481,25 @@ mod tests {
         assert!((s.volume - 48.0).abs() < 1e-3, "volume {}", s.volume);
         assert_eq!(s.bbox_min, Vec3::new(-1.0, -2.0, -3.0));
         assert_eq!(s.bbox_max, Vec3::new(1.0, 2.0, 3.0));
+    }
+
+    #[test]
+    fn stats_report_surface_area_and_where_a_leak_is() {
+        // A 2x4x6 box: 2*(2*4 + 2*6 + 4*6) = 88 square metres, no leak.
+        let s = box_mesh(2.0, 4.0, 6.0, None).stats();
+        assert!((s.surface_area - 88.0).abs() < 1e-5, "area {}", s.surface_area);
+        assert_eq!(s.open_at, Vec3::ZERO);
+
+        // One triangle: half a square metre, three boundary edges, and the
+        // leak sits on the first edge in sorted order, (0, 1).
+        let mut g = Geometry::new();
+        g.positions = vec![Vec3::ZERO, Vec3::X, Vec3::Y];
+        g.normals = vec![Vec3::Z; 3];
+        g.indices = vec![0, 1, 2];
+        let s = g.stats();
+        assert!((s.surface_area - 0.5).abs() < 1e-6, "area {}", s.surface_area);
+        assert_eq!(s.boundary_edges, 3);
+        assert_eq!(s.open_at, Vec3::new(0.5, 0.0, 0.0));
     }
 
     #[test]

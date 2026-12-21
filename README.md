@@ -33,7 +33,8 @@ y4m), with the geometry checks Bob-style tools report.
   `smooth`/`flat` shading, `mat` with Bob's named presets, `inst` copies and `group` (a GLB
   node hierarchy).
 - Runtime names: `units("mm")` records the scene's unit (geometry stays metres, as in Bob),
-  `del("name")` drops a part and its variable, and `t`, `frame`, `frames`, `fps` are the
+  `del("name")` drops a part and its variable, `print(...)` and `clearance(a, b)` write to the
+  run's log, and `t`, `frame`, `frames`, `fps` are the
   animation time (a still is frame 0 of 1 at 30 fps; during `render(frames=N)` they are live).
 - Animation: `rig("r6")`/`rig("r15")` build a blocky character with named joints,
   `pose(t, joint, (rx, ry, rz), pos=, style=, dir=)` keys joint eulers and translations with
@@ -255,12 +256,16 @@ cargo run -- spec
 that requires a picture output. `--json` prints one JSON line per run in Bob's shape:
 `{"script":..., "ok":true, "elapsed_ms":..., "parts": {"mug": {...}}, ...}`, where each part has
 Bob's fields - `faces`, `watertight`, `volume`, `bbox_min`, `bbox_max`, `components` (when not
-one), `genus` (when not 0), `boundary_edges`/`non_manifold_edges` (when not watertight) -
-plus `verts` and `tris`, and the `lights`, `written` and `render` summaries when there is
-something to report. `--full` implies `--json` and keeps every field, with exact numbers and
-`eval_ms`. bobeRS adds `script`, `set`, `units` and a `material` object;
-it has no `warnings`, `log`, `open_at`, `surface_area` or material-name data (see Known
-limits). `--quiet`/`-q` silences a run (files are still written; as in Bob it also silences
+one), `genus` (when not 0), `material` (its name, when not `default`), `boundary_edges`/
+`non_manifold_edges` (when not watertight) and `open_at` (the middle of the first leak) - plus
+`verts`, `tris` and `surface_area` with `--full`, and the `lights`, `warnings`, `log`, `written`
+and `render` summaries when there is something to report. `--full` implies `--json` and keeps
+every field, with exact numbers and `eval_ms`. bobeRS adds `script`, `set` and `units`, and a
+`surface` object with the material's colour/metallic/roughness (Bob's `material` field is only
+the name). Warnings are Bob's: a material name that is no preset, a named material dropped by a
+union, a cut that misses, a part left empty, and parts that almost touch (within 2% of the
+smaller one's size, up to 8 parts). `print(...)` and `clearance(a, b)` fill the `log`.
+`--quiet`/`-q` silences a run (files are still written; as in Bob it also silences
 `--json`).
 `--out-dir DIR` is Bob's batch: every script (and every `--variant` of it) runs and writes
 `DIR/<stem>.<ext>` (`DIR/<stem>_<k>.<ext>` for variant k), with one JSON line per run;
@@ -985,12 +990,12 @@ The project itself is MIT licensed.
 - GLB uses unsigned-int indices and one primitive per part; no texture coordinates. Group
   nodes and inst sharing are GLB-only (OBJ writes flat objects).
 - CLI parity is partial. `inspect` is missing (there is no OBJ/STL mesh loader in the base),
-  `--strict`/`--no-strict` are accepted but bobeRS has no strict outline validation to switch,
-  and a `--variant` with `--out` keeps bobeRS's numbered outputs instead of Bob's batch error.
-  The JSON has no `warnings`, `log`, `open_at` (where a leak is), `surface_area` or material
-  name (`material` is a bobeRS object of colour/metallic/roughness), and its numbers are
-  full-precision serde_json while Bob's compact form rounds to 4 significant digits
-  (`--full` is exact in both).
+  `--strict`/`--no-strict` are accepted but bobeRS has no strict outline validation to switch
+  (the model lane owns the importer and inspect), and a `--variant` with `--out` keeps bobeRS's
+  numbered outputs instead of Bob's batch error. JSON numbers are full-precision serde_json
+  while Bob's compact form rounds to 4 significant digits (`--full` is exact in both); Bob's
+  `material` is the name while bobeRS adds the `surface` object of
+  colour/metallic/roughness, and named colours like `"ceramic"` are a bobeRS extension.
 
 ## Next steps
 

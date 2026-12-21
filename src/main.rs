@@ -159,6 +159,7 @@ cli         bobers eval script.pipe                    build and print part chec
             bobers eval script.pipe --out-dir out --ext glb --ext obj
             bobers eval script.pipe --out-dir out --variant "w=2"   out/script_0.glb
             bobers render script.pipe --out out.png   eval that needs a picture output
+            print(...) clearance(a, b)                write to the JSON "log"
             bobers spec [topic]                        this text, or one section
 "##;
 
@@ -481,11 +482,18 @@ fn eval_run(plan: &Plan, o: &Options, source: &Result<String, String>) -> Result
         if let Some(label) = &plan.label {
             println!("-- set: {label}");
         }
+        // Bob prints warnings to stderr and the log after the parts.
+        for warning in &output.warnings {
+            eprintln!("warning: {warning}");
+        }
         for (i, part) in output.parts.iter().enumerate() {
             println!("{}", part_summary(part, i));
         }
         if output.units != "m" {
             println!("units: {}", output.units);
+        }
+        for line in &output.log {
+            println!("{line}");
         }
     }
 
@@ -913,10 +921,9 @@ fn part_summary(part: &Part, index: usize) -> String {
 }
 
 /// A part's checks in Bob's JSON shape: `faces`, `watertight`, `components`,
-/// `genus`, `volume`, the bbox, and (full or not watertight) the leak counts.
-/// `material` is bobeRS's object: Bob writes a material name, which bobeRS does
-/// not have. `verts`, `tris` and `surface_area` are full-only in Bob; bobeRS has
-/// no surface area, and no `open_at` for where a leak is.
+/// `genus`, `volume`, the bbox, `surface_area` (full only), `material` (the
+/// material's name), the leak counts and `open_at` (where the first leak is).
+/// bobeRS adds a `surface` object with the material's colour/metallic/roughness.
 fn part_json(part: &Part, full: bool) -> serde_json::Value {
     let stats = part.geometry.stats();
     let mut map = serde_json::Map::new();
@@ -946,25 +953,34 @@ fn part_json(part: &Part, full: bool) -> serde_json::Value {
     if full {
         map.insert("verts".into(), stats.vertices.into());
         map.insert("tris".into(), stats.triangles.into());
+        map.insert("surface_area".into(), stats.surface_area.into());
+    }
+    if full || part.material.name != "default" {
+        map.insert("material".into(), part.material.name.clone().into());
+    }
+    if full || !stats.watertight() {
+        map.insert("boundary_edges".into(), stats.boundary_edges.into());
+        map.insert("non_manifold_edges".into(), stats.non_manifold_edges.into());
+    }
+    if !stats.watertight() {
+        map.insert(
+            "open_at".into(),
+            serde_json::json!([stats.open_at.x, stats.open_at.y, stats.open_at.z]),
+        );
     }
     map.insert(
-        "material".into(),
+        "surface".into(),
         serde_json::json!({
             "color": part.material.color,
             "metallic": part.material.metallic,
             "roughness": part.material.roughness,
         }),
     );
-    if full || !stats.watertight() {
-        map.insert("boundary_edges".into(), stats.boundary_edges.into());
-        map.insert("non_manifold_edges".into(), stats.non_manifold_edges.into());
-    }
     serde_json::Value::Object(map)
 }
 
-/// Bob's per-run JSON line: `ok`, `elapsed_ms`, `parts`, `lights`, `written` and
-/// `render`, plus bobeRS's `script`, `set` and `units`. Bob's `warnings` and
-/// `log` have no bobeRS source yet.
+/// Bob's per-run JSON line: `ok`, `elapsed_ms`, `parts`, `lights`, `warnings`,
+/// `log`, `written` and `render`, plus bobeRS's `script`, `set` and `units`.
 fn output_json(
     plan: &Plan,
     output: &eval::EvalOutput,
@@ -994,6 +1010,12 @@ fn output_json(
     map.insert("units".into(), output.units.clone().into());
     if plan.full || !output.scene.lights.is_empty() {
         map.insert("lights".into(), output.scene.lights.len().into());
+    }
+    // Bob's lists: left out when empty unless --full keeps every field.
+    for (key, values) in [("warnings", &output.warnings), ("log", &output.log)] {
+        if !values.is_empty() || plan.full {
+            map.insert(key.into(), serde_json::json!(values));
+        }
     }
     if !written.is_empty() || plan.full {
         map.insert("written".into(), serde_json::json!(written));
@@ -1091,6 +1113,7 @@ mod tests {
         let cli = spec_text("cli").unwrap();
         assert!(cli.starts_with("cli "), "{cli}");
         assert!(cli.contains("bobers eval script.pipe"));
+        assert!(cli.contains("clearance"));
         assert!(!cli.contains("shapes"));
         assert!(spec_text("shapes").unwrap().contains("box(w"));
         assert!(spec_text("nope").is_err());

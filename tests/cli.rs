@@ -200,8 +200,10 @@ fn json_has_bobs_part_fields() {
     // leaves out components (one) and keeps genus.
     assert!(parts["mug"].get("components").is_none(), "{:?}", parts["mug"]);
     assert_eq!(parts["mug"]["genus"], 1);
-    // bobeRS's own fields: a material object and the scene unit.
-    assert!(saucer["material"]["color"].is_array());
+    // bobeRS's own field: a surface object (Bob's material field is the name).
+    assert!(saucer["surface"]["color"].is_array());
+    // The default material is left out, as in Bob.
+    assert!(saucer.get("material").is_none(), "{saucer:?}");
     assert_eq!(value["units"], "m");
 
     // --full keeps every field, exact.
@@ -217,6 +219,64 @@ fn json_has_bobs_part_fields() {
     assert_eq!(saucer["genus"], 0);
     assert!(saucer["boundary_edges"].is_u64());
     assert!(saucer["non_manifold_edges"].is_u64());
+    // --full keeps the material name and the surface area too.
+    assert_eq!(saucer["material"], "default");
+    assert!(saucer["surface_area"].as_f64().is_some_and(|area| area > 0.0), "{saucer}");
+    // A watertight part has no open_at even in full mode, as in Bob.
+    assert!(saucer.get("open_at").is_none(), "{saucer}");
+}
+
+#[test]
+fn json_has_bobs_warnings_log_and_open_at() {
+    let dir = scratch("json-warnings");
+    let script = dir.join("fields.pipe");
+    std::fs::write(
+        &script,
+        "w = box(1, 1, 1)\n\
+         b = box(1, 1, 1) | mat(\"gold\")\n\
+         c = w | add(b)\n\
+         s = box(1, 1, 1) | mat(\"steel\") | move(3, 0, 0)\n\
+         q = box(1, 1, 1)\n\
+         r = box(1, 1, 1) | move(1.01, 1.01, 1.01)\n\
+         p = revolve([(0, 0), (1, 0), (1, 1)]) | move(-3, 0, 0)\n\
+         print(\"hello\", 2)\n\
+         d = clearance(box(1, 1, 1), box(1, 1, 1) | move(2, 0, 0))\n",
+    )
+    .unwrap();
+    let result = bobers(&["eval", script.to_str().unwrap(), "--json"]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let line = &json_lines(&result)[0];
+    // Bob's material field is the name; a default material is left out.
+    assert_eq!(line["parts"]["s"]["material"], "steel");
+    assert!(line["parts"]["c"].get("material").is_none(), "{line}");
+    // A leaky part says where the first leak is, and keeps its edge counts.
+    let p = &line["parts"]["p"];
+    assert!(p["boundary_edges"].as_u64().is_some_and(|n| n > 0), "{p}");
+    assert_eq!(p["open_at"].as_array().map(Vec::len), Some(3), "{p}");
+    assert!(line["parts"]["q"].get("open_at").is_none(), "{line}");
+    // The warnings and log lists are Bob's.
+    let warnings = line["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("mat \"gold\" lost"))),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("almost touch"))),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        line["log"],
+        serde_json::json!(["hello 2 ", "clearance: 1.0000"])
+    );
+
+    // Text mode: warnings on stderr, the log on stdout, as Bob prints them.
+    let result = bobers(&["eval", script.to_str().unwrap()]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("warning: "), "{stderr}");
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(stdout.contains("hello 2"), "{stdout}");
+    assert!(stdout.contains("clearance: 1.0000"), "{stdout}");
 }
 
 #[test]

@@ -22,6 +22,8 @@ use crate::render;
 /// A simple surface material. Colour is sRGB, 0..1, as Bob and CSS use it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Material {
+    /// Bob's material name: `"default"` until `mat("...")` names one.
+    pub name: String,
     pub color: [f32; 3],
     pub metallic: f32,
     pub roughness: f32,
@@ -43,6 +45,7 @@ pub struct Material {
 impl Default for Material {
     fn default() -> Self {
         Self {
+            name: "default".to_string(),
             color: [0.8, 0.8, 0.8],
             metallic: 0.0,
             roughness: 0.5,
@@ -352,6 +355,11 @@ pub struct EvalOutput {
     pub clip: Option<Clip>,
     /// The skinned armature a `rig(...)` built, for a GLB export.
     pub skin: Option<crate::anim::Skin>,
+    /// Warnings the run collected (Bob's `warnings`): a dropped material, a
+    /// cut that missed, parts that almost touch, ...
+    pub warnings: Vec<String>,
+    /// Lines `print(...)` and `clearance(...)` wrote (Bob's `log`).
+    pub log: Vec<String>,
 }
 
 /// A user function made by `def`.
@@ -416,6 +424,8 @@ fn eval_on_this_thread(program: &Program, frame: Frame) -> Result<EvalOutput, Ev
         clip: Clip::new(),
         rig_parts: Vec::new(),
         skin: None,
+        warnings: Vec::new(),
+        log: Vec::new(),
     };
     for stmt in &program.stmts {
         match stmt {
@@ -459,6 +469,7 @@ fn eval_on_this_thread(program: &Program, frame: Frame) -> Result<EvalOutput, Ev
     // current time, once every pose() key has been recorded.
     evaluator.apply_animation();
     let clip = if evaluator.clip.is_empty() { None } else { Some(evaluator.clip) };
+    let warnings = finish_warnings(&evaluator.parts, std::mem::take(&mut evaluator.warnings));
     let mut vars = HashMap::new();
     for (name, value) in evaluator.vars {
         vars.insert(name, value);
@@ -471,6 +482,8 @@ fn eval_on_this_thread(program: &Program, frame: Frame) -> Result<EvalOutput, Ev
         scene: evaluator.scene,
         clip,
         skin: evaluator.skin,
+        warnings,
+        log: evaluator.log,
     })
 }
 
@@ -509,6 +522,10 @@ struct Evaluator {
     rig_parts: Vec<usize>,
     /// The skinned armature of the last `rig(...)`, for a GLB export.
     skin: Option<anim::Skin>,
+    /// Warnings collected while running (Bob's `scene.warn`).
+    warnings: Vec<String>,
+    /// Lines `print(...)` and `clearance(...)` logged (Bob's `scene.log`).
+    log: Vec<String>,
 }
 
 impl Evaluator {
@@ -522,6 +539,11 @@ impl Evaluator {
             return;
         }
         self.vars.push((name.to_string(), value));
+    }
+
+    /// Record a warning with Bob's `line N: ` prefix.
+    fn warn(&mut self, span: Span, message: String) {
+        self.warnings.push(format!("line {}: {message}", span.line));
     }
 
     fn find_fn(&self, name: &str) -> Option<usize> {
@@ -1272,6 +1294,37 @@ impl Evaluator {
                 }
                 Ok(Value::None)
             }
+            "print" => {
+                // Bob's print: each value shown, then a space, one log line.
+                let mut line = String::new();
+                for arg in &call.args {
+                    match arg {
+                        Arg::Positional(expr) => {
+                            let value = self.eval_expr(expr)?;
+                            line.push_str(&show(&value));
+                            line.push(' ');
+                        }
+                        Arg::Named { name, value, .. } => {
+                            let _ = self.eval_expr(value)?;
+                            return Err(EvalError::new(
+                                format!("print: `{name}` is a keyword; print takes values"),
+                                call.span,
+                            ));
+                        }
+                    }
+                }
+                self.log.push(line);
+                Ok(Value::None)
+            }
+            "clearance" => {
+                // The smallest gap between two meshes, logged as Bob does.
+                let map = bind(call, &["a", "b"], &["a", "b"])?;
+                let a = self.mesh_arg(&map, "a", call.span)?;
+                let b = self.mesh_arg(&map, "b", call.span)?;
+                let distance = clearance(&a.geometry, &b.geometry, f64::INFINITY);
+                self.log.push(format!("clearance: {distance:.4}"));
+                Ok(Value::Num(distance))
+            }
             // ------------------------------------------------------ animation
             "rig" => self.make_rig(call),
             "pose" => self.pose(call),
@@ -1861,6 +1914,19 @@ impl Evaluator {
                         boolean::boolean(&mesh.geometry, &tool.geometry, BoolOp::Union).map_err(
                             |error| EvalError::new(format!("`add` failed: {error}"), call.span),
                         )?;
+                    // A part has one material: say when the tool's is dropped,
+                    // as Bob does (only a named tool material is worth saying).
+                    let (tool_name, kept_name) =
+                        (&tool.material.name, &mesh.material.name);
+                    if tool_name != "default" && tool_name != kept_name {
+                        let warning = format!(
+                            "line {}: add: mat \"{}\" lost, the union keeps \"{}\"",
+                            call.span.line, tool_name, kept_name
+                        );
+                        if !self.warnings.contains(&warning) {
+                            self.warnings.push(warning);
+                        }
+                    }
                 }
             }
             "cut" | "intersect" | "union" | "subtract" | "difference" => {
@@ -1871,6 +1937,17 @@ impl Evaluator {
                     "intersect" => BoolOp::Intersect,
                     _ => BoolOp::Union,
                 };
+                // Bob says when a cut's tool box misses the part entirely: the
+                // usual slip is a cutter at the wrong place.
+                if op == BoolOp::Cut {
+                    if let (Some((blo, bhi)), Some((tlo, thi))) =
+                        (mesh.geometry.bounds(), other.geometry.bounds())
+                    {
+                        if !boxes_overlap(blo, bhi, tlo, thi, 0.0) {
+                            self.warn(call.span, "cut misses the part".to_string());
+                        }
+                    }
+                }
                 mesh.geometry = boolean::boolean(&mesh.geometry, &other.geometry, op).map_err(
                     |error| EvalError::new(format!("`{}` failed: {error}", call.name), call.span),
                 )?;
@@ -1900,30 +1977,45 @@ impl Evaluator {
                     &[
                         "name", "color", "metallic", "roughness", // stored
                         "emission", "emissive", "transmission", "ior", "clearcoat", "sheen",
-                        "scale", "alpha", "depth", "shader", "color2", "bump", // checked, not stored
+                        "scale", "alpha", "depth", "shader", "color2", "bump", "faces", // checked, not stored
                     ],
                 )?;
                 // These material fields are evaluated (so errors still surface)
                 // but have no effect yet.
-                for key in ["scale", "alpha", "depth", "shader", "color2", "bump"] {
+                for key in ["scale", "alpha", "depth", "shader", "color2", "bump", "faces"] {
                     if let Some((expr, _)) = map.get(key) {
                         let _ = self.eval_expr(expr)?;
                     }
                 }
+                // Sculta's faces= paints only some faces; Bob has one material a part.
+                if map.contains_key("faces") {
+                    self.warn(
+                        call.span,
+                        "mat(faces=) is not supported: the material covers the whole part"
+                            .to_string(),
+                    );
+                }
+                let mut known_name = true;
                 if let Some((expr, span)) = map.get("name") {
                     let value = self.eval_expr(expr)?;
                     match &value {
                         Value::Str(name) | Value::Sym(name) => {
+                            known_name = false;
                             if let Some(preset) = material_preset(name) {
                                 mesh.material = preset;
+                                known_name = true;
                             } else if name.starts_with('#') {
                                 // A hex-looking name is a colour attempt: validate it.
                                 mesh.material.color = parse_color_str(name)
                                     .map_err(|message| EvalError::new(message, *span))?;
+                                known_name = true;
                             } else if let Ok(color) = parse_color_str(name) {
                                 mesh.material.color = color;
+                                known_name = true;
                             }
                             // Any other word is just a material name: no preset.
+                            // Bob keeps the name whatever it resolved to.
+                            mesh.material.name = name.clone();
                         }
                         other => mesh.material.color = parse_color(other, *span)?,
                     }
@@ -1956,6 +2048,17 @@ impl Evaluator {
                 }
                 if let Some(sheen) = self.num_optional(&map, "sheen")? {
                     mesh.material.sheen = sheen.clamp(0.0, 1.0) as f32;
+                }
+                // Bob warns when a material name resolved to nothing and no
+                // keyword argument gave the material anything: it will look plain.
+                if !known_name && !map.keys().any(|key| key != "name") {
+                    self.warn(
+                        call.span,
+                        format!(
+                            "mat(\"{}\") is no preset, so it looks plain; give color= etc. (see `bobers spec operations`)",
+                            mesh.material.name
+                        ),
+                    );
                 }
             }
             other => {
@@ -3828,6 +3931,195 @@ fn parse_color_str(text: &str) -> Result<[f32; 3], String> {
         .ok_or_else(|| format!("unknown colour `{text}`"))
 }
 
+/// Bob's `boxes_overlap`: two axis-aligned boxes that touch within `pad`.
+fn boxes_overlap(alo: Vec3, ahi: Vec3, blo: Vec3, bhi: Vec3, pad: f32) -> bool {
+    !(ahi.x < blo.x - pad
+        || bhi.x < alo.x - pad
+        || ahi.y < blo.y - pad
+        || bhi.y < alo.y - pad
+        || ahi.z < blo.z - pad
+        || bhi.z < alo.z - pad)
+}
+
+/// The distance from a point to a triangle, Bob's `point_tri_dist` (computed in
+/// f64 from the f32 positions, as Bob's numbers are f64).
+fn point_tri_dist(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
+    let (p, a, b, c) = (p.as_dvec3(), a.as_dvec3(), b.as_dvec3(), c.as_dvec3());
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return ap.length();
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return bp.length();
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return (p - (a + ab * v)).length();
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return cp.length();
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return (p - (a + ac * w)).length();
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return (p - (b + (c - b) * w)).length();
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    (p - (a + ab * v + ac * w)).length()
+}
+
+/// The smallest distance from a vertex of either mesh to a triangle of the
+/// other, or `cap` if none is smaller; vertices farther than `cap` from the
+/// other mesh's box are skipped (Bob's `clearance`).
+fn clearance(a: &Geometry, b: &Geometry, cap: f64) -> f64 {
+    let (alo, ahi) = a.bounds().unwrap_or_default();
+    let (blo, bhi) = b.bounds().unwrap_or_default();
+    let mut best = cap;
+    let triangles = |g: &Geometry| -> Vec<[Vec3; 3]> {
+        g.indices
+            .chunks_exact(3)
+            .map(|t| {
+                [
+                    g.positions[t[0] as usize],
+                    g.positions[t[1] as usize],
+                    g.positions[t[2] as usize],
+                ]
+            })
+            .collect()
+    };
+    let (ta, tb) = (triangles(a), triangles(b));
+    for p in &a.positions {
+        if boxes_overlap(*p, *p, blo, bhi, best as f32) {
+            for t in &tb {
+                let d = point_tri_dist(*p, t[0], t[1], t[2]);
+                if d < best {
+                    best = d;
+                }
+            }
+        }
+    }
+    for p in &b.positions {
+        if boxes_overlap(*p, *p, alo, ahi, best as f32) {
+            for t in &ta {
+                let d = point_tri_dist(*p, t[0], t[1], t[2]);
+                if d < best {
+                    best = d;
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Whether some vertex of `p` lies inside `q`.
+fn any_inside(p: &Geometry, q: &Geometry) -> bool {
+    p.positions.iter().any(|v| inside(*v, q))
+}
+
+/// Point-in-solid by ray parity against the triangles, with Bob's three
+/// directions and a 2-of-3 vote.
+fn inside(p: Vec3, g: &Geometry) -> bool {
+    let dirs = [
+        Vec3::new(0.5773502, 0.5773503, 0.5773504),
+        Vec3::new(-0.31, 0.83, -0.46),
+        Vec3::new(0.71, -0.29, 0.64),
+    ];
+    let mut votes = 0;
+    for d0 in dirs {
+        let d = d0.normalize();
+        let mut count = 0;
+        for t in g.indices.chunks_exact(3) {
+            let a = g.positions[t[0] as usize];
+            let b = g.positions[t[1] as usize];
+            let c = g.positions[t[2] as usize];
+            let e1 = b - a;
+            let e2 = c - a;
+            let pv = d.cross(e2);
+            let det = e1.dot(pv);
+            if det.abs() < 1e-14 {
+                continue;
+            }
+            let inv = 1.0 / det;
+            let tv = p - a;
+            let u = tv.dot(pv) * inv;
+            if u < 0.0 || u > 1.0 {
+                continue;
+            }
+            let qv = tv.cross(e1);
+            let v = d.dot(qv) * inv;
+            if v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            if e2.dot(qv) * inv > 1e-9 {
+                count += 1;
+            }
+        }
+        if count % 2 == 1 {
+            votes += 1;
+        }
+    }
+    votes >= 2
+}
+
+/// The warnings of a finished run: the eval warnings in `out`, then each part
+/// left empty, then each pair of parts that come within 2% of the smaller
+/// one's size without touching or overlapping - most likely a mistake, like a
+/// handle ending just off its cup. Pairs are skipped above 8 parts and for
+/// large meshes, as in Bob's `warnings`.
+fn finish_warnings(parts: &[Part], mut out: Vec<String>) -> Vec<String> {
+    for (i, part) in parts.iter().enumerate() {
+        if part.geometry.indices.is_empty() {
+            out.push(format!(
+                "part \"{}\" is empty: its cut or intersect left nothing",
+                part.display_name(i)
+            ));
+        }
+    }
+    if parts.len() <= 8 {
+        for i in 0..parts.len() {
+            for j in i + 1..parts.len() {
+                let (a, b) = (&parts[i].geometry, &parts[j].geometry);
+                let (Some((alo, ahi)), Some((blo, bhi))) = (a.bounds(), b.bounds()) else {
+                    continue;
+                };
+                let t = (ahi - alo).length().min((bhi - blo).length()) as f64 * 0.02;
+                if boxes_overlap(alo, ahi, blo, bhi, t as f32)
+                    && a.vertex_count() * b.vertex_count() < 1_000_000
+                {
+                    let d = clearance(a, b, t);
+                    if d > t * 1e-4 && d < t && !any_inside(a, b) && !any_inside(b, a) {
+                        out.push(format!(
+                            "parts \"{}\" and \"{}\" almost touch (gap {:.4}); join them with add() or move one",
+                            parts[i].display_name(i),
+                            parts[j].display_name(j),
+                            d
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4409,6 +4701,78 @@ mod tests {
         assert_eq!(material.metallic, 0.0);
         assert_eq!(material.color, [0.5, 0.6, 0.3]);
         assert!((material.roughness - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn materials_keep_bobs_name() {
+        let out = eval_src("box(1, 1, 1) | mat(\"gold\")").unwrap();
+        assert_eq!(out.parts[0].material.name, "gold");
+        // The default material is Bob's "default".
+        let out = eval_src("box(1, 1, 1)").unwrap();
+        assert_eq!(out.parts[0].material.name, "default");
+        // A hex name is kept as the name, as Bob keeps it.
+        let out = eval_src("box(1, 1, 1) | mat(\"#336699\")").unwrap();
+        assert_eq!(out.parts[0].material.name, "#336699");
+        // Later settings keep the name: only a name argument changes it.
+        let out = eval_src("box(1, 1, 1) | mat(\"gold\", color=(1, 0, 0))").unwrap();
+        assert_eq!(out.parts[0].material.name, "gold");
+        assert_eq!(out.parts[0].material.color, [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn warnings_collect_what_bob_warns_about() {
+        // An unknown name with nothing else: it looks plain.
+        let out = eval_src("box(1, 1, 1) | mat(\"leaves\")").unwrap();
+        assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+        assert!(out.warnings[0].starts_with("line 1: "), "{:?}", out.warnings);
+        assert!(out.warnings[0].contains("no preset"), "{:?}", out.warnings);
+        // A keyword argument gives it something: no warning.
+        let out = eval_src("box(1, 1, 1) | mat(\"leaves\", roughness=0.4)").unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        // A tool's named material is dropped by a union.
+        let out = eval_src("a = box(1, 1, 1)\nb = box(1, 1, 1) | mat(\"gold\")\na | add(b)").unwrap();
+        assert!(
+            out.warnings.iter().any(|w| w.contains("mat \"gold\" lost")),
+            "{:?}",
+            out.warnings
+        );
+        // A cut whose tool misses the part entirely.
+        let out = eval_src("box(1, 1, 1) | cut(box(0.5, 0.5, 0.5) | move(5, 0, 0))").unwrap();
+        assert!(
+            out.warnings.iter().any(|w| w.contains("cut misses")),
+            "{:?}",
+            out.warnings
+        );
+        // A part a cut or intersect left empty.
+        let out =
+            eval_src("box(1, 1, 1) | intersect(box(1, 1, 1) | move(5, 0, 0))").unwrap();
+        assert!(out.warnings.iter().any(|w| w.contains("is empty")), "{:?}", out.warnings);
+        // Two parts that come close without touching.
+        let out = eval_src("a = box(1, 1, 1)\nb = box(1, 1, 1) | move(1.01, 1.01, 0)").unwrap();
+        assert!(
+            out.warnings.iter().any(|w| w.contains("almost touch")),
+            "{:?}",
+            out.warnings
+        );
+        // Parts that really touch or overlap do not warn.
+        let out = eval_src("a = box(1, 1, 1)\nb = box(1, 1, 1) | move(1, 0, 0)").unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    }
+
+    #[test]
+    fn print_and_clearance_fill_the_log() {
+        let out = eval_src(
+            "print(\"hello\", 1 + 1)\nd = clearance(box(1, 1, 1), box(1, 1, 1) | move(2, 0, 0))",
+        )
+        .unwrap();
+        assert_eq!(
+            out.log,
+            vec!["hello 2 ".to_string(), "clearance: 1.0000".to_string()]
+        );
+        match out.vars.get("d") {
+            Some(Value::Num(d)) => assert_eq!(*d, 1.0),
+            other => panic!("clearance returned {other:?}"),
+        }
     }
 
     #[test]
