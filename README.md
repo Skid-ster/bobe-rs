@@ -948,7 +948,9 @@ The project itself is MIT licensed.
 - `units(...)` only records the scene's unit name, as in Bob: the geometry stays in metres.
   `t`, `frame`, `frames`, `fps` are live during a frame sweep (`render(frames=N)`) and the
   still-frame values otherwise.
-- Animation is the R6/R15 slice: no IK or physics, and marker events, `CurveAnimation`
+- Animation is the R6/R15 slice: no IK or physics - Bob has none either (his `@anim` is
+  just per-frame re-evaluation of the script with `t`, `frame`, `frames` and `fps`, and his
+  sources contain no rig, joint, IK solver or physics step to port), and marker events, `CurveAnimation`
   quaternion/vector curves and face-control tracks live in bobeRS's own clip JSON rather than
   being loaded as Roblox `AnimationClip` assets. The GLB armature has smooth skin weights
   across joints: a vertex blends between its part's joint and the neighbouring joint (parent
@@ -1003,7 +1005,8 @@ The project itself is MIT licensed.
    per-part material warnings on `add`, and sRGB tuple/hex parity everywhere.
 2. **Renderer depth**: solid-angle light sampling, contribution-aware light selection,
    spot lights, transparent RGBA output, and Bob's physical sky.
-3. **Animation, deeper**: IK, physics, and an MCP server so agents can
-   drive Studio directly.
+3. **Animation, deeper**: an MCP server so agents can drive Studio directly. IK and physics
+   have no Bob counterpart to port (his animation is the `@anim` frame sweep), so they are
+   not planned as parity work.
 4. **CLI parity, remaining**: `inspect`, strict outline validation, and the JSON fields the
    base has no data for (`warnings`, `log`, `open_at`, `surface_area`, material names).

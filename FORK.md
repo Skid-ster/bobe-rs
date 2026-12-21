@@ -87,7 +87,9 @@ steps" sections are the full list; the biggest items are:
   analytic lights, emissive triangles and the sky, a smooth dielectric interface for
   `transmission=`/`ior=` glass, depth of field, bloom and lens effects, and approximate
   clearcoat/sheen.
-  Animation is the R6/R15 slice: no IK or physics; markers, `CurveAnimation` curves and face
+  Animation is the R6/R15 slice: no IK or physics, because Bob has none either - his
+  `@anim` is per-frame script re-evaluation (`t`, `frame`, `frames`, `fps`) and his sources
+  have no rig, joint, IK solver or physics step, so there is nothing to port; markers, `CurveAnimation` curves and face
   tracks are bobeRS clip-JSON data, not Roblox `AnimationClip` assets; the GLB armature is
   skinned with smooth weights across joints (a seam vertex blends the two joints, proven in
   the r6_rig Blender proof by posing the neck: the seam stays closed where a rigid head
