@@ -1051,6 +1051,9 @@ The project itself is MIT licensed.
   `angle=` cone (softened by `blend=`), and area lights by area - or by solid angle (uniform in
   the bounding cone) when the light's geometric term spans more than 10x from the shading point,
   where area sampling measured 62x noisier; area stays better (1.05x-15x) in ordinary framing.
+  A sun with an angular size (`world(sun_size=)` or `light("sun", angle=)`) is a disk sampled as
+  a cone and MIS-weighted against BSDF rays that see it; size 0 is a delta. Bob's only area
+  shape is the rectangle (a square when `size=(w)`), so there is no disc/ellipse to port.
   Next-event estimation picks a light by its estimated contribution at the shading point
   (power over distance², cone-aware for spots) rather than by power alone; emissive triangles
   and the sky keep global weights. ACES and none are the
@@ -1138,8 +1141,10 @@ The project itself is MIT licensed.
 
 ## Next steps
 
-1. **Materials**: true coat/sheen BRDFs.
-2. **Renderer depth**: richer spot/area light shapes (Bob's source has only the rectangle).
+1. **Materials**: true coat/sheen BRDFs, and Bob's wear/dirt/anisotropy/subsurface extras.
+2. **Renderer depth**: the sun disk is sampled as a light but not drawn in camera rays (Bob shows
+   the world sun's disk); Bob's other light shapes (rectangle/square area, cone spot, sphere
+   radius) are all covered.
 3. **Animation, deeper**: the Studio-side bridge (a Studio plugin) that lets `bobers-mcp`
    drive Studio directly - the server itself ships now. IK and physics have no Bob
    counterpart to port (his animation is the `@anim` frame sweep), so they are not planned

@@ -998,6 +998,10 @@ struct PreparedLight {
     /// Selection weight (power times colour), the base of the
     /// contribution-aware pick.
     weight: f32,
+    /// Sun: cosine of the disk's angular radius (1 = a delta sun) and the
+    /// disk's emitted radiance (zero for a delta).
+    cos_max: f32,
+    le: Vec3,
 }
 
 fn prepare_light(light: &Light) -> PreparedLight {
@@ -1029,6 +1033,21 @@ fn prepare_light(light: &Light) -> PreparedLight {
             }
         }
     };
+    // A sun's disk: `radius` is its angular diameter in degrees. The radiance
+    // is the irradiance spread over the disk's solid angle, so what next-event
+    // estimation integrates is the same as a delta sun.
+    let mut cos_max = 1.0;
+    let mut le = Vec3::ZERO;
+    if light.kind == LightKind::Sun {
+        let half = (light.radius.clamp(0.0, 180.0) * 0.5).to_radians();
+        cos_max = half.cos();
+        let omega = TAU * (1.0 - cos_max);
+        if omega > 1e-9 {
+            le = color * (light.power.max(0.0) / omega);
+        } else {
+            cos_max = 1.0;
+        }
+    }
     PreparedLight {
         kind,
         at: light.at,
@@ -1036,6 +1055,8 @@ fn prepare_light(light: &Light) -> PreparedLight {
         color,
         power: light.power.max(0.0),
         weight: light.power.max(0.0) * color.max_element().max(1e-6),
+        cos_max,
+        le,
     }
 }
 
@@ -1557,7 +1578,14 @@ impl Prepared {
                     }
                     t
                 }
-                PreparedLightKind::Sun => continue,
+                PreparedLightKind::Sun => {
+                    // The sun's disk: a BSDF ray sees it when it points into
+                    // the cone around the sun. It sits at infinity.
+                    if light.cos_max >= 1.0 || dir.dot(light.dir) <= light.cos_max {
+                        continue;
+                    }
+                    1e30
+                }
             };
             if best.as_ref().map_or(true, |hit| t < hit.t) {
                 best = Some(LightHit { t, light: index, point: origin + dir * t });
@@ -1622,7 +1650,13 @@ impl Prepared {
                 let emission = light.color * (light.power / (PI * area));
                 Some((emission, pdf))
             }
-            PreparedLightKind::Sun => None,
+            PreparedLightKind::Sun => {
+                if light.cos_max >= 1.0 {
+                    return None;
+                }
+                let omega = TAU * (1.0 - light.cos_max);
+                Some((light.le, 1.0 / omega))
+            }
         }
     }
 
@@ -1920,7 +1954,19 @@ impl Prepared {
                     }
                 }
                 PreparedLightKind::Sun => {
-                    (light.dir, light.color * light.power, f32::INFINITY, 0.0)
+                    if light.cos_max < 1.0 {
+                        // Uniform in the disk's cone around the sun; the
+                        // radiance over the density is the delta's.
+                        let (t, b) = sampling::onb(light.dir);
+                        let z = 1.0 - u1 * (1.0 - light.cos_max);
+                        let st = (1.0 - z * z).max(0.0).sqrt();
+                        let phi = TAU * u2;
+                        let wi = (t * phi.cos() + b * phi.sin()) * st + light.dir * z;
+                        let omega = TAU * (1.0 - light.cos_max);
+                        (wi, light.color * light.power, f32::INFINITY, 1.0 / omega)
+                    } else {
+                        (light.dir, light.color * light.power, f32::INFINITY, 0.0)
+                    }
                 }
             };
             (wi, li, distance, light_pdf, select)
@@ -2319,6 +2365,7 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
             dir: scene.world.sun_dir.normalize_or(Vec3::Z),
             color: scene.world.sun_color,
             power: scene.world.sun_strength,
+            radius: scene.world.sun_size,
             ..Light::default()
         });
         if sky.physical > 0.0 {
@@ -2821,6 +2868,71 @@ mod tests {
         // Deterministic like everything else.
         let again = render_scene(&scene, &[MeshSource { geometry: &sphere, surface }]);
         assert_eq!(patterned.pixels, again.pixels);
+    }
+
+    #[test]
+    fn a_sun_disk_samples_a_cone() {
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.world.strength = 0.0;
+        let sun = Light {
+            kind: LightKind::Sun,
+            dir: Vec3::Z,
+            power: 5.0,
+            radius: 10.0,
+            ..Light::default()
+        };
+        scene.lights.push(sun.clone());
+        let prepared = prepare_scene(&scene, &[]);
+        let material = Material::prepare(&Surface::default(), &[]);
+        let (n, v) = (Vec3::Z, Vec3::Z);
+        let mut rng = Rng::new(11);
+        // A disk sun scatters over a cone: samples differ.
+        let mut spread = 0.0f32;
+        let mut values: Vec<Vec3> = Vec::new();
+        for _ in 0..100 {
+            let c = prepared.direct(Vec3::ZERO, n, v, &material, 1e-4, &mut rng);
+            if let Some(first) = values.first() {
+                spread = spread.max((c - *first).abs().max_element());
+            }
+            values.push(c);
+        }
+        assert!(spread > 1e-4, "a disk sun is not a delta");
+        // The light's radiance over its density is the delta sun's radiance,
+        // so next-event estimation integrates the same irradiance.
+        let (le, pdf) = prepared
+            .light_emission(&prepared.lights[0], Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO)
+            .unwrap();
+        let omega = TAU * (1.0 - (5.0f32).to_radians().cos());
+        assert!((pdf - 1.0 / omega).abs() / pdf < 1e-4, "{pdf} vs {}", 1.0 / omega);
+        assert!((le / pdf - Vec3::splat(5.0)).abs().max_element() < 1e-4, "{le:?}");
+        // A delta sun (angle 0) is one direction: every sample the same.
+        let mut delta_scene = scene.clone();
+        delta_scene.lights[0].radius = 0.0;
+        let delta = prepare_scene(&delta_scene, &[]);
+        let first = delta.direct(Vec3::ZERO, n, v, &material, 1e-4, &mut rng);
+        for _ in 0..20 {
+            assert_eq!(delta.direct(Vec3::ZERO, n, v, &material, 1e-4, &mut rng), first);
+        }
+        assert!(delta.intersect_lights(Vec3::ZERO, Vec3::Z, 1e-4).is_none(), "a delta sun is not hit");
+    }
+
+    #[test]
+    fn a_bsdf_ray_sees_the_sun_disk_only_inside_its_cone() {
+        let mut scene = Scene::default();
+        scene.world.strength = 0.0;
+        scene.lights.push(Light {
+            kind: LightKind::Sun,
+            dir: Vec3::Z,
+            power: 5.0,
+            radius: 20.0,
+            ..Light::default()
+        });
+        let prepared = prepare_scene(&scene, &[]);
+        let inside = prepared.intersect_lights(Vec3::ZERO, Vec3::Z, 1e-4);
+        assert!(inside.is_some(), "the disk is hit down its axis");
+        let outside = prepared.intersect_lights(Vec3::ZERO, Vec3::X, 1e-4);
+        assert!(outside.is_none(), "outside the cone there is nothing");
     }
 
     #[test]
