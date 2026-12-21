@@ -98,8 +98,12 @@ operations  move(x, y, z)                  translate
             smooth(angle=35) / flat()      shading; with no mesh they set the default
             mat(name|color=, metallic=, roughness=, emissive=, emission=,
                 transmission=, ior=, clearcoat=, clearcoat_roughness=, sheen=,
-                sheen_roughness=, sheen_color=, texture=, tscale=, round=)
+                sheen_roughness=, sheen_color=, texture=, rough_tex=, bump_tex=,
+                tscale=, bump=, shader=, color2=, scale=, lit=, snow=, round=)
             color(r, g, b, alpha=)          set only the colour (a tuple or "#rrggbb")
+            shader(kind, color2=, scale=, bump=)   a procedural pattern (checker noise
+                                          marble wood gradient brick voronoi wave
+                                          stripes alpine windows ripple)
                                           presets: steel gold copper glass ceramic wood ...
             inst(part, at=, rot=, scale=, name=)   copies as name_0, name_1, ... (a count)
             units("m"|"cm"|"mm"|"um"|"in"|"ft")   the scene's unit name (geometry stays metres)
@@ -130,7 +134,7 @@ scene       light("point"|"spot"|"area"|"sun", at=, look=|dir=, color=, power=, 
             sun(dir, strength=3, color=, angle=)   camera(at, look, fov=40,
                   aperture=, focus=)
             world(top=, horizon=, bottom=, color=, strength=, sun=, sun_strength=,
-                  hdri=, physical=,
+                  hdri=, physical=, fog=, fog_color=, fog_height=, glow=, glow_height=,
                   sun_color=, sky=, ground=)
             ground(color=, roughness=, metallic=)   the plane under the parts
             render(size=(w,h), spp=64, bounces=4, clamp=10, exposure=, seed=,
@@ -903,7 +907,17 @@ fn surface(material: &Material) -> render::Surface {
         clearcoat: material.clearcoat,
         sheen: material.sheen,
         texture: material.texture.clone(),
+        rough_texture: material.rough_texture.clone(),
+        bump_texture: material.bump_texture.clone(),
         tscale: material.tscale,
+        bump: material.bump,
+        shader: render::shader::Kind::from_name(&material.shader).map(|kind| render::Shader {
+            kind,
+            color2: render::sampling::srgb_to_linear(material.color2),
+            scale: material.shader_scale.max(1e-3),
+            lit: material.lit,
+            snow: material.snow,
+        }),
         round: material.round,
     }
 }

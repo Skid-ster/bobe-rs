@@ -1019,7 +1019,24 @@ The project itself is MIT licensed.
   `sheen_color=`) is carried in the material, but the renderer does not use it yet: how the
   lobes shade is the renderer's. A colour map
   is a PNG (`mat(texture="file.png", tscale=metres_per_tile)`), sampled through the geometry's
-  texture coordinates; roughness and bump maps are not read.
+  texture coordinates; the roughness and bump maps (`rough_tex=`, `bump_tex=`) are sampled the
+  same way: the roughness map's luminance replaces the material roughness, and the bump map
+  tilts the shading normal by its height gradient one texel apart, scaled by `bump=`. Bob
+  samples all three triplanar in world space (bobeRS has UVs); as in Bob, a texture's alpha
+  channel is ignored - his images are RGB. Material alpha (`mat(alpha=)`) is carried but the
+  renderer has no alpha cutout/blend yet (Bob does), so only transmission makes a surface
+  see-through.
+  The maps are renderer inputs: GLB still embeds only the colour map.
+- Procedural shaders (`part | shader("checker", color2=, scale=, bump=)` or `mat(shader=)`) are
+  Bob's patterns, ported from his source: checker, noise, marble, wood, gradient, brick,
+  voronoi, wave, stripes, alpine, windows and ripple, in the part's object space, with his
+  second colour, scale, bump (normal from the pattern's gradient), `lit` (glow of the light
+  parts), `snow` (snow line of alpine, plank width of wood) and the windows' distance-faded
+  facade. The `mat("wood")`/`mat("marble")`/`mat("concrete")`/`mat("alpine")`/`mat("windows")`
+  presets carry their patterns, and GLB exports a pattern as its mean colour. What is not
+  ported: `mat(shader="alpine"|"windows")` does not load that shader's preset (the named
+  presets above do), and Bob's other material extras (wear marks, dirt, anisotropy, brushed
+  frames, roughness variation, subsurface) stay unimplemented.
 - The path tracer is a subset of Bob's renderer. It has HDRI environments
   (`world(hdri="sky.hdr")`, an equirectangular Radiance `.hdr` replacing the
   gradient sky and importance-sampled by luminance) and bloom/lens effects
@@ -1028,12 +1045,19 @@ The project itself is MIT licensed.
   light comes from next-event estimation, MIS-weighted against BSDF sampling for analytic
   lights and emissive triangles (the sun stays a delta, NEE-only); the sky is a three-band
   gradient, or Bob's physical clear-sky model with `world(physical=haze)` (the haze is the Mie
-  turbidity, and as in Bob it turns the sun on at strength 3; `fog=` and `glow=` are accepted
-  and ignored). Point lights
+  turbidity, and as in Bob it turns the sun on at strength 3). `world(fog=, fog_color=,
+  fog_height=)` is Bob's distance fog: each ray segment is attenuated by the closed-form height
+  integral (uniform when `fog_height` is 0) and gains the in-scattered colour - the sky along
+  the ray when the sky is physical, else `fog_color * strength`. `world(glow=, glow_height=)`
+  adds his light-pollution glow at the horizon, fading with elevation and not scaled by
+  `strength`. Point lights
   are sampled as spheres of their `radius=`, spots as the same sphere masked by their
   `angle=` cone (softened by `blend=`), and area lights by area - or by solid angle (uniform in
   the bounding cone) when the light's geometric term spans more than 10x from the shading point,
   where area sampling measured 62x noisier; area stays better (1.05x-15x) in ordinary framing.
+  A sun with an angular size (`world(sun_size=)` or `light("sun", angle=)`) is a disk sampled as
+  a cone and MIS-weighted against BSDF rays that see it; size 0 is a delta. Bob's only area
+  shape is the rectangle (a square when `size=(w)`), so there is no disc/ellipse to port.
   Next-event estimation picks a light by its estimated contribution at the shading point
   (power over distance², cone-aware for spots) rather than by power alone; emissive triangles
   and the sky keep global weights. ACES and none are the
@@ -1121,8 +1145,10 @@ The project itself is MIT licensed.
 
 ## Next steps
 
-1. **Materials**: true coat/sheen BRDFs, and roughness/bump maps.
-2. **Renderer depth**: `fog=`/`glow=` (accepted and ignored), and richer spot/area light shapes.
+1. **Materials**: true coat/sheen BRDFs, and Bob's wear/dirt/anisotropy/subsurface extras.
+2. **Renderer depth**: the sun disk is sampled as a light but not drawn in camera rays (Bob shows
+   the world sun's disk); Bob's other light shapes (rectangle/square area, cone spot, sphere
+   radius) are all covered.
 3. **Animation, deeper**: the Studio-side bridge (a Studio plugin) that lets `bobers-mcp`
    drive Studio directly - the server itself ships now. IK and physics have no Bob
    counterpart to port (his animation is the `@anim` frame sweep), so they are not planned

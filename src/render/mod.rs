@@ -12,6 +12,7 @@ pub mod bvh;
 pub mod denoise;
 pub mod hdr;
 pub mod sampling;
+pub mod shader;
 pub mod texture;
 
 use std::fs::File;
@@ -24,6 +25,7 @@ use rayon::prelude::*;
 use crate::geom::{self, Geometry};
 use bvh::{Bvh, Triangle};
 use sampling::{SampleSource, Sampler, PI, TAU};
+pub use shader::Shader;
 use texture::Texture;
 
 /// A surface as the script's `mat` describes it: sRGB colour, metal and
@@ -40,10 +42,16 @@ pub struct Surface {
     pub ior: f32,
     pub clearcoat: f32,
     pub sheen: f32,
-    /// An image texture (PNG path) modulating the colour, and how many metres
-    /// one tile covers.
+    /// Image textures (PNG paths) modulating the colour, the roughness and
+    /// the normal (a height map), and how many metres one tile covers.
     pub texture: Option<String>,
+    pub rough_texture: Option<String>,
+    pub bump_texture: Option<String>,
     pub tscale: f32,
+    /// Height-map strength for `bump_texture` (and the procedural shaders).
+    pub bump: f32,
+    /// The procedural pattern (`shader(...)` or `mat(shader=...)`), if any.
+    pub shader: Option<Shader>,
     /// Round the shading normal near hard edges as if they had this radius.
     pub round: f32,
 }
@@ -61,7 +69,11 @@ impl Default for Surface {
             clearcoat: 0.0,
             sheen: 0.0,
             texture: None,
+            rough_texture: None,
+            bump_texture: None,
             tscale: 1.0,
+            bump: 0.0,
+            shader: None,
             round: 0.0,
         }
     }
@@ -165,6 +177,16 @@ pub struct World {
     /// Haze (Mie turbidity) of Bob's physical sky: > 0 switches the sky from
     /// the three-band gradient to the clear-sky scattering model.
     pub physical: f32,
+    /// Distance fog: density per metre, its colour, and the height over which
+    /// it thins (`exp(-z / fog_height)`; 0 = uniform), as Bob's `world(fog=,
+    /// fog_color=, fog_height=)`.
+    pub fog: f32,
+    pub fog_color: [f32; 3],
+    pub fog_height: f32,
+    /// Light-pollution glow near the horizon and the height it fades over
+    /// (a sine of elevation), Bob's `world(glow=, glow_height=)`.
+    pub glow: [f32; 3],
+    pub glow_height: f32,
     /// Whether `world()`/`sky()` was called: until it is, an unlit scene gets
     /// the studio rig and a dimmed sky, as in Bob.
     pub set: bool,
@@ -183,6 +205,11 @@ impl Default for World {
             sun_size: 2.0,
             hdri: None,
             physical: 0.0,
+            fog: 0.0,
+            fog_color: [0.8, 0.85, 0.9],
+            fog_height: 0.0,
+            glow: [0.0, 0.0, 0.0],
+            glow_height: 0.12,
             set: false,
         }
     }
@@ -505,10 +532,30 @@ struct Material {
     ior: f32,
     /// The grazing fabric sheen (0..1).
     sheen: f32,
-    /// The colour map's slot in the renderer's texture table, if any.
+    /// The colour, roughness and bump maps' slots in the renderer's texture
+    /// table, if any.
     texture: Option<u32>,
+    rough_texture: Option<u32>,
+    bump_texture: Option<u32>,
     /// UV multiplier: `1 / tscale`, so a bigger tile size shrinks the pattern.
     uv_scale: f32,
+    /// Height-map strength.
+    bump: f32,
+    /// The clearcoat share, kept so a roughness map can re-derive the alpha.
+    clearcoat: f32,
+    /// The perceptual roughness, kept so the shaders can jitter it.
+    roughness: f32,
+    /// The procedural pattern, its second colour (linear) and the parameters
+    /// the special patterns read.
+    shader: Option<Shader>,
+    /// The emissive colour and its strength, kept apart for the windows
+    /// pattern, which tints one by the other.
+    emissive: Vec3,
+    emission_strength: f32,
+    /// The part's centre and half height: the shaders' object space and the
+    /// gradient's span.
+    origin: Vec3,
+    half_height: f32,
     /// Rounded-edge shading radius (0 = sharp).
     round: f32,
 }
@@ -520,12 +567,19 @@ impl Material {
         let roughness = surface.roughness.clamp(0.0, 1.0);
         let transmission = surface.transmission.clamp(0.0, 1.0);
         let clearcoat = surface.clearcoat.clamp(0.0, 1.0);
+        let emissive = sampling::srgb_to_linear(surface.emission);
+        let emission_strength = surface.emission_strength.max(0.0);
         // A clearcoat is a glossy dielectric layer: it sharpens the specular
         // lobe and adds its own 4% Fresnel reflection over the base (an
         // approximation of a real coat lobe, which would need a third sampled
         // lobe).
         let f0 = Vec3::splat(0.04).lerp(albedo, metallic)
             + Vec3::splat(0.04) * (clearcoat * (1.0 - metallic));
+        let slot = |path: &Option<String>| {
+            path.as_ref()
+                .and_then(|path| textures.iter().position(|known| known == path))
+                .map(|slot| slot as u32)
+        };
         Self {
             albedo,
             metallic,
@@ -536,30 +590,109 @@ impl Material {
             f0,
             // The opaque share of a partly transmissive surface.
             diffuse: (1.0 - metallic) / PI * (1.0 - transmission),
-            emission: sampling::srgb_to_linear(surface.emission)
-                * surface.emission_strength.max(0.0),
+            emission: emissive * emission_strength,
             transmission,
             ior: surface.ior.clamp(1.0, 4.0),
             sheen: surface.sheen.clamp(0.0, 1.0),
-            texture: surface
-                .texture
-                .as_ref()
-                .and_then(|path| textures.iter().position(|known| known == path))
-                .map(|slot| slot as u32),
+            texture: slot(&surface.texture),
+            rough_texture: slot(&surface.rough_texture),
+            bump_texture: slot(&surface.bump_texture),
             uv_scale: 1.0 / surface.tscale.max(1e-3),
+            bump: surface.bump,
+            clearcoat,
+            roughness,
+            shader: surface.shader,
+            emissive,
+            emission_strength,
+            origin: Vec3::ZERO,
+            half_height: 1.0,
             round: surface.round.max(0.0),
         }
     }
 
-    /// This material with its colour map sampled at `uv` folded into the
-    /// albedo (Bob multiplies the photo texture into the material colour).
-    fn shaded(&self, textures: &[Texture], uv: Vec2) -> Self {
-        let Some(slot) = self.texture else {
-            return *self;
-        };
+    /// Give the material its part's frame: the shaders' object space (the
+    /// part's centre) and the height the gradient pattern spans.
+    fn place(&mut self, origin: Vec3, half_height: f32) {
+        self.origin = origin;
+        self.half_height = half_height.max(1e-6);
+    }
+
+    /// The GGX alpha for `roughness`, with the clearcoat's sharp lobe mixed in.
+    fn alpha_for(&self, roughness: f32) -> f32 {
+        let base = alpha_of(roughness);
+        base + (alpha_of(0.03) - base) * self.clearcoat
+    }
+
+    /// This material with its procedural shader and its colour, roughness and
+    /// bump maps sampled at the hit (Bob's `eval_material` + `photo`): the
+    /// shader recolours and jitters it, the colour map multiplies the albedo,
+    /// the roughness map replaces the roughness with its luminance, and the
+    /// bump map tilts the shading normal by the height gradient one texel
+    /// apart. `p` is the world hit, `n` its shading normal, `dir` the ray,
+    /// `footprint` the world size of a pixel there. Returns the material and
+    /// the (possibly tilted) normal.
+    fn shade(
+        &self,
+        textures: &[Texture],
+        uv: Vec2,
+        p: Vec3,
+        n: Vec3,
+        dir: Vec3,
+        footprint: f32,
+    ) -> (Self, Vec3) {
         let mut shaded = *self;
-        shaded.albedo *= textures[slot as usize].sample(uv * self.uv_scale);
-        shaded
+        let mut n = n;
+        if let Some(shader) = self.shader {
+            let out = shader::eval(&shader::Input {
+                shader,
+                p: p - self.origin,
+                n,
+                dir,
+                origin: self.origin,
+                half_height: self.half_height,
+                bump: self.bump,
+                color: self.albedo,
+                roughness: self.roughness,
+                metallic: self.metallic,
+                emissive: self.emissive,
+                emission_strength: self.emission_strength,
+                footprint,
+            });
+            shaded.albedo = out.color;
+            shaded.roughness = out.roughness;
+            shaded.metallic = out.metallic;
+            shaded.emission = out.emission;
+            shaded.alpha = self.alpha_for(out.roughness);
+            n = out.normal;
+        }
+        let uv = uv * self.uv_scale;
+        if let Some(slot) = self.texture {
+            shaded.albedo *= textures[slot as usize].sample(uv);
+        }
+        if let Some(slot) = self.rough_texture {
+            let roughness = luminance(textures[slot as usize].sample(uv)).clamp(0.0, 1.0);
+            shaded.roughness = roughness;
+            shaded.alpha = self.alpha_for(roughness);
+        }
+        if let Some(slot) = self.bump_texture {
+            if self.bump != 0.0 {
+                let map = &textures[slot as usize];
+                let (du, dv) = (
+                    Vec2::new(1.0 / map.width as f32, 0.0),
+                    Vec2::new(0.0, 1.0 / map.height as f32),
+                );
+                let height = |offset: Vec2| luminance(map.sample(uv + offset));
+                let (h0, hu, hv) = (height(Vec2::ZERO), height(du), height(dv));
+                let (t, b) = sampling::onb(n);
+                let tilt = t * (hu - h0) + b * (hv - h0);
+                n = (n - tilt * self.bump).normalize_or(n);
+            }
+        }
+        // The albedo changed: the metal's F0 and the diffuse share follow it.
+        shaded.f0 = Vec3::splat(0.04).lerp(shaded.albedo, shaded.metallic)
+            + Vec3::splat(0.04) * (self.clearcoat * (1.0 - shaded.metallic));
+        shaded.diffuse = (1.0 - shaded.metallic) / PI * (1.0 - shaded.transmission);
+        (shaded, n)
     }
 
     /// The probability of picking the specular lobe when scattering at
@@ -732,6 +865,9 @@ fn triangle_area(triangle: &Triangle) -> f32 {
 /// The solid angle of the spherical triangle `a, b, c` (unit vectors) on the
 /// unit sphere: Van Oosterom-Strackee's form of Girard's theorem,
 /// `tan(Ω/2) = |a·(b×c)| / (1 + a·b + b·c + c·a)` with atan2 for the quadrant.
+/// The solid-angle sampler works in the bounding cone, so only the tests
+/// (which check the sampler against the exact rectangle solid angle) use it.
+#[cfg(test)]
 fn spherical_triangle_area(a: Vec3, b: Vec3, c: Vec3) -> f32 {
     let numerator = a.dot(b.cross(c)).abs();
     let denominator = 1.0 + a.dot(b) + b.dot(c) + c.dot(a);
@@ -767,6 +903,9 @@ fn sample_by_solid_angle(
 
 /// The solid angle a rectangle (centre `center`, half-extent vectors `edge_u`
 /// and `edge_v`) subtends from `p`, as the sum of its two spherical triangles.
+/// The sampler itself works in the bounding cone; the tests use this to check
+/// that the cone sampler's accepted directions cover exactly the rectangle.
+#[cfg(test)]
 fn rectangle_solid_angle(p: Vec3, center: Vec3, edge_u: Vec3, edge_v: Vec3) -> f32 {
     let corner = |a: f32, b: f32| (center + edge_u * a + edge_v * b - p).normalize_or_zero();
     let (p0, p1, p2, p3) =
@@ -865,6 +1004,10 @@ struct PreparedLight {
     /// Selection weight (power times colour), the base of the
     /// contribution-aware pick.
     weight: f32,
+    /// Sun: cosine of the disk's angular radius (1 = a delta sun) and the
+    /// disk's emitted radiance (zero for a delta).
+    cos_max: f32,
+    le: Vec3,
 }
 
 fn prepare_light(light: &Light) -> PreparedLight {
@@ -896,6 +1039,21 @@ fn prepare_light(light: &Light) -> PreparedLight {
             }
         }
     };
+    // A sun's disk: `radius` is its angular diameter in degrees. The radiance
+    // is the irradiance spread over the disk's solid angle, so what next-event
+    // estimation integrates is the same as a delta sun.
+    let mut cos_max = 1.0;
+    let mut le = Vec3::ZERO;
+    if light.kind == LightKind::Sun {
+        let half = (light.radius.clamp(0.0, 180.0) * 0.5).to_radians();
+        cos_max = half.cos();
+        let omega = TAU * (1.0 - cos_max);
+        if omega > 1e-9 {
+            le = color * (light.power.max(0.0) / omega);
+        } else {
+            cos_max = 1.0;
+        }
+    }
     PreparedLight {
         kind,
         at: light.at,
@@ -903,6 +1061,8 @@ fn prepare_light(light: &Light) -> PreparedLight {
         color,
         power: light.power.max(0.0),
         weight: light.power.max(0.0) * color.max_element().max(1e-6),
+        cos_max,
+        le,
     }
 }
 
@@ -1097,6 +1257,8 @@ struct Prepared {
     emitter_total: f32,
     /// The sky the scene sees (gradient or physical) with its sampling table.
     sky: SkyModel,
+    /// Distance fog along each ray segment (density 0 = off).
+    fog: Fog,
     /// Per triangle edge, the neighbour's face normal across a hard edge
     /// (three per triangle, indexed by `Triangle::edge`); empty unless a
     /// material rounds its edges.
@@ -1170,11 +1332,21 @@ struct SkyModel {
     physical: f32,
     sun_dir: Vec3,
     sun_strength: f32,
+    /// Light-pollution glow at the horizon and the elevation over which it fades.
+    glow: Vec3,
+    glow_height: f32,
 }
 
 impl SkyModel {
+    /// Bob's glow: strongest at and below the horizon, fading as
+    /// `exp(-sin(elevation) / glow_height)` above it.
+    fn glow_at(&self, z: f32) -> Vec3 {
+        self.glow * (-z.max(0.0) / self.glow_height.max(1e-3)).exp()
+    }
+
     fn gradient(&self, dir: Vec3) -> Vec3 {
         sky_color(self.top, self.horizon, self.bottom, dir) * self.strength
+            + self.glow_at(dir.normalize_or_zero().z)
     }
 
     /// The sky along `dir`: the gradient, or single scattering (Rayleigh plus
@@ -1208,7 +1380,35 @@ impl SkyModel {
             * (Vec3::ONE - view)
             * sun_air
             * (4.0 * self.sun_strength * self.strength * smooth_range(-0.12, 0.0, sun.z));
-        lit.lerp(self.bottom * luminance(lit), (-d.z).max(0.0).sqrt())
+        lit.lerp(self.bottom * luminance(lit), (-d.z).max(0.0).sqrt()) + self.glow_at(d.z)
+    }
+}
+
+/// Distance fog, Bob's `world(fog=, fog_color=, fog_height=)`: an
+/// exponential attenuator along each ray segment, with an optional height
+/// falloff.
+#[derive(Clone, Copy)]
+struct Fog {
+    /// Extinction per metre at z = 0.
+    density: f32,
+    /// The in-scattered colour (`fog_color * strength`; a physical sky
+    /// replaces it with the sky along the ray).
+    color: Vec3,
+    /// The height over which the density falls by e; 0 = uniform.
+    height: f32,
+}
+
+impl Fog {
+    /// The optical depth along `origin + dir * t` for `t` in `[0, tmax]`: the
+    /// closed-form integral of `density * exp(-z / height)`, as in Bob.
+    fn optical_depth(&self, origin: Vec3, dir: Vec3, tmax: f32) -> f32 {
+        let mut od = self.density * tmax;
+        if self.height > 0.0 {
+            let a = (dir.z * tmax / self.height).max(-700.0);
+            od *= (-origin.z / self.height).exp()
+                * if a.abs() < 1e-6 { 1.0 } else { (1.0 - (-a).exp()) / a };
+        }
+        od.max(0.0)
     }
 }
 
@@ -1384,7 +1584,14 @@ impl Prepared {
                     }
                     t
                 }
-                PreparedLightKind::Sun => continue,
+                PreparedLightKind::Sun => {
+                    // The sun's disk: a BSDF ray sees it when it points into
+                    // the cone around the sun. It sits at infinity.
+                    if light.cos_max >= 1.0 || dir.dot(light.dir) <= light.cos_max {
+                        continue;
+                    }
+                    1e30
+                }
             };
             if best.as_ref().map_or(true, |hit| t < hit.t) {
                 best = Some(LightHit { t, light: index, point: origin + dir * t });
@@ -1449,7 +1656,13 @@ impl Prepared {
                 let emission = light.color * (light.power / (PI * area));
                 Some((emission, pdf))
             }
-            PreparedLightKind::Sun => None,
+            PreparedLightKind::Sun => {
+                if light.cos_max >= 1.0 {
+                    return None;
+                }
+                let omega = TAU * (1.0 - light.cos_max);
+                Some((light.le, 1.0 / omega))
+            }
         }
     }
 
@@ -1476,8 +1689,31 @@ impl Prepared {
         let clamp = |c: Vec3, depth: usize| {
             if depth >= 1 { clamp_indirect(c, self.clamp) } else { c }
         };
+        // Distance travelled along the path, for the shaders' pixel footprint.
+        let mut travel = 0.0f32;
         for depth in 0..bounces {
             let geometry = self.bvh.intersect(ray.origin, ray.dir, 1e30);
+            // Distance fog: attenuate the segment and add the in-scattered
+            // colour (Bob's homogeneous or height fog). It is applied before
+            // the intersection is shaded, so everything behind it dims.
+            if self.fog.density > 0.0 {
+                let tmax = geometry.as_ref().map_or(1e30, |hit| hit.t);
+                let od = self.fog.optical_depth(ray.origin, ray.dir, tmax);
+                let transmittance = (-od).exp();
+                let color = if self.sky.physical > 0.0 {
+                    // The sky along the ray, clamped above the horizon as in
+                    // Bob, so fog never turns into the dark ground band.
+                    let d = ray.dir;
+                    self.sky.radiance(Vec3::new(d.x, d.y, d.z.max(0.03)).normalize_or_zero())
+                } else {
+                    self.fog.color
+                };
+                radiance += throughput * color * (1.0 - transmittance);
+                throughput *= transmittance;
+                if transmittance < 1e-4 {
+                    break;
+                }
+            }
             // A BSDF-sampled ray can hit an analytic light (the lights are not
             // in the BVH): weight it against the light-sampling strategy. The
             // camera's own ray is not part of any MIS pair.
@@ -1517,20 +1753,26 @@ impl Prepared {
             }
             let base = &self.materials[triangle.material as usize];
             let uv = hit.uv(triangle);
-            let material = base.shaded(&self.textures, uv);
-            let material = &material;
             let p = ray.at(hit.t);
             last_p = p;
+            travel += hit.t;
             let n = self.rounded_normal(
                 triangle,
                 &hit,
                 hit.normal(triangle, ray.dir),
-                material.round,
+                base.round,
             );
             let ng = hit.geometric_normal(triangle);
             if n.length_squared() < 0.5 {
                 break;
             }
+            // The maps (and the procedural shader) shade the hit: the colour,
+            // roughness and normal they produce are the surface's.
+            let footprint =
+                travel * self.camera.tan_half * 2.0 / self.height.max(1) as f32;
+            let (material, n) =
+                base.shade(&self.textures, uv, p, n, ray.dir, footprint);
+            let material = &material;
             if first_hit {
                 // The denoiser's guides: the surface colour the camera sees
                 // (diffuse albedo, or F0 for metals) and the shading normal.
@@ -1718,7 +1960,19 @@ impl Prepared {
                     }
                 }
                 PreparedLightKind::Sun => {
-                    (light.dir, light.color * light.power, f32::INFINITY, 0.0)
+                    if light.cos_max < 1.0 {
+                        // Uniform in the disk's cone around the sun; the
+                        // radiance over the density is the delta's.
+                        let (t, b) = sampling::onb(light.dir);
+                        let z = 1.0 - u1 * (1.0 - light.cos_max);
+                        let st = (1.0 - z * z).max(0.0).sqrt();
+                        let phi = TAU * u2;
+                        let wi = (t * phi.cos() + b * phi.sin()) * st + light.dir * z;
+                        let omega = TAU * (1.0 - light.cos_max);
+                        (wi, light.color * light.power, f32::INFINITY, 1.0 / omega)
+                    } else {
+                        (light.dir, light.color * light.power, f32::INFINITY, 0.0)
+                    }
                 }
             };
             (wi, li, distance, light_pdf, select)
@@ -1928,7 +2182,14 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
     // the material colour shows through, and the slot order is unchanged.
     let mut texture_paths: Vec<String> = Vec::new();
     for mesh in meshes {
-        if let Some(path) = &mesh.surface.texture {
+        for path in [
+            &mesh.surface.texture,
+            &mesh.surface.rough_texture,
+            &mesh.surface.bump_texture,
+        ]
+        .into_iter()
+        .flatten()
+        {
             if !texture_paths.contains(path) {
                 texture_paths.push(path.clone());
             }
@@ -1955,7 +2216,12 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         if surface.round <= 0.0 {
             surface.round = scene.settings.round;
         }
-        materials.push(Material::prepare(&surface, &texture_paths));
+        let mut material = Material::prepare(&surface, &texture_paths);
+        // The shaders' object space: the part's centre and half height.
+        let (part_lo, part_hi) =
+            mesh.geometry.bounds().unwrap_or((Vec3::ZERO, Vec3::ZERO));
+        material.place((part_lo + part_hi) * 0.5, (part_hi.z - part_lo.z) * 0.5);
+        materials.push(material);
         let base = triangles.len();
         // Welded corner ids of each pushed triangle, for edge pairing.
         let mut corners: Vec<[u32; 3]> = Vec::new();
@@ -2085,6 +2351,15 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         physical: scene.world.physical.max(0.0),
         sun_dir: scene.world.sun_dir.normalize_or(Vec3::Z),
         sun_strength: scene.world.sun_strength.max(0.0),
+        glow: sampling::srgb_to_linear(scene.world.glow),
+        glow_height: scene.world.glow_height.max(0.0),
+    };
+    // Fog scatters the world's colour in (a physical sky's own at the ray's
+    // direction, as in Bob) and attenuates everything behind it.
+    let fog = Fog {
+        density: scene.world.fog.max(0.0),
+        color: sampling::srgb_to_linear(scene.world.fog_color) * scene.world.strength.max(0.0),
+        height: scene.world.fog_height.max(0.0),
     };
 
     // Lights: the script's, plus the world sun when it is on. A scene with
@@ -2096,6 +2371,7 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
             dir: scene.world.sun_dir.normalize_or(Vec3::Z),
             color: scene.world.sun_color,
             power: scene.world.sun_strength,
+            radius: scene.world.sun_size,
             ..Light::default()
         });
         if sky.physical > 0.0 {
@@ -2204,6 +2480,7 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         emitter_total,
         edge_normals,
         sky,
+        fog,
         sky_weight,
         sky_l,
         sky_l_total,
@@ -2468,6 +2745,203 @@ mod tests {
     }
 
     #[test]
+    fn a_roughness_map_replaces_the_material_roughness() {
+        let textures = [Texture { width: 1, height: 1, pixels: vec![Vec3::splat(0.25)] }];
+        let surface = Surface { rough_texture: Some("r.png".into()), ..Surface::default() };
+        let material = Material::prepare(&surface, &["r.png".to_string()]);
+        let (shaded, normal) =
+            material.shade(&textures, Vec2::new(0.5, 0.5), Vec3::ZERO, Vec3::Z, Vec3::NEG_Z, 0.0);
+        assert_eq!(normal, Vec3::Z, "the rough map does not move the normal");
+        assert!((shaded.alpha - alpha_of(0.25)).abs() < 1e-6, "{}", shaded.alpha);
+    }
+
+    #[test]
+    fn a_bump_map_tilts_the_normal_by_the_height_gradient() {
+        // 2x1: the height climbs along u.
+        let textures = [Texture { width: 2, height: 1, pixels: vec![Vec3::ZERO, Vec3::ONE] }];
+        let surface = Surface { bump_texture: Some("b.png".into()), bump: 1.0, ..Surface::default() };
+        let material = Material::prepare(&surface, &["b.png".to_string()]);
+        let n = Vec3::Z;
+        let (t1, t2) = sampling::onb(n);
+        let (_, tilted) =
+            material.shade(&textures, Vec2::new(0.25, 0.5), Vec3::ZERO, n, Vec3::NEG_Z, 0.0);
+        assert!((tilted.length() - 1.0).abs() < 1e-5, "the normal stays unit");
+        // The height rises along u, so the normal leans against t1, not t2.
+        assert!(tilted.dot(t1) < -1e-3, "{tilted:?} {t1:?}");
+        assert!(tilted.dot(t2).abs() < 1e-5, "{tilted:?} {t2:?}");
+        assert!(tilted.z > 0.0);
+        // No bump strength, no tilt.
+        let flat = Surface { bump_texture: Some("b.png".into()), bump: 0.0, ..Surface::default() };
+        let material = Material::prepare(&flat, &["b.png".to_string()]);
+        let (_, untilted) =
+            material.shade(&textures, Vec2::new(0.25, 0.5), Vec3::ZERO, n, Vec3::NEG_Z, 0.0);
+        assert_eq!(untilted, n);
+    }
+
+    #[test]
+    fn a_colour_map_reaches_the_metal_f0() {
+        let textures = [Texture { width: 1, height: 1, pixels: vec![Vec3::splat(0.5)] }];
+        let surface = Surface {
+            color: [1.0, 1.0, 1.0],
+            metallic: 1.0,
+            texture: Some("c.png".into()),
+            ..Surface::default()
+        };
+        let material = Material::prepare(&surface, &["c.png".to_string()]);
+        let (shaded, _) =
+            material.shade(&textures, Vec2::ZERO, Vec3::ZERO, Vec3::Z, Vec3::NEG_Z, 0.0);
+        assert!((shaded.f0 - Vec3::splat(0.5)).abs().max_element() < 1e-6, "{:?}", shaded.f0);
+    }
+
+    /// A colour PNG of any channel layout, written to a temp file.
+    fn png_texture(name: &str, color: png::ColorType, data: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir()
+            .join(format!("bobe-render-map-{}-{name}.png", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 2, 2);
+        encoder.set_color(color);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(data).unwrap();
+        writer.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn texture_alpha_does_not_change_the_material() {
+        // Bob's images are RGB: a map's alpha is not part of the material.
+        let rgb = [255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255];
+        let rgba: Vec<u8> = rgb
+            .chunks_exact(3)
+            .flat_map(|c| [c[0], c[1], c[2], 0])
+            .collect();
+        let rgb_path = png_texture("rgb", png::ColorType::Rgb, &rgb);
+        let rgba_path = png_texture("rgba", png::ColorType::Rgba, &rgba);
+        let scene = simple_scene();
+        let sphere = geom::sphere_mesh_rings(0.5, 16, 12);
+        let render = |path: &std::path::Path| {
+            render_scene(
+                &scene,
+                &[MeshSource {
+                    geometry: &sphere,
+                    surface: Surface {
+                        texture: Some(path.to_string_lossy().into_owned()),
+                        ..Surface::default()
+                    },
+                }],
+            )
+        };
+        let opaque = render(&rgb_path);
+        let transparent = render(&rgba_path);
+        std::fs::remove_file(&rgb_path).ok();
+        std::fs::remove_file(&rgba_path).ok();
+        assert_eq!(opaque.pixels, transparent.pixels);
+    }
+
+    #[test]
+    fn a_procedural_shader_shades_a_part() {
+        let scene = simple_scene();
+        let sphere = geom::sphere_mesh_rings(0.5, 16, 12);
+        let surface = Surface {
+            shader: Some(Shader {
+                kind: shader::Kind::Checker,
+                color2: Vec3::new(0.1, 0.9, 0.1),
+                scale: 8.0,
+                lit: 0.0,
+                snow: 0.0,
+            }),
+            ..Surface::default()
+        };
+        let plain = render_scene(
+            &scene,
+            &[MeshSource { geometry: &sphere, surface: Surface::default() }],
+        );
+        let patterned = render_scene(
+            &scene,
+            &[MeshSource { geometry: &sphere, surface: surface.clone() }],
+        );
+        assert!(
+            plain
+                .pixels
+                .iter()
+                .zip(&patterned.pixels)
+                .any(|(a, b)| (*a - *b).abs().max_element() > 1e-3),
+            "the pattern changes the image"
+        );
+        for pixel in &patterned.pixels {
+            assert!(pixel.is_finite() && pixel.min_element() >= 0.0, "{pixel:?}");
+        }
+        // Deterministic like everything else.
+        let again = render_scene(&scene, &[MeshSource { geometry: &sphere, surface }]);
+        assert_eq!(patterned.pixels, again.pixels);
+    }
+
+    #[test]
+    fn a_sun_disk_samples_a_cone() {
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.world.strength = 0.0;
+        let sun = Light {
+            kind: LightKind::Sun,
+            dir: Vec3::Z,
+            power: 5.0,
+            radius: 10.0,
+            ..Light::default()
+        };
+        scene.lights.push(sun.clone());
+        let prepared = prepare_scene(&scene, &[]);
+        let material = Material::prepare(&Surface::default(), &[]);
+        let (n, v) = (Vec3::Z, Vec3::Z);
+        let mut rng = Rng::new(11);
+        // A disk sun scatters over a cone: samples differ.
+        let mut spread = 0.0f32;
+        let mut values: Vec<Vec3> = Vec::new();
+        for _ in 0..100 {
+            let c = prepared.direct(Vec3::ZERO, n, v, &material, 1e-4, &mut rng);
+            if let Some(first) = values.first() {
+                spread = spread.max((c - *first).abs().max_element());
+            }
+            values.push(c);
+        }
+        assert!(spread > 1e-4, "a disk sun is not a delta");
+        // The light's radiance over its density is the delta sun's radiance,
+        // so next-event estimation integrates the same irradiance.
+        let (le, pdf) = prepared
+            .light_emission(&prepared.lights[0], Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO)
+            .unwrap();
+        let omega = TAU * (1.0 - (5.0f32).to_radians().cos());
+        assert!((pdf - 1.0 / omega).abs() / pdf < 1e-4, "{pdf} vs {}", 1.0 / omega);
+        assert!((le / pdf - Vec3::splat(5.0)).abs().max_element() < 1e-4, "{le:?}");
+        // A delta sun (angle 0) is one direction: every sample the same.
+        let mut delta_scene = scene.clone();
+        delta_scene.lights[0].radius = 0.0;
+        let delta = prepare_scene(&delta_scene, &[]);
+        let first = delta.direct(Vec3::ZERO, n, v, &material, 1e-4, &mut rng);
+        for _ in 0..20 {
+            assert_eq!(delta.direct(Vec3::ZERO, n, v, &material, 1e-4, &mut rng), first);
+        }
+        assert!(delta.intersect_lights(Vec3::ZERO, Vec3::Z, 1e-4).is_none(), "a delta sun is not hit");
+    }
+
+    #[test]
+    fn a_bsdf_ray_sees_the_sun_disk_only_inside_its_cone() {
+        let mut scene = Scene::default();
+        scene.world.strength = 0.0;
+        scene.lights.push(Light {
+            kind: LightKind::Sun,
+            dir: Vec3::Z,
+            power: 5.0,
+            radius: 20.0,
+            ..Light::default()
+        });
+        let prepared = prepare_scene(&scene, &[]);
+        let inside = prepared.intersect_lights(Vec3::ZERO, Vec3::Z, 1e-4);
+        assert!(inside.is_some(), "the disk is hit down its axis");
+        let outside = prepared.intersect_lights(Vec3::ZERO, Vec3::X, 1e-4);
+        assert!(outside.is_none(), "outside the cone there is nothing");
+    }
+
+    #[test]
     fn renders_are_identical_across_thread_counts() {
         // Every pixel owns its sampler, so the tiling must not change values.
         let mut scene = simple_scene();
@@ -2481,6 +2955,89 @@ mod tests {
     }
 
     #[test]
+    fn fog_optical_depth_is_the_closed_form_integral() {
+        let uniform = Fog { density: 0.1, color: Vec3::ZERO, height: 0.0 };
+        assert!((uniform.optical_depth(Vec3::new(0.0, 0.0, 5.0), Vec3::X, 10.0) - 1.0).abs() < 1e-6);
+        let height = Fog { density: 1.0, color: Vec3::ZERO, height: 1.0 };
+        // Horizontal at z = 0: the density is 1 all along.
+        assert!((height.optical_depth(Vec3::ZERO, Vec3::X, 2.0) - 2.0).abs() < 1e-5);
+        // Horizontal at z = 1: the density is e^-1 all along.
+        assert!(
+            (height.optical_depth(Vec3::new(0.0, 0.0, 1.0), Vec3::X, 2.0)
+                - 2.0 * (-1.0f32).exp())
+            .abs()
+                < 1e-5
+        );
+        // Straight up from z = 0 over two metres: the integral of e^-z.
+        assert!(
+            (height.optical_depth(Vec3::ZERO, Vec3::Z, 2.0) - (1.0 - (-2.0f32).exp())).abs()
+                < 1e-5
+        );
+    }
+
+    #[test]
+    fn glow_sits_at_the_horizon() {
+        let sky = SkyModel {
+            top: Vec3::ZERO,
+            horizon: Vec3::ZERO,
+            bottom: Vec3::ZERO,
+            strength: 0.0,
+            physical: 0.0,
+            sun_dir: Vec3::Z,
+            sun_strength: 0.0,
+            glow: Vec3::new(0.5, 0.25, 0.0),
+            glow_height: 0.2,
+        };
+        let at_horizon = sky.radiance(Vec3::X);
+        let up = sky.radiance(Vec3::Z);
+        let down = sky.radiance(Vec3::NEG_Z);
+        assert!((at_horizon.x - 0.5).abs() < 1e-6);
+        assert!((down.x - 0.5).abs() < 1e-6, "below the horizon the glow is full");
+        assert!(up.x < at_horizon.x && up.x > 0.0, "it fades upward: {up:?}");
+    }
+
+    #[test]
+    fn fog_fills_an_empty_view_with_its_colour() {
+        let mut scene = Scene::default();
+        scene.settings.width = 8;
+        scene.settings.height = 6;
+        scene.settings.spp = 1;
+        scene.settings.ground = false;
+        scene.world.top = [0.0, 0.0, 0.0];
+        scene.world.horizon = [0.0, 0.0, 0.0];
+        scene.world.bottom = [0.0, 0.0, 0.0];
+        scene.world.fog = 0.5;
+        scene.world.fog_color = [1.0, 0.0, 0.0];
+        let image = render_scene(&scene, &[]);
+        for pixel in &image.pixels {
+            assert!(
+                (pixel.x - 1.0).abs() < 1e-4 && pixel.y < 1e-4 && pixel.z < 1e-4,
+                "no hit: the fog is fully opaque at infinity: {pixel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fog_pulls_a_render_toward_its_colour() {
+        let scene = simple_scene();
+        let sphere = geom::sphere_mesh_rings(0.5, 16, 12);
+        let mesh = [MeshSource { geometry: &sphere, surface: Surface::default() }];
+        let clear = render_scene(&scene, &mesh);
+        let mut fogged_scene = scene.clone();
+        fogged_scene.world.fog = 0.05;
+        fogged_scene.world.fog_color = [0.0, 0.0, 1.0];
+        let fogged = render_scene(&fogged_scene, &mesh);
+        let mean = |image: &Image, k: usize| {
+            image.pixels.iter().map(|p| p[k]).sum::<f32>() / image.pixels.len() as f32
+        };
+        assert!(mean(&fogged, 2) > mean(&clear, 2), "blue fog adds blue");
+        assert!(mean(&fogged, 0) < mean(&clear, 0), "and absorbs red");
+        assert!(
+            clear.pixels.iter().zip(&fogged.pixels).any(|(a, b)| (*a - *b).abs().max_element() > 1e-3)
+        );
+    }
+
+    #[test]
     fn the_physical_sky_scatters_blue_and_reddens_at_sunset() {
         let day = SkyModel {
             top: Vec3::ZERO,
@@ -2490,6 +3047,8 @@ mod tests {
             physical: 2.0,
             sun_dir: Vec3::new(0.4, -0.5, 0.75).normalize(),
             sun_strength: 3.0,
+            glow: Vec3::ZERO,
+            glow_height: 0.12,
         };
         // A clear midday zenith is blue, not red.
         let zenith = day.radiance(Vec3::Z);
@@ -4455,7 +5014,17 @@ mod tests {
             clearcoat: material.clearcoat,
             sheen: material.sheen,
             texture: material.texture.clone(),
+            rough_texture: material.rough_texture.clone(),
+            bump_texture: material.bump_texture.clone(),
             tscale: material.tscale,
+            bump: material.bump,
+            shader: shader::Kind::from_name(&material.shader).map(|kind| Shader {
+                kind,
+                color2: sampling::srgb_to_linear(material.color2),
+                scale: material.shader_scale.max(1e-3),
+                lit: material.lit,
+                snow: material.snow,
+            }),
             round: material.round,
         }
     }

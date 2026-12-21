@@ -230,13 +230,29 @@ pub fn export_glb_scene_with_skin(
                 Some(slot) => slot,
                 None => {
                     material_slots.push(material.clone());
-                    let mut pbr = json!({
-                        "baseColorFactor": [
+                    // A viewer without Bob's procedural shaders gets the
+                    // pattern's mean colour (his export does the same).
+                    let base = if material.shader.is_empty() {
+                        [
                             srgb_to_linear(material.color[0]),
                             srgb_to_linear(material.color[1]),
                             srgb_to_linear(material.color[2]),
-                            1.0,
-                        ],
+                        ]
+                    } else {
+                        let a = [
+                            srgb_to_linear(material.color[0]),
+                            srgb_to_linear(material.color[1]),
+                            srgb_to_linear(material.color[2]),
+                        ];
+                        let b = [
+                            srgb_to_linear(material.color2[0]),
+                            srgb_to_linear(material.color2[1]),
+                            srgb_to_linear(material.color2[2]),
+                        ];
+                        [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5]
+                    };
+                    let mut pbr = json!({
+                        "baseColorFactor": [base[0], base[1], base[2], 1.0],
                         "metallicFactor": material.metallic,
                         "roughnessFactor": material.roughness,
                     });
