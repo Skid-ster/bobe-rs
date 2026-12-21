@@ -90,7 +90,7 @@ mod tests {
             eye: Vec3::new(2.0, -2.0, 1.5),
             look: Vec3::ZERO,
             fov: 45.0,
-            set: true,
+            ..Camera::default()
         };
         scene.lights.push(Light {
             kind: LightKind::Area,

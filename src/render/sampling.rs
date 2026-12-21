@@ -261,6 +261,37 @@ pub fn smith_g2(n_dot_v: f32, n_dot_l: f32, alpha: f32) -> f32 {
     2.0 * nv * nl / (gv + gl).max(1e-12)
 }
 
+/// Exact dielectric Fresnel reflectance for unpolarized light. `cos_i` is the
+/// angle of incidence (the cosine against the surface normal) and
+/// `eta = eta_i / eta_t` the index ratio. One at or past total internal
+/// reflection.
+pub fn fresnel_dielectric(cos_i: f32, eta: f32) -> f32 {
+    let cos_i = cos_i.clamp(0.0, 1.0);
+    let sin2_t = eta * eta * (1.0 - cos_i * cos_i);
+    if sin2_t >= 1.0 {
+        return 1.0;
+    }
+    let cos_t = (1.0 - sin2_t).sqrt();
+    // The s and p amplitudes, (eta_i cos_i - eta_t cos_t) over its sum with
+    // cos_t = cos_t and eta = eta_i / eta_t.
+    let rs = (eta * cos_i - cos_t) / (eta * cos_i + cos_t);
+    let rp = (cos_i - eta * cos_t) / (cos_i + eta * cos_t);
+    0.5 * (rs * rs + rp * rp)
+}
+
+/// Snell refraction of `dir` at a surface whose normal `n` is oriented
+/// against `dir` (so `dir.n < 0`), with index ratio `eta = eta_i / eta_t`.
+/// `None` on total internal reflection.
+pub fn refract(dir: Vec3, n: Vec3, eta: f32) -> Option<Vec3> {
+    let cos_i = (-dir.dot(n)).max(0.0);
+    let sin2_t = eta * eta * (1.0 - cos_i * cos_i);
+    if sin2_t >= 1.0 {
+        return None;
+    }
+    let cos_t = (1.0 - sin2_t).sqrt();
+    Some((dir * eta + n * (eta * cos_i - cos_t)).normalize_or_zero())
+}
+
 /// Schlick's Fresnel: the reflectance between `f0` at normal incidence and 1
 /// at grazing.
 pub fn schlick(f0: Vec3, cos_theta: f32) -> Vec3 {
@@ -464,6 +495,44 @@ mod tests {
                 "{v:?} alpha {alpha}: integral {integral} vs accepted {accepted} (se {se})"
             );
         }
+    }
+
+    #[test]
+    fn dielectric_fresnel_is_right_at_the_landmarks() {
+        // Normal incidence at the air/glass interface: ((1 - 1.5) / 2.5)^2.
+        let f = fresnel_dielectric(1.0, 1.0 / 1.5);
+        assert!((f - 0.04).abs() < 1e-6, "{f}");
+        // An index-matched interface reflects nothing, at any angle.
+        assert!(fresnel_dielectric(0.7, 1.0) < 1e-12);
+        // Inside glass past the critical angle (sin c = 1/1.5, cos c = 0.745):
+        // total internal reflection.
+        assert_eq!(fresnel_dielectric(0.5, 1.5), 1.0);
+        assert!(fresnel_dielectric(0.9, 1.5) < 1.0);
+        // Fresnel reflectance grows toward grazing (cos shrinking to zero).
+        let mut previous = 0.0;
+        for i in (1..=10).rev() {
+            let f = fresnel_dielectric(i as f32 / 10.0, 1.0 / 1.5);
+            assert!(f >= previous - 1e-7, "not monotone at {i}: {f} < {previous}");
+            previous = f;
+        }
+    }
+
+    #[test]
+    fn refraction_follows_snell_and_reflects_internally() {
+        let n = Vec3::Z;
+        // Air into glass at 45 degrees: sin(t) = sin(45) / 1.5.
+        let dir = Vec3::new(1.0, 0.0, -1.0).normalize();
+        let out = refract(dir, n, 1.0 / 1.5).expect("no tir entering");
+        let expected = (std::f32::consts::FRAC_1_SQRT_2 / 1.5).asin();
+        assert!((out.z.abs() - expected.cos()).abs() < 1e-4, "{out:?}");
+        assert!((out.x - expected.sin()).abs() < 1e-4, "{out:?}");
+        // Index matched: straight through.
+        let same = refract(dir, n, 1.0).unwrap();
+        assert!((same - dir).length() < 1e-5);
+        // Inside glass at 60 degrees from the normal (past the 41.8 degree
+        // critical angle) there is no refracted ray.
+        let inside = Vec3::new(0.866, 0.0, -0.5).normalize();
+        assert!(refract(inside, n, 1.5).is_none());
     }
 
     #[test]

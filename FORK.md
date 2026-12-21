@@ -59,7 +59,7 @@ There is no C++ toolchain or cmake involved. The project itself is MIT licensed.
 
 ## How it is checked
 
-- Unit and property tests plus end-to-end tests: 273 total (241 lib, 5 main, 11 cli,
+- Unit and property tests plus end-to-end tests: 293 total (261 lib, 5 main, 11 cli,
   2 corpus, 14 e2e), run by `cargo test`.
 - Corpus tests over real Bob scripts: eight upstream `.pipe` files checked in under
   `tests/corpus/` with their upstream paths, URLs and sha256 sums in `MANIFEST.md`. Two of
@@ -81,9 +81,12 @@ There is no C++ toolchain or cmake involved. The project itself is MIT licensed.
 **Bob feature parity is not complete.** The README's "Known limits (honest)" and "Next
 steps" sections are the full list; the biggest items are:
 
-- The path tracer is a subset of Bob's renderer: no textures or HDRI, no denoiser, no
-  glass/transmission, no depth of field, bloom, lens effects or spot lights, no MIS, and
-  emissive materials do not light the scene. The sky is a gradient, not Bob's physical sky.
+- The path tracer is a subset of Bob's renderer: no textures or texture coordinates, no
+  spot lights, no transparent RGBA output, and the sky is a gradient, not Bob's physical sky
+  (HDRI environments are supported). It has a QMC sampler, an OIDN denoiser, MIS for
+  analytic lights, emissive triangles and the sky, a smooth dielectric interface for
+  `transmission=`/`ior=` glass, depth of field, bloom and lens effects, and approximate
+  clearcoat/sheen.
   Animation is the R6/R15 slice: no IK or physics; markers, `CurveAnimation` curves and face
   tracks are bobeRS clip-JSON data, not Roblox `AnimationClip` assets; the GLB armature is a
   rigid skin (one joint per part, no smooth weights); R15 uses Studio's real proportions; and

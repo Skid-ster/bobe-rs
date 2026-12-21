@@ -160,18 +160,22 @@ operations  move(x, y, z)
             on(base) / align_z0(z)         stack on another part / set the bottom
             group("a/b", [names], pivot=)  GLB node hierarchy over the named parts
             smooth(angle=35) / flat()      shading; with no mesh they set the default
-            mat(name|color=, metallic=, roughness=, emissive=, emission=)
+            mat(name|color=, metallic=, roughness=, emissive=, emission=,
+                transmission=, ior=, clearcoat=, sheen=)
             inst(part, at=, rot=, scale=, name=)   copies as name_0, name_1, ... (a count)
             units("m"|"cm"|"mm"|"um"|"in"|"ft")   the scene's unit name (geometry stays metres)
             del("name")                   drop a part and its variable
 
 scene       light("point"|"area"|"sun", at=, look=|dir=, color=, power=, size=, radius=)
-            sun(dir, strength=3, color=, angle=)   camera(at, look, fov=40)
+            sun(dir, strength=3, color=, angle=)   camera(at, look, fov=40,
+                  aperture=, focus=)
             world(top=, horizon=, bottom=, color=, strength=, sun=, sun_strength=,
+                  hdri=,
                   sun_color=, sky=, ground=)
             ground(color=, roughness=, metallic=)
             render(size=(w,h), spp=64, bounces=4, clamp=10, exposure=, seed=,
-                   tonemap=aces|none, ground=true, threads=, frames=, fps=, denoise=false)
+                   tonemap=aces|none, ground=true, threads=, frames=, fps=, denoise=false,
+                   bloom=, lens=)
 
 time        t  frame  frames  fps      live during render(frames=N); a still is frame 0 of 1 at 30 fps
 
@@ -335,9 +339,9 @@ child of its group node.
 ## Test output
 
 ```
-running 241 tests
+running 261 tests
 ...
-test result: ok. 241 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out
+test result: ok. 261 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out
 
 Running unittests src\main.rs
 running 5 tests
@@ -722,6 +726,13 @@ Two more sampling changes, from the research folder's roadmap:
   solid-angle pdfs - one function (`Prepared::light_emission`) computes the light pdf for
   NEE and for the hit, so the two weights always sum to one. The sun stays a delta and
   NEE-only. The QMC dimension layout is unchanged (no new slots).
+- **Emissive-triangle light sampling**: every emissive triangle joins the light-selection
+  CDF by emitted power (`luminance(emission) * area`), so NEE can aim at emitters directly
+  instead of waiting for a BSDF ray to hit one, and the emission a BSDF ray does hit is
+  MIS-weighted against that strategy (the two weights sum to one, so the mean is
+  unchanged). The same pick and 2D position slots are reused (barycentrics for a triangle),
+  so the QMC dimension layout is again unchanged. `examples/emissive.pipe` is the emitter-lit
+  proof scene: a small gallery lit by one glowing bar.
 
 Measured on `examples/materials.pipe` at 360x640 with the two probe tests
 (`sampling_probe` dumps raw linear frames, `sampling_compare` scores them), 64 spp seed 1
@@ -745,6 +756,77 @@ the metals. The property is pinned by unit tests instead:
 quadrature of the direct light, for four material/view pairs) and
 `power_heuristic_weights_sum_to_one`.
 
+Emissive-triangle sampling, measured the same way on `examples/emissive.pipe` (the probe
+test with `BOBE_SCENE=emissive.pipe`, 360x640, 64 spp, seeds 1 and 2, reference 1024 spp):
+
+| 64 spp, emissive.pipe | two-seed noise RMS | PSNR vs reference | mean luma |
+|---|---|---|---|
+| before (BSDF hits only) | 0.0687 | 42.92 dB | 1.30365 |
+| after (emitter NEE + MIS) | 0.0149 | 47.01 dB | 1.30878 |
+| after, clamp=0 | 0.0179 | - | 2.53925 |
+| before, clamp=0 | 0.0788 | - | 2.53970 |
+
+The noise drops **4.6x** and PSNR gains **+4.1 dB**. At `clamp=0` the mean is preserved
+(2.53925 vs 2.53970, -0.018%); at the default clamp it moves +0.4% because the old
+estimator's emitter spikes were being truncated. On `materials.pipe` the change is
+noise-neutral (metal RMS 0.0545 -> 0.0548): its one glow ball carries 0.25% of the light
+power, so there is almost nothing for emitter sampling to win there. The property is pinned
+by `emitter_mis_strategies_agree_with_a_brute_force_emitter` (both strategies against a
+quadrature of one triangle's emission, for three material/view pairs) and
+`emitter_cdf_is_power_weighted`.
+
+- **Sky NEE**: the gradient sky joins the same selection CDF, with a 64-bin
+  luminance table over `z` (uniform azimuth) as its direction pdf, so a vertex
+  can aim a shadow ray at the sky and a BSDF ray that misses is MIS-weighted
+  against it (`sky_table_is_a_pdf_and_the_sampler_matches_it`,
+  `sky_mis_strategies_agree_with_a_brute_force_sky`). Measured on
+  `examples/sky.pipe` (a plaza where the sky is the only light): two-seed noise
+  RMS 0.0058 -> 0.0044 (**1.32x**) and PSNR against a 1024-spp reference 35.53
+  -> 37.70 dB (**+2.2 dB**) at 64 spp, mean luma preserved (0.16299 -> 0.16304).
+  On `character.pipe`, where the sun and the area lights dominate, it is
+  neutral (0.1203 -> 0.1214 at clamp=0, within the measurement's own spread),
+  and giving the sky a 16x larger share of the picks made it worse (0.1453), so
+  the selection weight stays conservative.
+
+- **Indirect-only clamp + Russian roulette**: the radiance clamp now applies
+  only to indirect contributions (the second vertex onward) and by luminance
+  with hue preserved (Bob's `acc` clamp); direct light and camera-visible
+  emission are never clamped. Russian roulette starts at the fourth vertex with
+  `q = min(1, max(throughput))`, so bright paths are never killed and the
+  default 4-bounce render is untouched. On `emissive.pipe` the old whole-path
+  per-channel clamp kept only 51.5% of the mean (1.30878 vs 2.53925 with the
+  clamp off); the new one keeps 99.97% (2.53842). On `materials.pipe` it is a
+  documented bias trade in the other direction: the mean rises 1.5%
+  (0.59646 -> 0.60570) and the metal two-seed RMS 39% (0.0551 -> 0.0764),
+  because the old clamp was buying smoothness by truncating the tail. Pinned by
+  `the_indirect_clamp_caps_luminance_and_keeps_hue` and
+  `the_clamp_only_touches_indirect_light`.
+
+- **Depth of field**: `camera(aperture=, focus=)` is a thin lens: `aperture` is the lens
+  radius in metres, `focus` the distance to the focal plane (0 focuses on the look point).
+  The lens sample is drawn only when the aperture is non-zero, so pinhole renders keep their
+  exact sample sequence. Every lens ray through a pixel meets on the focal plane, so a
+  surface there renders exactly as a pinhole render does - pinned by
+  `depth_of_field_blurs_out_of_focus_geometry` (focused peak 0.44544 vs pinhole 0.44544;
+  defocused spreads over 264 pixels with a 0.19 peak).
+- **Point lights fixed**: the disk light's solid-angle pdf used the cosine at the *shading*
+  point with the wrong sign, clamped to 1e-4, which made every point light ~1e4 times too
+  dim (they never lit anything). The pdf now uses the true cosine; pinned by
+  `point_light_nee_matches_a_disk_quadrature` (0.32807 vs 0.32821).
+- **HDRI environments**: `world(hdri="sky.hdr")` loads a Radiance RGBE equirectangular map
+  (`src/render/hdr.rs`: new-style RLE and flat scanlines, axis-order flips) and replaces the
+  gradient sky. NEE importance-samples it from a 64x32 luminance table (marginal and
+  conditional CDFs over the texel solid angles) with MIS against BSDF misses, exactly like
+  the gradient. `env_distribution_is_a_pdf_and_the_sampler_matches_it` checks the pdf
+  integrates to one and reproduces the map's radiance integral, and
+  `an_hdri_world_replaces_the_gradient_sky` renders a flat red map end to end.
+- **Bloom and lens**: `render(bloom=, lens=)` post-processes the linear frame
+  before the tone curve: bloom blurs everything above 1.0 with a separable
+  Gaussian (sigma 4 px) and adds it back at the given strength, and the lens
+  applies a vignette plus a slight radial chromatic split. Zero is the exact
+  identity (no work is done), pinned by
+  `bloom_spreads_highlights_and_the_lens_vignettes`.
+
 `proof/character_render.png`: an explorer stands on a grassy hill - blue shirt, navy trousers,
 black boots with a soft sheen, a skin-toned head with a brown hair cap, two black eyes and a
 small mouth. The warm key light from the left models the shirt and face, the cool fill lifts the
@@ -756,8 +838,19 @@ floor lit only by the sky, the noisiest part of the frame.
 concrete, an emissive "glow" ball, brushed steel, wood, marble, chrome, red plastic, ceramic,
 gold, steel and copper. The metals mirror the wall, the floor and each other (the chrome ball
 shows the room's blue and a red patch), the matte rows read flat, and every sphere has a soft
-contact shadow down-right. The emissive ball is bright but does not light the wall: emissive
-materials are visible to camera rays only (no emitter sampling yet).
+contact shadow down-right. The emissive ball is a sampled light now: its warm glow tints the
+wall and the nearby balls, where it used to be visible to camera rays only.
+
+`proof/glass_render.png`: `examples/glass.pipe` - a glass ball and a low-ior
+"water" ball on a plinth before a warm wall. The big ball shows the wall
+refracted and inverted, its edge band is total internal reflection, and the
+specular highlight is the area light; the fireflies around the contact shadows
+are glass caustics, which a smooth dielectric path tracer resolves only slowly.
+The material model is `mat(transmission=, ior=)`: exact Fresnel picks
+reflection or Snell refraction, and the radiance compression entering
+`(1/ior^2)` is undone leaving `(ior^2)`, so a closed object nets to one - pinned
+by `glass_conserves_energy_in_a_uniform_furnace` (a uniform environment and a
+glass sphere must stay at 1.0; at `ior=1` the sphere is invisible).
 
 `proof/trace_test.png` (160x120, 8 spp) is written by the `path_traced_scene_writes_a_png`
 end-to-end test: a red ball and a gold cube on a grey floor. The test checks the PNG exists with
@@ -785,6 +878,7 @@ bobe-rs/
   src/render/mod.rs   path tracer: scene, camera, lights, shading, PNG output
   src/render/bvh.rs   bounding volume hierarchy over the scene triangles
   src/render/sampling.rs  Sobol sampler, RNG, hemisphere/GGX sampling, colour
+  src/render/hdr.rs   the Radiance .hdr reader and equirect environment lookup
   src/render/denoise.rs   OIDN denoising with the albedo/normal guides
   src/main.rs         CLI (eval, spec)
   examples/base.pipe     mug + saucer sample
@@ -793,6 +887,9 @@ bobe-rs/
   examples/ops.pipe      shell/subdivide/mirror/array/radial/group/solidify
   examples/character.pipe  the character proof scene (camera, lights, world)
   examples/materials.pipe the material-grid proof scene
+  examples/emissive.pipe the emitter-lit proof scene (emissive panel)
+  examples/sky.pipe     the sky-lit proof scene (sky as the only light)
+  examples/glass.pipe   the glass/ior proof scene
   examples/r6_anim.pipe  the R6 wave + walk + idle proof
   examples/r6_rig.pipe   the R6 rig alone (GLB joint hierarchy)
   proof/render_proof.py  Blender import/render proof
@@ -817,15 +914,20 @@ The project itself is MIT licensed.
 
 - One material per part: `add` and the booleans keep the left side's material, and the right
   side's is dropped (a cut's new inner surface is not given the cutter's material).
-- `mat` presets map onto colour/metallic/roughness/emission: transmission, ior, clearcoat,
-  sheen and textures are parsed and dropped (glass is just white and smooth).
-- The path tracer is a subset of Bob's renderer. It has no textures or HDRI, no
-  glass/transmission/refraction, no depth of field (`aperture=`/`focus=` are ignored), no bloom,
-  lens effects or transparent RGBA output, and no spot lights (a spot is a point light). Direct
-  light comes from next-event estimation without MIS, so very smooth metals show small bright
-  highlights; emissive materials are visible but do not light the scene (no emitter sampling);
-  the sky is a three-band gradient, not Bob's physical sky model (`physical=` is accepted and
-  ignored); `view=` and `studio=` are accepted and ignored. Point lights
+- `mat` carries colour/metallic/roughness/emission plus transmission/ior and clearcoat/sheen.
+  Transmission is a smooth dielectric interface (Fresnel reflection or Snell refraction; its
+  roughness is not used), so glass caustics are noisy. Clearcoat is an approximation (a sharper,
+  stronger specular lobe), sheen a grazing diffuse lobe, not full coat/sheen BRDFs, and
+  textures are still dropped.
+- The path tracer is a subset of Bob's renderer. It has HDRI environments
+  (`world(hdri="sky.hdr")`, an equirectangular Radiance `.hdr` replacing the
+  gradient sky and importance-sampled by luminance) and bloom/lens effects
+  (`render(bloom=, lens=)`), but no material textures,
+  no transparent RGBA output, and no spot lights (a spot is a point light). Direct
+  light comes from next-event estimation, MIS-weighted against BSDF sampling for analytic
+  lights and emissive triangles (the sun stays a delta, NEE-only); the sky is a three-band
+  gradient, not Bob's physical sky model (`physical=` is accepted and ignored); `view=` and
+  `studio=` are accepted and ignored. Point lights
   are sampled as spheres of their `radius=`, area lights as rectangles. ACES and none are the
   tone curves: agx/filmic/standard fall back to ACES. Renders are deterministic per seed
   (denoising is a separate OIDN step, outside that guarantee).
@@ -892,10 +994,10 @@ The project itself is MIT licensed.
 
 ## Next steps
 
-1. **Materials**: full PBR options (transmission, ior, clearcoat, sheen, textures),
+1. **Materials**: textures and texture coordinates, true coat/sheen BRDFs,
    per-part material warnings on `add`, and sRGB tuple/hex parity everywhere.
-2. **Renderer depth**: MIS and emissive-mesh light sampling, textures and HDRI,
-   depth of field, glass, bloom and lens effects, and Bob's physical sky.
+2. **Renderer depth**: solid-angle light sampling, contribution-aware light selection,
+   spot lights, transparent RGBA output, and Bob's physical sky.
 3. **Animation, deeper**: IK, physics, smooth skin weights, and an MCP server so agents can
    drive Studio directly.
 4. **CLI parity, remaining**: `inspect`, strict outline validation, and the JSON fields the

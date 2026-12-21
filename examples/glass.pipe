@@ -1,0 +1,16 @@
+# Glass and a low-ior ball on a plinth in front of a warm wall: the big ball
+# refracts the wall (inverted), the low-ior ball bends the horizon, and the
+# gold ball is the mirror. Glass is a smooth dielectric interface (Fresnel +
+# Snell), so its caustics are noisy - the fireflies in the shadows are the
+# honest limit of a path tracer without caustic sampling.
+
+floor = box(4, 4, 0.1, z0=-0.1) | mat(color=(0.35, 0.35, 0.38), roughness=0.5)
+back = box(4, 0.1, 2.0, z0=0) | move(0, 1.0, 0) | mat(color=(0.7, 0.25, 0.2), roughness=0.7)
+glass_ball = sphere(0.55, segs=48, rings=24) | move(0, 0, 0.55) | mat("glass")
+water_ball = sphere(0.3, segs=32, rings=16) | move(0.9, -0.5, 0.3) | mat("water")
+
+light("area", at=(-1.5, -2.5, 3.5), look=(0, 0, 0.8), power=300, size=(1.5, 1.2),
+      color=(1.0, 0.95, 0.85))
+world(top=(0.3, 0.45, 0.8), horizon=(0.8, 0.82, 0.86), strength=0.5)
+camera((2.5, -4.5, 2.2), (0, 0, 0.6), fov=40)
+render(size=(720, 1280), spp=64)

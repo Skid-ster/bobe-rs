@@ -1,7 +1,8 @@
 //! A small CPU path tracer: a BVH over the scene triangles, a perspective
 //! camera, cosine-weighted diffuse and GGX specular bounces chosen by Fresnel
-//! probability, point/area/sun lights with next-event estimation in MIS with
-//! BSDF sampling, a gradient sky, Owen-scrambled Sobol sampling and PNG output.
+//! probability, point/area/sun lights, emissive triangles and the gradient sky
+//! with next-event estimation in MIS with BSDF sampling, Owen-scrambled Sobol
+//! sampling and PNG output.
 //!
 //! This is the renderer behind the scene commands (`camera`, `light`, `sun`,
 //! `world`, `ground`, `render`). It is deliberately a subset of Bob's
@@ -9,6 +10,7 @@
 
 pub mod bvh;
 pub mod denoise;
+pub mod hdr;
 pub mod sampling;
 
 use std::fs::File;
@@ -23,7 +25,8 @@ use bvh::{Bvh, Triangle};
 use sampling::{SampleSource, Sampler, PI, TAU};
 
 /// A surface as the script's `mat` describes it: sRGB colour, metal and
-/// roughness, and an emissive colour (sRGB) with a strength.
+/// roughness, an emissive colour (sRGB) with a strength, and the dielectric
+/// layer (transmission, ior) plus the coat and the fabric sheen.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Surface {
     pub color: [f32; 3],
@@ -31,6 +34,10 @@ pub struct Surface {
     pub roughness: f32,
     pub emission: [f32; 3],
     pub emission_strength: f32,
+    pub transmission: f32,
+    pub ior: f32,
+    pub clearcoat: f32,
+    pub sheen: f32,
 }
 
 impl Default for Surface {
@@ -41,6 +48,10 @@ impl Default for Surface {
             roughness: 0.5,
             emission: [0.0, 0.0, 0.0],
             emission_strength: 0.0,
+            transmission: 0.0,
+            ior: 1.5,
+            clearcoat: 0.0,
+            sheen: 0.0,
         }
     }
 }
@@ -58,12 +69,23 @@ pub struct Camera {
     pub eye: Vec3,
     pub look: Vec3,
     pub fov: f32,
+    /// The thin lens's radius in metres; 0 is a pinhole (no depth of field).
+    pub aperture: f32,
+    /// The distance to the focal plane; 0 focuses on the look point.
+    pub focus: f32,
     pub set: bool,
 }
 
 impl Default for Camera {
     fn default() -> Self {
-        Self { eye: Vec3::new(4.0, -6.0, 4.0), look: Vec3::ZERO, fov: 40.0, set: false }
+        Self {
+            eye: Vec3::new(4.0, -6.0, 4.0),
+            look: Vec3::ZERO,
+            fov: 40.0,
+            aperture: 0.0,
+            focus: 0.0,
+            set: false,
+        }
     }
 }
 
@@ -120,6 +142,8 @@ pub struct World {
     /// A sun light is added when this is above zero (`world(sun=...)` sets 3).
     pub sun_strength: f32,
     pub sun_size: f32,
+    /// An equirectangular HDRI (a `.hdr` path): it replaces the gradient sky.
+    pub hdri: Option<String>,
 }
 
 impl Default for World {
@@ -133,6 +157,7 @@ impl Default for World {
             sun_color: [1.0, 0.95, 0.88],
             sun_strength: 0.0,
             sun_size: 2.0,
+            hdri: None,
         }
     }
 }
@@ -152,7 +177,8 @@ pub struct RenderSettings {
     pub height: usize,
     pub spp: usize,
     pub bounces: usize,
-    /// Per-sample radiance clamp (0 = off); kills fireflies.
+    /// Indirect-radiance clamp (0 = off): caps the tail of indirect light by
+    /// luminance, leaving direct light and camera-visible emission exact.
     pub clamp: f32,
     pub exposure: f32,
     pub seed: u64,
@@ -166,6 +192,10 @@ pub struct RenderSettings {
     pub fps: f64,
     /// Capture the albedo/normal guides and denoise the frame after rendering.
     pub denoise: bool,
+    /// Bloom strength on the linear frame (0 = off).
+    pub bloom: f32,
+    /// Lens strength (vignette + chromatic split) on the linear frame (0 = off).
+    pub lens: f32,
 }
 
 impl Default for RenderSettings {
@@ -184,6 +214,8 @@ impl Default for RenderSettings {
             frames: 1,
             fps: 30.0,
             denoise: false,
+            bloom: 0.0,
+            lens: 0.0,
         }
     }
 }
@@ -295,6 +327,82 @@ impl Image {
     }
 }
 
+/// Bloom: everything brighter than a threshold is blurred with a separable
+/// Gaussian and added back at `strength` - the glow around highlights.
+fn apply_bloom(pixels: &mut [Vec3], width: usize, height: usize, strength: f32) {
+    const THRESHOLD: f32 = 1.0;
+    let mut bright: Vec<Vec3> = pixels
+        .iter()
+        .map(|&p| {
+            let l = luminance(p);
+            if l > THRESHOLD { p * ((l - THRESHOLD) / l) } else { Vec3::ZERO }
+        })
+        .collect();
+    // Separable Gaussian, sigma 4 px.
+    const RADIUS: isize = 12;
+    let sigma = 4.0f32;
+    let kernel: Vec<f32> = (-RADIUS..=RADIUS)
+        .map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp())
+        .collect();
+    let norm: f32 = kernel.iter().sum();
+    let kernel: Vec<f32> = kernel.iter().map(|k| k / norm).collect();
+
+    let mut temp = vec![Vec3::ZERO; bright.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let mut sum = Vec3::ZERO;
+            for (k, offset) in (-RADIUS..=RADIUS).enumerate() {
+                let xx = (x as isize + offset).clamp(0, width as isize - 1) as usize;
+                sum += bright[y * width + xx] * kernel[k];
+            }
+            temp[y * width + x] = sum;
+        }
+    }
+    for y in 0..height {
+        for x in 0..width {
+            let mut sum = Vec3::ZERO;
+            for (k, offset) in (-RADIUS..=RADIUS).enumerate() {
+                let yy = (y as isize + offset).clamp(0, height as isize - 1) as usize;
+                sum += temp[yy * width + x] * kernel[k];
+            }
+            bright[y * width + x] = sum;
+        }
+    }
+    for (pixel, glow) in pixels.iter_mut().zip(&bright) {
+        *pixel += *glow * strength;
+    }
+}
+
+/// Lens effects: a vignette and a slight radial chromatic split, both scaled
+/// by `strength`.
+fn apply_lens(pixels: &mut [Vec3], width: usize, height: usize, strength: f32) {
+    let source = pixels.to_vec();
+    let (cx, cy) = (width as f32 * 0.5, height as f32 * 0.5);
+    let half = (cx * cx + cy * cy).sqrt().max(1.0);
+    let tap = |x: f32, y: f32, channel: usize| -> f32 {
+        let x = x.clamp(0.0, width as f32 - 1.0);
+        let y = y.clamp(0.0, height as f32 - 1.0);
+        let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(width - 1), (y0 + 1).min(height - 1));
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let at = |x: usize, y: usize| source[y * width + x][channel];
+        (at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx) * (1.0 - fy)
+            + (at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx) * fy
+    };
+    let shift = strength * 0.02;
+    for y in 0..height {
+        for x in 0..width {
+            let (dx, dy) = (x as f32 - cx, y as f32 - cy);
+            let r = (dx * dx + dy * dy).sqrt() / half;
+            let vignette = (1.0 - strength * r * r).max(0.0);
+            let red = tap(cx + dx * (1.0 + shift), cy + dy * (1.0 + shift), 0);
+            let green = source[y * width + x].y;
+            let blue = tap(cx + dx * (1.0 - shift), cy + dy * (1.0 - shift), 2);
+            pixels[y * width + x] = Vec3::new(red, green, blue) * vignette;
+        }
+    }
+}
+
 /// The ACES filmic curve (Narkowicz's fit), as Bob applies it.
 fn aces(x: f32) -> f32 {
     let (a, b, c, d, e) = (2.51, 0.03, 2.43, 0.59, 0.14);
@@ -306,12 +414,15 @@ fn smoothstep(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn clamp_radiance(c: Vec3, limit: f32) -> Vec3 {
+/// The indirect-radiance clamp: cap the luminance at `limit`, keeping the
+/// colour's hue (Bob's `acc` clamp). Direct light and camera-visible emission
+/// are never passed through it.
+fn clamp_indirect(c: Vec3, limit: f32) -> Vec3 {
     if limit <= 0.0 {
-        c
-    } else {
-        Vec3::new(c.x.min(limit), c.y.min(limit), c.z.min(limit))
+        return c;
     }
+    let lum = luminance(c);
+    if lum > limit { c * (limit / lum) } else { c }
 }
 
 /// The alpha a perceptual roughness maps to (roughness squared, kept off zero
@@ -328,11 +439,18 @@ struct Material {
     metallic: f32,
     /// `alpha_of(roughness)`, the GGX alpha.
     alpha: f32,
-    /// `0.04` lerped to the albedo by the metalness.
+    /// `0.04` lerped to the albedo by the metalness, plus the clearcoat's.
     f0: Vec3,
-    /// `(1 - metallic) / pi`, the Lambertian lobe's scale.
+    /// `(1 - metallic) / pi`, the Lambertian lobe's scale (times the opaque
+    /// share).
     diffuse: f32,
     emission: Vec3,
+    /// The share of the surface that is a dielectric interface.
+    transmission: f32,
+    /// The interface's index of refraction.
+    ior: f32,
+    /// The grazing fabric sheen (0..1).
+    sheen: f32,
 }
 
 impl Material {
@@ -340,14 +458,29 @@ impl Material {
         let albedo = sampling::srgb_to_linear(surface.color);
         let metallic = surface.metallic.clamp(0.0, 1.0);
         let roughness = surface.roughness.clamp(0.0, 1.0);
+        let transmission = surface.transmission.clamp(0.0, 1.0);
+        let clearcoat = surface.clearcoat.clamp(0.0, 1.0);
+        // A clearcoat is a glossy dielectric layer: it sharpens the specular
+        // lobe and adds its own 4% Fresnel reflection over the base (an
+        // approximation of a real coat lobe, which would need a third sampled
+        // lobe).
+        let f0 = Vec3::splat(0.04).lerp(albedo, metallic)
+            + Vec3::splat(0.04) * (clearcoat * (1.0 - metallic));
         Self {
             albedo,
             metallic,
-            alpha: alpha_of(roughness),
-            f0: Vec3::splat(0.04).lerp(albedo, metallic),
-            diffuse: (1.0 - metallic) / PI,
+            alpha: {
+                let base = alpha_of(roughness);
+                base + (alpha_of(0.03) - base) * clearcoat
+            },
+            f0,
+            // The opaque share of a partly transmissive surface.
+            diffuse: (1.0 - metallic) / PI * (1.0 - transmission),
             emission: sampling::srgb_to_linear(surface.emission)
                 * surface.emission_strength.max(0.0),
+            transmission,
+            ior: surface.ior.clamp(1.0, 4.0),
+            sheen: surface.sheen.clamp(0.0, 1.0),
         }
     }
 
@@ -384,15 +517,25 @@ impl Material {
         if p_spec < 1.0 {
             pdf += (1.0 - p_spec) * (nl / PI);
         }
-        pdf
+        // The transmissive share is a delta lobe: at a finite direction only
+        // the opaque share has density.
+        pdf * (1.0 - self.transmission)
     }
 
     /// The BSDF value at `l` (no cosine): the Lambertian lobe plus the GGX
     /// microfacet lobe.
     fn eval(&self, n: Vec3, v: Vec3, l: Vec3) -> Vec3 {
+        let opaque = 1.0 - self.transmission;
         let mut brdf = Vec3::ZERO;
         if self.metallic < 1.0 {
             brdf += self.albedo * self.diffuse;
+            if self.sheen > 0.0 {
+                // A fabric sheen: a grazing lobe on top of the diffuse one.
+                // The cosine sampler covers it, so the estimator stays
+                // unbiased; only its variance sees the extra term.
+                let nv = n.dot(v).max(0.0);
+                brdf += self.albedo * (self.sheen * (1.0 - nv).powi(5) / PI);
+            }
         }
         let h = (v + l).normalize_or_zero();
         if h != Vec3::ZERO {
@@ -403,7 +546,7 @@ impl Material {
             let fresnel = sampling::schlick(self.f0, vh);
             let d = sampling::ggx_d(nh, self.alpha);
             let g = sampling::smith_g2(nv, nl, self.alpha);
-            brdf += fresnel * (d * g / (4.0 * nv * nl));
+            brdf += fresnel * (d * g / (4.0 * nv * nl)) * opaque;
         }
         brdf
     }
@@ -452,6 +595,28 @@ impl Material {
             Some((l, self.eval(n, v, l) * (nl / pdf), pdf))
         }
     }
+
+    /// One sample of the smooth dielectric interface: Fresnel chooses between
+    /// reflection and Snell refraction (total internal reflection always
+    /// reflects). `n` is the geometric normal oriented against `dir` and
+    /// `entering` says the ray crosses from the outside in. Returns the next
+    /// direction and the throughput factor; the choice is exact, so the
+    /// weight is only the radiance compression `(eta_i / eta_t)^2`, which
+    /// nets to one across a closed object.
+    fn sample_glass(&self, n: Vec3, dir: Vec3, entering: bool, u: f32) -> (Vec3, Vec3) {
+        let eta = if entering { 1.0 / self.ior } else { self.ior };
+        let cos_i = (-dir).dot(n).max(1e-4);
+        let fresnel = sampling::fresnel_dielectric(cos_i, eta);
+        let reflected = dir - n * (2.0 * dir.dot(n));
+        if u < fresnel {
+            (reflected, Vec3::ONE)
+        } else {
+            match sampling::refract(dir, n, eta) {
+                Some(next) => (next, Vec3::splat(eta * eta)),
+                None => (reflected, Vec3::ONE),
+            }
+        }
+    }
 }
 
 /// The power heuristic: the weight of the strategy whose density is `a`
@@ -459,6 +624,30 @@ impl Material {
 fn power_heuristic(a: f32, b: f32) -> f32 {
     let (a2, b2) = (a * a, b * b);
     if a2 + b2 <= 0.0 { 0.0 } else { a2 / (a2 + b2) }
+}
+
+/// The perceptual luminance of a linear colour: the weight light selection and
+/// the clamp are measured in.
+fn luminance(c: Vec3) -> f32 {
+    0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+/// A triangle's area in world space.
+fn triangle_area(triangle: &Triangle) -> f32 {
+    0.5 * (Vec3::from(triangle.v[1]) - Vec3::from(triangle.v[0]))
+        .cross(Vec3::from(triangle.v[2]) - Vec3::from(triangle.v[0]))
+        .length()
+}
+
+/// One emissive triangle in the light-sampling CDF: its slot in the BVH, its
+/// area, the power it emits (`luminance(emission) * area`) and the cumulative
+/// power up to and including it.
+#[derive(Clone, Copy, Debug)]
+struct Emitter {
+    triangle: u32,
+    area: f32,
+    weight: f32,
+    cdf: f32,
 }
 
 enum PreparedLightKind {
@@ -517,14 +706,25 @@ struct PreparedCamera {
     up: Vec3,
     tan_half: f32,
     aspect: f32,
+    /// The thin lens's radius (0 = pinhole) and the focal plane distance.
+    aperture: f32,
+    focus: f32,
 }
 
 impl PreparedCamera {
-    fn ray(&self, px: f32, py: f32) -> Ray {
+    /// The camera ray through image point `(px, py)` from lens offset
+    /// `(lens_x, lens_y)`: all lens rays through a pixel meet on the focal
+    /// plane, so a point there renders exactly as a pinhole would.
+    fn ray(&self, px: f32, py: f32, lens_x: f32, lens_y: f32) -> Ray {
         let dir = self.fwd
             + self.right * (px * self.tan_half * self.aspect)
             + self.up * (py * self.tan_half);
-        Ray { origin: self.pos, dir: dir.normalize_or_zero() }
+        if self.aperture <= 0.0 {
+            return Ray { origin: self.pos, dir: dir.normalize_or_zero() };
+        }
+        let focus_point = self.pos + dir * self.focus;
+        let origin = self.pos + self.right * lens_x + self.up * lens_y;
+        Ray { origin, dir: (focus_point - origin).normalize_or_zero() }
     }
 }
 
@@ -564,15 +764,142 @@ impl Default for AovSample {
     }
 }
 
+/// Bins of the sky's 1D direction table (over `z` in `[-1, 1]`).
+const SKY_BINS: usize = 64;
+
+/// A luminance table over an equirect HDRI for importance sampling: the
+/// marginal CDF over rows and one conditional CDF per row, weighted by the
+/// texel solid angle, so the direction density is exactly the map's radiance
+/// over the sphere (up to the table's resolution).
+struct EnvDistribution {
+    width: usize,
+    height: usize,
+    /// The table's luminance per cell.
+    luminance: Vec<f32>,
+    /// Cumulative row weights and per-row cumulative column weights.
+    marginal: Vec<f32>,
+    conditional: Vec<f32>,
+    total: f32,
+    /// `∫ L dω` over the table: the map's irradiance-like power.
+    radiance_integral: f32,
+}
+
+impl EnvDistribution {
+    /// The table is capped: HDRI pixels are far finer than a sampling CDF
+    /// needs, and every lookup after this is over the small table.
+    const MAX_WIDTH: usize = 64;
+    const MAX_HEIGHT: usize = 32;
+
+    fn build(map: &hdr::EnvMap) -> Self {
+        let width = map.width.clamp(1, Self::MAX_WIDTH);
+        let height = map.height.clamp(1, Self::MAX_HEIGHT);
+        let dtheta = PI / height as f32;
+        let dphi = TAU / width as f32;
+        let mut cell_luminance = vec![0.0f32; width * height];
+        let mut marginal = vec![0.0f32; height];
+        let mut conditional = vec![0.0f32; width * height];
+        let mut total = 0.0f32;
+        let mut radiance_integral = 0.0f32;
+        for row in 0..height {
+            let theta = (row as f32 + 0.5) * dtheta;
+            let (sin, cos) = theta.sin_cos();
+            let mut row_sum = 0.0;
+            for col in 0..width {
+                let phi = (col as f32 + 0.5) * dphi;
+                let dir = Vec3::new(sin * phi.cos(), sin * phi.sin(), cos);
+                let l = luminance(map.sample(dir));
+                let cell = row * width + col;
+                cell_luminance[cell] = l;
+                // A cell's solid angle is sin(theta) dtheta dphi.
+                radiance_integral += l * sin * dtheta * dphi;
+                row_sum += l * sin;
+                conditional[cell] = row_sum;
+            }
+            total += row_sum;
+            marginal[row] = total;
+        }
+        Self { width, height, luminance: cell_luminance, marginal, conditional, total, radiance_integral }
+    }
+
+    /// A direction sampled proportionally to the map's radiance, and its
+    /// solid-angle density.
+    fn sample(&self, u1: f32, u2: f32) -> (Vec3, f32) {
+        if self.total <= 0.0 {
+            return (Vec3::Z, 0.0);
+        }
+        let dtheta = PI / self.height as f32;
+        let dphi = TAU / self.width as f32;
+        let target = u1 * self.total;
+        let row = self.marginal.iter().position(|&cdf| cdf >= target).unwrap_or(self.height - 1);
+        let before = if row == 0 { 0.0 } else { self.marginal[row - 1] };
+        let row_weight = self.marginal[row] - before;
+        let frac = if row_weight > 0.0 {
+            ((target - before) / row_weight).clamp(0.0, 0.999_999)
+        } else {
+            0.5
+        };
+        let theta = (row as f32 + frac) * dtheta;
+
+        let target = u2 * row_weight;
+        let base = row * self.width;
+        let col = (0..self.width)
+            .find(|&col| self.conditional[base + col] >= target)
+            .unwrap_or(self.width - 1);
+        let before = if col == 0 { 0.0 } else { self.conditional[base + col - 1] };
+        let col_weight = self.conditional[base + col] - before;
+        let frac = if col_weight > 0.0 {
+            ((target - before) / col_weight).clamp(0.0, 0.999_999)
+        } else {
+            0.5
+        };
+        let phi = (col as f32 + frac) * dphi;
+
+        let (sin, cos) = theta.sin_cos();
+        let dir = Vec3::new(sin * phi.cos(), sin * phi.sin(), cos);
+        (dir, self.pdf_cell(row, col, dtheta, dphi))
+    }
+
+    /// The solid-angle density at `dir`.
+    fn pdf(&self, dir: Vec3) -> f32 {
+        if self.total <= 0.0 {
+            return 0.0;
+        }
+        let (u, v) = hdr::EnvMap::coords(dir);
+        let dtheta = PI / self.height as f32;
+        let dphi = TAU / self.width as f32;
+        let row = ((v * self.height as f32) as usize).min(self.height - 1);
+        let col = ((u * self.width as f32) as usize).min(self.width - 1);
+        self.pdf_cell(row, col, dtheta, dphi)
+    }
+
+    fn pdf_cell(&self, row: usize, col: usize, dtheta: f32, dphi: f32) -> f32 {
+        self.luminance[row * self.width + col] / (self.total * dtheta * dphi)
+    }
+}
+
 struct Prepared {
     bvh: Bvh,
     materials: Vec<Material>,
     lights: Vec<PreparedLight>,
     light_total: f32,
+    /// Every emissive triangle, by emitted power.
+    emitters: Vec<Emitter>,
+    /// The combined selection weight: analytic lights + emitters + sky.
+    select_total: f32,
     sky_top: Vec3,
     sky_horizon: Vec3,
     sky_bottom: Vec3,
     sky_strength: f32,
+    /// The sky's selection weight (`4π * ∫ luminance dω`), 0 when it is black.
+    sky_weight: f32,
+    /// Luminance per `z` bin (the bin centres) and its cumulative sum: the
+    /// direction-sampling CDF.
+    sky_l: [f32; SKY_BINS],
+    sky_l_total: f32,
+    sky_cdf: [f32; SKY_BINS],
+    /// An HDRI replacing the gradient sky, and its sampling table.
+    env: Option<hdr::EnvMap>,
+    env_dist: Option<EnvDistribution>,
     camera: PreparedCamera,
     width: usize,
     height: usize,
@@ -583,19 +910,76 @@ struct Prepared {
     threads: usize,
     /// Keep the first-hit albedo/normal buffers for the denoiser.
     capture_aovs: bool,
+    /// Post-process strengths on the linear frame (0 = off).
+    bloom: f32,
+    lens: f32,
+}
+
+/// The three-band sky radiance along `dir`: horizon to top above the horizon,
+/// horizon to bottom below it. Depends only on the direction's `z`.
+fn sky_color(top: Vec3, horizon: Vec3, bottom: Vec3, dir: Vec3) -> Vec3 {
+    let d = dir.normalize_or_zero();
+    if d.z >= 0.0 {
+        horizon.lerp(top, smoothstep(d.z.powf(0.7)))
+    } else {
+        horizon.lerp(bottom, smoothstep((-d.z).powf(0.5)))
+    }
 }
 
 impl Prepared {
     fn sky(&self, dir: Vec3) -> Vec3 {
-        let d = dir.normalize_or_zero();
-        let color = if d.z >= 0.0 {
-            self.sky_horizon
-                .lerp(self.sky_top, smoothstep(d.z.powf(0.7)))
-        } else {
-            self.sky_horizon
-                .lerp(self.sky_bottom, smoothstep((-d.z).powf(0.5)))
-        };
-        color * self.sky_strength
+        match &self.env {
+            Some(map) => map.sample(dir) * self.sky_strength,
+            None => sky_color(self.sky_top, self.sky_horizon, self.sky_bottom, dir) * self.sky_strength,
+        }
+    }
+
+    /// A direction sampled proportionally to the sky's luminance, and its
+    /// solid-angle density. `u1` inverts the `z` CDF, `u2` is the azimuth.
+    fn sample_sky(&self, u1: f32, u2: f32) -> (Vec3, f32) {
+        if let Some(dist) = &self.env_dist {
+            return dist.sample(u1, u2);
+        }
+        let dz = 2.0 / SKY_BINS as f32;
+        let mut bin = 0;
+        while bin + 1 < SKY_BINS && self.sky_cdf[bin] < u1 {
+            bin += 1;
+        }
+        let before = if bin == 0 { 0.0 } else { self.sky_cdf[bin - 1] };
+        let width = self.sky_cdf[bin] - before;
+        let frac = if width > 0.0 { ((u1 - before) / width).clamp(0.0, 0.999_999) } else { 0.5 };
+        let z = -1.0 + (bin as f32 + frac) * dz;
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        let phi = TAU * u2;
+        let dir = Vec3::new(r * phi.cos(), r * phi.sin(), z);
+        (dir, self.sky_pdf_bin(bin))
+    }
+
+    /// The solid-angle density of [`Prepared::sample_sky`] at `dir` (the same
+    /// table the sampler inverts, so the MIS weights can never disagree).
+    fn sky_pdf(&self, dir: Vec3) -> f32 {
+        if self.sky_weight <= 0.0 {
+            return 0.0;
+        }
+        if let Some(dist) = &self.env_dist {
+            return dist.pdf(dir);
+        }
+        let z = dir.normalize_or_zero().z.clamp(-1.0, 1.0);
+        let bin = (((z + 1.0) * 0.5) * SKY_BINS as f32)
+            .floor()
+            .clamp(0.0, SKY_BINS as f32 - 1.0) as usize;
+        self.sky_pdf_bin(bin)
+    }
+
+    /// The density in `bin`: the bin's luminance over the table's total,
+    /// converted from a density over `z` to one over solid angle.
+    fn sky_pdf_bin(&self, bin: usize) -> f32 {
+        if self.sky_l_total <= 0.0 {
+            return 0.0;
+        }
+        let dz = 2.0 / SKY_BINS as f32;
+        let p_z = self.sky_l[bin] / (self.sky_l_total * dz);
+        p_z / TAU
     }
 
     fn bias(&self, p: Vec3) -> f32 {
@@ -677,7 +1061,10 @@ impl Prepared {
                 let center_distance = to_center.length().max(1e-4);
                 let axis = to_center / center_distance;
                 let r = radius.min(center_distance * 0.5).max(1e-6);
-                let cos_light = (-wi).dot(axis).max(1e-4);
+                // The disk faces `origin`: the cosine at the light between the
+                // direction to the shading point (-wi) and the disk's axis is
+                // the same as wi against the axis from origin to the light.
+                let cos_light = wi.dot(axis).max(1e-4);
                 // A uniform disk: p_A = 1 / (pi r^2), converted to solid angle.
                 let pdf = d2 / (PI * r * r * cos_light);
                 let emission = light.color * (light.power / (4.0 * PI * PI * r * r));
@@ -704,8 +1091,16 @@ impl Prepared {
         *aov = AovSample::default();
         let mut first_hit = true;
         // The BSDF density of the last sampled direction, for MIS against the
-        // light sampled at the next vertex.
+        // light sampled at the next vertex, and whether it was a delta lobe
+        // (glass): a delta direction cannot be hit by light sampling, so its
+        // MIS weight is one.
         let mut bsdf_pdf = 0.0f32;
+        let mut bsdf_delta = false;
+        // Only the indirect tail is clamped: the first vertex's direct light
+        // and whatever the camera sees are left exact (Bob's `acc` clamp).
+        let clamp = |c: Vec3, depth: usize| {
+            if depth >= 1 { clamp_indirect(c, self.clamp) } else { c }
+        };
         for depth in 0..bounces {
             let geometry = self.bvh.intersect(ray.origin, ray.dir, 1e30);
             // A BSDF-sampled ray can hit an analytic light (the lights are not
@@ -718,16 +1113,27 @@ impl Prepared {
                         if let Some((emission, light_pdf)) =
                             self.light_emission(light, light_hit.point, ray.origin)
                         {
-                            let select = light.weight.max(1e-6) / self.light_total;
-                            let weight = power_heuristic(bsdf_pdf, select * light_pdf);
-                            radiance += throughput * emission * weight;
+                            let select = light.weight.max(1e-6) / self.select_total;
+                            let weight = if bsdf_delta {
+                                1.0
+                            } else {
+                                power_heuristic(bsdf_pdf, select * light_pdf)
+                            };
+                            radiance += clamp(throughput * emission * weight, depth);
                             break;
                         }
                     }
                 }
             }
             let Some(hit) = geometry else {
-                radiance += throughput * self.sky(ray.dir);
+                // MIS against sky NEE (the same table density), except the
+                // camera ray, which is not part of any MIS pair.
+                let mut weight = 1.0;
+                if depth > 0 && bsdf_pdf > 0.0 && !bsdf_delta && self.sky_weight > 0.0 {
+                    let select = self.sky_weight / self.select_total;
+                    weight = power_heuristic(bsdf_pdf, select * self.sky_pdf(ray.dir));
+                }
+                radiance += clamp(throughput * self.sky(ray.dir) * weight, depth);
                 break;
             };
             let triangle = &self.bvh.triangles()[hit.triangle as usize];
@@ -752,8 +1158,30 @@ impl Prepared {
             }
             let v = -ray.dir;
             let bias = self.bias(p);
-            radiance += throughput * material.emission;
-            radiance += throughput * self.direct(p, n, v, material, bias, sampler);
+            if material.emission.max_element() > 0.0 {
+                // MIS against the emitter-sampling strategy at the previous
+                // vertex: a camera ray (depth 0) sees the emission as is.
+                let mut weight = 1.0;
+                if depth > 0 && bsdf_pdf > 0.0 && !bsdf_delta {
+                    let area = triangle_area(triangle);
+                    let select = (luminance(material.emission) * area).max(0.0)
+                        / self.select_total.max(1e-6);
+                    let d2 = (p - ray.origin).length_squared().max(1e-12);
+                    let cos_light = ray.dir.dot(ng).abs().max(1e-6);
+                    let light_pdf = d2 / (cos_light * area.max(1e-6));
+                    weight = power_heuristic(bsdf_pdf, select * light_pdf);
+                }
+                radiance += clamp(throughput * material.emission * weight, depth);
+            }
+            if material.transmission < 1.0 {
+                radiance +=
+                    clamp(throughput * self.direct(p, n, v, material, bias, sampler), depth);
+            } else {
+                // Keep the dimension slots aligned: the light sample is drawn
+                // and unused (a pure glass surface has no NEE).
+                let _ = sampler.next();
+                let _ = sampler.pair();
+            }
             if depth + 1 >= bounces {
                 break;
             }
@@ -763,24 +1191,54 @@ impl Prepared {
             // aligned across samples even as paths diverge.
             let u_lobe = sampler.next();
             let (u1, u2) = sampler.pair();
-            let Some((next, weight, pdf)) = material.sample(n, v, u_lobe, u1, u2) else {
-                break;
+            let transmission = material.transmission;
+            let (next, weight, pdf, delta) = if transmission > 0.0 && u_lobe < transmission {
+                // The dielectric interface: smooth, so its pdf is a delta.
+                let (next, weight) = material.sample_glass(ng, ray.dir, hit.front, u1);
+                (next, weight / transmission, 0.0, true)
+            } else {
+                let u_lobe = if transmission > 0.0 {
+                    (u_lobe - transmission) / (1.0 - transmission)
+                } else {
+                    u_lobe
+                };
+                let Some((next, weight, pdf)) = material.sample(n, v, u_lobe, u1, u2) else {
+                    break;
+                };
+                (
+                    next,
+                    weight / (1.0 - transmission).max(1e-6),
+                    (1.0 - transmission) * pdf,
+                    false,
+                )
             };
             bsdf_pdf = pdf;
+            bsdf_delta = delta;
             throughput *= weight;
             if !throughput.is_finite() || throughput.max_element() > 1e4 {
                 break;
             }
-            ray = Ray { origin: p + ng * bias, dir: next };
-            if depth >= 2 {
-                let q = throughput.max_element().clamp(0.05, 0.95);
+            // Offset the next ray's origin on the side it leaves toward: a
+            // refracted ray crosses to the other side of the surface, where
+            // the unflipped normal would put the origin in front of it and
+            // re-hit the same triangle.
+            let side = if next.dot(ng) >= 0.0 { ng } else { -ng };
+            ray = Ray { origin: p + side * bias, dir: next };
+            // Russian roulette from the fourth vertex: the survival
+            // probability is the throughput's own magnitude (capped at one),
+            // so a bright path is never killed and a dim one rarely survives.
+            if depth >= 3 {
+                let q = throughput.max_element().min(1.0);
+                if q < 1e-3 {
+                    break;
+                }
                 if sampler.next() >= q {
                     break;
                 }
                 throughput /= q;
             }
         }
-        clamp_radiance(radiance, self.clamp)
+        radiance
     }
 
     /// Next-event estimation: one light, chosen by power, sampled directly.
@@ -795,54 +1253,100 @@ impl Prepared {
         bias: f32,
         sampler: &mut S,
     ) -> Vec3 {
-        if self.lights.is_empty() || self.light_total <= 0.0 {
+        if self.select_total <= 0.0 {
             return Vec3::ZERO;
         }
-        let pick = sampler.next() * self.light_total;
-        let light = self
-            .lights
-            .iter()
-            .find(|light| light.cdf >= pick)
-            .unwrap_or_else(|| self.lights.last().unwrap());
-        let select = light.weight.max(1e-6) / self.light_total;
+        let pick = sampler.next() * self.select_total;
 
         // The light sample's two numbers are drawn whatever the kind: a sun
-        // has no position to sample, but the dimension slots stay aligned.
+        // has no position to sample and a triangle reuses them as barycentrics,
+        // but the dimension slots stay aligned.
         let (u1, u2) = sampler.pair();
 
-        // Radiance arriving from the light, the geometric term and the
-        // solid-angle density of this sample, per kind.
-        let (wi, li, distance, light_pdf) = match &light.kind {
-            PreparedLightKind::Point { radius } => {
-                // A sphere light: sample its disk as seen from p, so the
-                // highlight has a real size instead of a delta spike.
-                let to_center = light.at - p;
-                let center_distance = to_center.length().max(1e-4);
-                let axis = to_center / center_distance;
-                let (t, b) = sampling::onb(axis);
-                let disk = radius.min(center_distance * 0.5) * u1.max(0.0).sqrt();
-                let phi = TAU * u2;
-                let sample = light.at + (t * phi.cos() + b * phi.sin()) * disk;
-                let to = sample - p;
-                let distance = to.length().max(1e-4);
-                let wi = to / distance;
-                // The shared pdf: the radiance over it is what NEE integrates.
-                let Some((emission, pdf)) = self.light_emission(light, sample, p) else {
-                    return Vec3::ZERO;
-                };
-                (wi, emission / pdf, distance, pdf)
+        // Radiance arriving from the light, the geometric term, the
+        // solid-angle density of this sample and the selection probability of
+        // the strategy that drew it, per kind.
+        let (wi, li, distance, light_pdf, select) = if pick < self.light_total {
+            let light = self
+                .lights
+                .iter()
+                .find(|light| light.cdf >= pick)
+                .unwrap_or_else(|| self.lights.last().unwrap());
+            let select = light.weight.max(1e-6) / self.select_total;
+            let (wi, li, distance, light_pdf) = match &light.kind {
+                PreparedLightKind::Point { radius } => {
+                    // A sphere light: sample its disk as seen from p, so the
+                    // highlight has a real size instead of a delta spike.
+                    let to_center = light.at - p;
+                    let center_distance = to_center.length().max(1e-4);
+                    let axis = to_center / center_distance;
+                    let (t, b) = sampling::onb(axis);
+                    let disk = radius.min(center_distance * 0.5) * u1.max(0.0).sqrt();
+                    let phi = TAU * u2;
+                    let sample = light.at + (t * phi.cos() + b * phi.sin()) * disk;
+                    let to = sample - p;
+                    let distance = to.length().max(1e-4);
+                    let wi = to / distance;
+                    // The shared pdf: the radiance over it is what NEE integrates.
+                    let Some((emission, pdf)) = self.light_emission(light, sample, p) else {
+                        return Vec3::ZERO;
+                    };
+                    (wi, emission / pdf, distance, pdf)
+                }
+                PreparedLightKind::Area { edge_u, edge_v, .. } => {
+                    let sample = light.at + *edge_u * (u1 - 0.5) + *edge_v * (u2 - 0.5);
+                    let to = sample - p;
+                    let distance = to.length().max(1e-4);
+                    let wi = to / distance;
+                    let Some((emission, pdf)) = self.light_emission(light, sample, p) else {
+                        return Vec3::ZERO;
+                    };
+                    (wi, emission / pdf, distance, pdf)
+                }
+                PreparedLightKind::Sun => {
+                    (light.dir, light.color * light.power, f32::INFINITY, 0.0)
+                }
+            };
+            (wi, li, distance, light_pdf, select)
+        } else if pick < self.select_total - self.sky_weight {
+            // An emissive triangle, sampled uniformly by area. Its emission is
+            // two-sided, exactly as a BSDF hit shades it.
+            let pick = pick - self.light_total;
+            let emitter = self
+                .emitters
+                .iter()
+                .find(|emitter| emitter.cdf >= pick)
+                .unwrap_or_else(|| self.emitters.last().unwrap());
+            let select = emitter.weight.max(1e-6) / self.select_total;
+            let triangle = &self.bvh.triangles()[emitter.triangle as usize];
+            let a = Vec3::from(triangle.v[0]);
+            let b = Vec3::from(triangle.v[1]);
+            let c = Vec3::from(triangle.v[2]);
+            // Uniform barycentrics: fold the unit square into the triangle.
+            let (mut bu, mut bv) = (u1, u2);
+            if bu + bv > 1.0 {
+                bu = 1.0 - bu;
+                bv = 1.0 - bv;
             }
-            PreparedLightKind::Area { edge_u, edge_v, .. } => {
-                let sample = light.at + *edge_u * (u1 - 0.5) + *edge_v * (u2 - 0.5);
-                let to = sample - p;
-                let distance = to.length().max(1e-4);
-                let wi = to / distance;
-                let Some((emission, pdf)) = self.light_emission(light, sample, p) else {
-                    return Vec3::ZERO;
-                };
-                (wi, emission / pdf, distance, pdf)
+            let sample = a + (b - a) * bu + (c - a) * bv;
+            let to = sample - p;
+            let d2 = to.length_squared().max(1e-12);
+            let distance = d2.sqrt();
+            let wi = to / distance;
+            let normal = (b - a).cross(c - a);
+            let cos_light = (wi.dot(normal) / normal.length().max(1e-9)).abs();
+            if cos_light <= 1e-6 || emitter.area <= 0.0 {
+                return Vec3::ZERO;
             }
-            PreparedLightKind::Sun => (light.dir, light.color * light.power, f32::INFINITY, 0.0),
+            let light_pdf = d2 / (cos_light * emitter.area);
+            let emission = self.materials[triangle.material as usize].emission;
+            (wi, emission / light_pdf, distance, light_pdf, select)
+        } else {
+            // The sky, sampled proportionally to its luminance.
+            let select = self.sky_weight / self.select_total;
+            let (wi, pdf) = self.sample_sky(u1, u2);
+            let li = self.sky(wi) / pdf.max(1e-9);
+            (wi, li, f32::INFINITY, pdf, select)
         };
         let cos_surface = n.dot(wi);
         if cos_surface <= 0.0 {
@@ -865,7 +1369,7 @@ impl Prepared {
             let weight = power_heuristic(select * light_pdf, material.bsdf_pdf(n, v, wi));
             contribution *= weight;
         }
-        if self.clamp > 0.0 { clamp_radiance(contribution, self.clamp) } else { contribution }
+        contribution
     }
 
     fn render(&self) -> Image {
@@ -895,6 +1399,14 @@ impl Prepared {
                 normal.push(aov.normal);
             }
         }
+        // Bloom first, then the lens: the vignette darkens the glow's edges
+        // as a real lens would.
+        if self.bloom > 0.0 {
+            apply_bloom(&mut pixels, self.width, self.height, self.bloom);
+        }
+        if self.lens > 0.0 {
+            apply_lens(&mut pixels, self.width, self.height, self.lens);
+        }
         Image {
             width: self.width,
             height: self.height,
@@ -919,7 +1431,17 @@ impl Prepared {
             let (jx, jy) = sampler.pair();
             let px = ((x as f32 + jx) / self.width as f32) * 2.0 - 1.0;
             let py = 1.0 - ((y as f32 + jy) / self.height as f32) * 2.0;
-            let ray = self.camera.ray(px, py);
+            // The lens sample (a disk) only exists with depth of field on, so
+            // a pinhole render keeps its exact sample sequence.
+            let (lens_x, lens_y) = if self.camera.aperture > 0.0 {
+                let (u1, u2) = sampler.pair();
+                let r = u1.max(0.0).sqrt() * self.camera.aperture;
+                let phi = TAU * u2;
+                (r * phi.cos(), r * phi.sin())
+            } else {
+                (0.0, 0.0)
+            };
+            let ray = self.camera.ray(px, py, lens_x, lens_y);
             let mut aov = AovSample::default();
             sum += self.trace(ray, &mut sampler, &mut aov);
             albedo += aov.albedo;
@@ -1052,6 +1574,27 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         light.cdf = total;
     }
 
+    // Emissive triangles are samplable lights too, by emitted power. They are
+    // already visible to BSDF rays through the BVH; this CDF lets NEE reach
+    // them directly, which is the variance win (the mean is unchanged: the
+    // two strategies are MIS-weighted).
+    let mut emitters = Vec::new();
+    let mut emitter_total = 0.0f32;
+    for (slot, triangle) in triangles.iter().enumerate() {
+        let emission = materials[triangle.material as usize].emission;
+        let area = triangle_area(triangle);
+        let weight = luminance(emission) * area;
+        if weight > 0.0 {
+            emitter_total += weight;
+            emitters.push(Emitter {
+                triangle: slot as u32,
+                area,
+                weight,
+                cdf: emitter_total,
+            });
+        }
+    }
+
     // A partial 64-sample block on top of full ones is worse than dropping it
     // (96 spp measured 4.1 dB below 64), so round down and say so.
     let requested_spp = scene.settings.spp.max(1);
@@ -1063,15 +1606,60 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         );
     }
 
+    // The sky as a light: a 64-bin luminance table over z (uniform azimuth),
+    // so NEE can aim at it and MIS can weight the misses.
+    let sky_top = sampling::srgb_to_linear(scene.world.top);
+    let sky_horizon = sampling::srgb_to_linear(scene.world.horizon);
+    let sky_bottom = sampling::srgb_to_linear(scene.world.bottom);
+    let sky_strength = scene.world.strength.max(0.0);
+    let dz = 2.0 / SKY_BINS as f32;
+    let mut sky_l = [0.0f32; SKY_BINS];
+    for (bin, value) in sky_l.iter_mut().enumerate() {
+        let z = -1.0 + (bin as f32 + 0.5) * dz;
+        *value = luminance(
+            sky_color(sky_top, sky_horizon, sky_bottom, Vec3::new(0.0, 0.0, z)) * sky_strength,
+        );
+    }
+    let sky_l_total: f32 = sky_l.iter().sum();
+    let mut sky_cdf = [0.0f32; SKY_BINS];
+    let mut running = 0.0;
+    for (bin, value) in sky_l.iter().enumerate() {
+        running += value;
+        sky_cdf[bin] = if sky_l_total > 0.0 { running / sky_l_total } else { 0.0 };
+    }
+    // An HDRI replaces the gradient sky (and its direction table).
+    let env = scene.world.hdri.as_ref().and_then(|path| match hdr::load(path) {
+        Ok(map) => Some(map),
+        Err(error) => {
+            eprintln!("warning: hdri {error}; using the gradient sky");
+            None
+        }
+    });
+    let env_dist = env.as_ref().map(EnvDistribution::build);
+    // Selection weight: 4π * the sky's irradiance, the sphere-power scale an
+    // analytic light's weight uses.
+    let sky_weight = match &env_dist {
+        Some(dist) => dist.radiance_integral * 4.0 * PI,
+        None => sky_l_total * dz * TAU * TAU * 2.0,
+    };
+
     let prepared = Prepared {
         bvh: Bvh::new(triangles),
         materials,
         lights,
         light_total: total,
-        sky_top: sampling::srgb_to_linear(scene.world.top),
-        sky_horizon: sampling::srgb_to_linear(scene.world.horizon),
-        sky_bottom: sampling::srgb_to_linear(scene.world.bottom),
-        sky_strength: scene.world.strength.max(0.0),
+        emitters,
+        select_total: total + emitter_total + sky_weight,
+        sky_top,
+        sky_horizon,
+        sky_bottom,
+        sky_strength,
+        sky_weight,
+        sky_l,
+        sky_l_total,
+        sky_cdf,
+        env,
+        env_dist,
         camera,
         width,
         height,
@@ -1081,6 +1669,8 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         seed: scene.settings.seed,
         threads: scene.settings.threads,
         capture_aovs: scene.settings.denoise,
+        bloom: scene.settings.bloom.max(0.0),
+        lens: scene.settings.lens.max(0.0),
     };
     prepared
 }
@@ -1118,7 +1708,17 @@ fn prepare_camera(camera: &Camera, lo: Vec3, hi: Vec3, aspect: f32) -> PreparedC
     }
     let right = right.normalize();
     let up = right.cross(fwd).normalize();
-    PreparedCamera { pos, fwd, right, up, tan_half: half.tan(), aspect }
+    PreparedCamera {
+        pos,
+        fwd,
+        right,
+        up,
+        tan_half: half.tan(),
+        aspect,
+        aperture: camera.aperture.max(0.0),
+        // No explicit focus distance: focus on the camera's target.
+        focus: if camera.focus > 0.0 { camera.focus } else { (target - pos).length().max(1e-4) },
+    }
 }
 
 #[cfg(test)]
@@ -1134,7 +1734,7 @@ mod tests {
         scene.settings.spp = 6;
         scene.settings.bounces = 3;
         scene.camera =
-            Camera { eye: Vec3::new(2.5, -2.5, 2.0), look: Vec3::new(0.0, 0.0, 0.4), fov: 40.0, set: true };
+            Camera { eye: Vec3::new(2.5, -2.5, 2.0), look: Vec3::new(0.0, 0.0, 0.4), fov: 40.0, ..Camera::default() };
         scene.lights.push(Light {
             kind: LightKind::Area,
             at: Vec3::new(-1.5, -2.0, 3.0),
@@ -1237,6 +1837,207 @@ mod tests {
         assert_ne!(top, bottom);
     }
 
+    /// Glass is energy conserving: in a uniform furnace every path ends in
+    /// the environment with weight one, because the radiance compression
+    /// entering the glass (1/ior^2) is undone leaving it (ior^2). A sign error
+    /// or a missing factor shows up as a dark or bright sphere.
+    #[test]
+    fn glass_conserves_energy_in_a_uniform_furnace() {
+        let mut scene = Scene::default();
+        scene.settings.width = 16;
+        scene.settings.height = 12;
+        scene.settings.spp = 192;
+        scene.settings.bounces = 24;
+        scene.settings.ground = false;
+        scene.settings.clamp = 0.0;
+        scene.world.top = [1.0; 3];
+        scene.world.horizon = [1.0; 3];
+        scene.world.bottom = [1.0; 3];
+        scene.world.strength = 1.0;
+        // Zero power keeps the default sun out.
+        scene.lights.push(Light { kind: LightKind::Point, power: 0.0, ..Light::default() });
+        let sphere = geom::sphere_mesh_rings(0.5, 24, 16);
+        for (label, ior, tolerance) in [("glass", 1.5f32, 0.02f32), ("index matched", 1.0, 1e-4)] {
+            let mesh = [MeshSource {
+                geometry: &sphere,
+                surface: Surface { transmission: 1.0, ior, ..Surface::default() },
+            }];
+            let image = render_scene(&scene, &mesh);
+            let mean = image.pixels.iter().map(|p| luminance(*p)).sum::<f32>()
+                / image.pixels.len() as f32;
+            assert!((mean - 1.0).abs() < tolerance, "{label}: furnace mean {mean}");
+        }
+    }
+
+    /// Bloom spreads a bright pixel into its neighbours (and adds energy),
+    /// stays off at zero, and the lens vignette darkens the corners while
+    /// leaving the centre alone.
+    #[test]
+    fn bloom_spreads_highlights_and_the_lens_vignettes() {
+        let (width, height) = (32, 24);
+        let mut pixels = vec![Vec3::ZERO; width * height];
+        pixels[12 * width + 16] = Vec3::splat(20.0);
+        let original = pixels.clone();
+
+        // Zero strength is the identity.
+        apply_bloom(&mut pixels, width, height, 0.0);
+        assert_eq!(pixels, original);
+
+        apply_bloom(&mut pixels, width, height, 0.5);
+        // The centre keeps most of its value and neighbours pick up a halo.
+        assert!(pixels[12 * width + 16].x > 15.0);
+        assert!(pixels[12 * width + 15].x > 0.01);
+        assert!(pixels[12 * width + 16 - 3].x > 0.0);
+        // The kernel is finite: a far pixel stays dark.
+        assert_eq!(pixels[0], Vec3::ZERO);
+        // Bloom adds energy (it is an artistic glow, not a redistribution).
+        let total = |p: &[Vec3]| p.iter().map(|c| c.x as f64).sum::<f64>();
+        assert!(total(&pixels) > total(&original));
+
+        // The lens: corners darkened, centre untouched.
+        let flat = vec![Vec3::splat(1.0); width * height];
+        let mut lensed = flat.clone();
+        apply_lens(&mut lensed, width, height, 0.5);
+        let centre = lensed[12 * width + 16];
+        assert!((centre - Vec3::ONE).length() < 1e-5, "{centre:?}");
+        let corner = lensed[0];
+        assert!(corner.max_element() < 0.9, "{corner:?}");
+        // The chromatic split: on a horizontal ramp, red is sampled further
+        // out than blue, so left of centre red < blue.
+        let ramp: Vec<Vec3> = (0..width * height)
+            .map(|i| Vec3::splat((i % width) as f32))
+            .collect();
+        let mut lensed = ramp;
+        apply_lens(&mut lensed, width, height, 0.5);
+        let left = lensed[12 * width + 8];
+        assert!(left.x < left.z, "{left:?}");
+    }
+
+    /// Depth of field: a thin bar at distance 3 is sharp when the focal plane
+    /// is on it and spread (dimmer, wider) when the focus is much closer.
+    #[test]
+    fn depth_of_field_blurs_out_of_focus_geometry() {
+        let mut scene = Scene::default();
+        scene.settings.width = 64;
+        scene.settings.height = 48;
+        scene.settings.spp = 128;
+        scene.settings.bounces = 1;
+        scene.settings.ground = false;
+        scene.world.strength = 0.0;
+        scene.camera = Camera {
+            eye: Vec3::new(0.0, -3.0, 0.0),
+            look: Vec3::ZERO,
+            fov: 40.0,
+            set: true,
+            ..Camera::default()
+        };
+        let bar = geom::box_mesh(0.1, 0.1, 1.0, Some(-0.5));
+        let mesh = [MeshSource {
+            geometry: &bar,
+            surface: Surface { color: [1.0, 1.0, 1.0], roughness: 0.9, ..Surface::default() },
+        }];
+        let mut measure = |aperture: f32, focus: f32| {
+            scene.camera.aperture = aperture;
+            scene.camera.focus = focus;
+            let image = render_scene(&scene, &mesh);
+            let max = image.pixels.iter().map(|p| luminance(*p)).fold(0.0f32, f32::max);
+            let lit = image.pixels.iter().filter(|p| luminance(**p) > 1e-4).count();
+            (max, lit)
+        };
+        // A pinhole is the aperture-0 reference.
+        let (pinhole_max, _pinhole_lit) = measure(0.0, 0.0);
+        let (sharp_max, sharp_lit) = measure(0.08, 3.0);
+        let (blurred_max, blurred_lit) = measure(0.08, 1.0);
+        // Focus on the bar: all lens rays meet on the focal plane, so the
+        // image is the pinhole image (the bar's 0.1 m depth is the only blur).
+        assert!(
+            (sharp_max - pinhole_max).abs() < 1e-3,
+            "focused peak {sharp_max} vs pinhole {pinhole_max}"
+        );
+
+        // Focus far in front of it: the same energy over more, dimmer pixels.
+        assert!(blurred_max < 0.7 * sharp_max, "{blurred_max} vs {sharp_max}");
+        assert!(blurred_lit > sharp_lit, "{blurred_lit} vs {sharp_lit}");
+    }
+
+    /// The HDRI table is a pdf and the sampler matches it: the pdf integrates
+    /// to one over the sphere, and `E[L/p]` over samples is the map's
+    /// irradiance-like power (a table and sampler that disagreed would move it).
+    #[test]
+    fn env_distribution_is_a_pdf_and_the_sampler_matches_it() {
+        let (width, height) = (16, 8);
+        let mut pixels = vec![Vec3::new(0.1, 0.2, 0.3); width * height];
+        for row in 0..height / 2 {
+            for col in 0..width {
+                pixels[row * width + col] = Vec3::new(4.0, 2.0, 1.0);
+            }
+        }
+        pixels[3 * width + 5] = Vec3::splat(50.0);
+        let map = hdr::EnvMap { width, height, pixels };
+        let dist = EnvDistribution::build(&map);
+        assert!(dist.total > 0.0);
+
+        // Quadrature over directions: the pdf must integrate to one, and the
+        // map's radiance to its own integral.
+        let (theta_steps, phi_steps) = (128, 128);
+        let (mut pdf_integral, mut radiance_integral) = (0.0f64, 0.0f64);
+        for i in 0..theta_steps {
+            let theta = (i as f32 + 0.5) / theta_steps as f32 * PI;
+            let (sin, cos) = theta.sin_cos();
+            for j in 0..phi_steps {
+                let phi = (j as f32 + 0.5) / phi_steps as f32 * TAU;
+                let dir = Vec3::new(sin * phi.cos(), sin * phi.sin(), cos);
+                let dw = (sin * PI / theta_steps as f32 * TAU / phi_steps as f32) as f64;
+                pdf_integral += dist.pdf(dir) as f64 * dw;
+                radiance_integral += luminance(map.sample(dir)) as f64 * dw;
+            }
+        }
+        assert!((pdf_integral - 1.0).abs() < 0.02, "pdf integrates to {pdf_integral}");
+        assert!(
+            (radiance_integral - dist.radiance_integral as f64).abs() < 0.02 * radiance_integral,
+            "table {} vs quadrature {radiance_integral}",
+            dist.radiance_integral
+        );
+
+        let mut rng = Rng::new(7);
+        let count = 100_000;
+        let mut sum = 0.0f64;
+        for _ in 0..count {
+            let (dir, pdf) = dist.sample(rng.f32(), rng.f32());
+            assert!(pdf > 0.0);
+            sum += (luminance(map.sample(dir)) / pdf) as f64;
+        }
+        let mean = sum / count as f64;
+        assert!(
+            (mean - radiance_integral).abs() < 0.03 * radiance_integral,
+            "{mean} vs {radiance_integral}"
+        );
+    }
+
+    /// An HDRI world replaces the gradient: a flat red map renders red
+    /// everywhere, through the file loader.
+    #[test]
+    fn an_hdri_world_replaces_the_gradient_sky() {
+        let path = std::env::temp_dir().join(format!("bobe-rs-env-test-{}.hdr", std::process::id()));
+        let mut file = Vec::new();
+        file.extend_from_slice(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 2\n");
+        for _ in 0..4 {
+            file.extend_from_slice(&[128, 0, 0, 128]);
+        }
+        std::fs::write(&path, &file).unwrap();
+        let mut scene = Scene::default();
+        scene.settings.width = 8;
+        scene.settings.height = 8;
+        scene.settings.spp = 1;
+        scene.settings.ground = false;
+        scene.world.hdri = Some(path.to_string_lossy().into_owned());
+        let image = render_scene(&scene, &[]);
+        std::fs::remove_file(&path).ok();
+        for pixel in &image.pixels {
+            assert!((pixel.x - 0.5).abs() < 1e-5 && pixel.y == 0.0 && pixel.z == 0.0, "{pixel:?}");
+        }
+    }
+
     #[test]
     fn auto_camera_frames_the_parts() {
         let camera = prepare_camera(&Camera::default(), Vec3::splat(-1.0), Vec3::splat(1.0), 0.5);
@@ -1280,7 +2081,7 @@ mod tests {
                 let (jx, jy) = sampling::stratified_cells(sample, cells, &mut rng);
                 let px = ((x as f32 + jx) / self.width as f32) * 2.0 - 1.0;
                 let py = 1.0 - ((y as f32 + jy) / self.height as f32) * 2.0;
-                let ray = self.camera.ray(px, py);
+                let ray = self.camera.ray(px, py, 0.0, 0.0);
                 let mut aov = AovSample::default();
                 sum += self.trace(ray, &mut rng, &mut aov);
             }
@@ -1545,6 +2346,8 @@ mod tests {
     fn mis_strategies_agree_with_a_brute_force_direct_light() {
         let mut scene = Scene::default();
         scene.settings.ground = false;
+        // A black sky: only the area light is under test.
+        scene.world.strength = 0.0;
         scene.lights.push(Light {
             kind: LightKind::Area,
             at: Vec3::new(0.0, 0.0, 2.0),
@@ -1679,6 +2482,514 @@ mod tests {
         }
     }
 
+    /// One emissive triangle above a shading point: the emitter NEE strategy,
+    /// the BSDF-hit strategy and their MIS sum must each estimate the
+    /// analytic emitter integral (or its MIS share). Catches a wrong emitter
+    /// pdf, a missing selection probability or a double count.
+    #[test]
+    fn emitter_mis_strategies_agree_with_a_brute_force_emitter() {
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.settings.clamp = 0.0;
+        // A black sky: only the emissive triangle is under test.
+        scene.world.strength = 0.0;
+        // A zero-power light keeps the default sun out of the scene.
+        scene.lights.push(Light { kind: LightKind::Point, power: 0.0, ..Light::default() });
+        let mut triangle = Geometry::new();
+        triangle.positions = vec![
+            Vec3::new(-0.6, -0.5, 1.6),
+            Vec3::new(0.9, -0.2, 1.8),
+            Vec3::new(-0.1, 0.8, 1.7),
+        ];
+        triangle.normals = vec![Vec3::Z; 3];
+        triangle.indices = vec![0, 1, 2];
+        let surface = Surface {
+            color: [1.0, 0.8, 0.5],
+            emission: [1.0, 0.7, 0.4],
+            emission_strength: 5.0,
+            ..Surface::default()
+        };
+        let meshes = [MeshSource { geometry: &triangle, surface }];
+        let prepared = prepare_scene(&scene, &meshes);
+        assert_eq!(prepared.emitters.len(), 1);
+        assert_eq!(prepared.emitters[0].triangle, 0);
+        assert_eq!(prepared.lights.len(), 1);
+        assert_eq!(prepared.light_total, 0.0);
+        let emitter = prepared.emitters[0];
+        let tri = &prepared.bvh.triangles()[emitter.triangle as usize];
+        let (a, b, c) = (Vec3::from(tri.v[0]), Vec3::from(tri.v[1]), Vec3::from(tri.v[2]));
+        let normal = (b - a).cross(c - a).normalize();
+        let emission = prepared.materials[tri.material as usize].emission;
+        let select = emitter.weight / prepared.select_total;
+        assert!((select - 1.0).abs() < 1e-6, "the only emitter is always picked: {select}");
+
+        let p = Vec3::ZERO;
+        let n = Vec3::Z;
+        for (label, surface, v) in [
+            (
+                "rough dielectric",
+                Surface { color: [0.6, 0.5, 0.4], roughness: 0.35, ..Surface::default() },
+                Vec3::Z,
+            ),
+            (
+                "smooth metal",
+                Surface {
+                    color: [0.9, 0.8, 0.5],
+                    metallic: 1.0,
+                    roughness: 0.1,
+                    ..Surface::default()
+                },
+                Vec3::Z,
+            ),
+            (
+                "rough metal",
+                Surface {
+                    color: [0.6, 0.6, 0.6],
+                    metallic: 1.0,
+                    roughness: 0.5,
+                    ..Surface::default()
+                },
+                Vec3::new(0.5, 0.5, 0.707).normalize(),
+            ),
+        ] {
+            let material = Material::prepare(&surface);
+            // Brute force: quadrature over the triangle (fold the square into
+            // it, which preserves the average), split by MIS weight.
+            let steps = 160;
+            let (mut truth, mut truth_nee, mut truth_bsdf) = (0.0f64, 0.0f64, 0.0f64);
+            for i in 0..steps {
+                for j in 0..steps {
+                    let (mut bu, mut bv) = (
+                        (i as f32 + 0.5) / steps as f32,
+                        (j as f32 + 0.5) / steps as f32,
+                    );
+                    if bu + bv > 1.0 {
+                        bu = 1.0 - bu;
+                        bv = 1.0 - bv;
+                    }
+                    let x = a + (b - a) * bu + (c - a) * bv;
+                    let to = x - p;
+                    let d2 = to.length_squared();
+                    let wi = to / d2.sqrt();
+                    let cos_s = n.dot(wi).max(0.0);
+                    let cos_l = (-wi).dot(normal).abs();
+                    let f = luma(material.eval(n, v, wi) * emission * cos_s * cos_l / d2)
+                        as f64
+                        * (emitter.area / (steps * steps) as f32) as f64;
+                    truth += f;
+                    let p_light = select * d2 / (emitter.area * cos_l.max(1e-6));
+                    let p_bsdf = material.bsdf_pdf(n, v, wi);
+                    truth_nee += f * power_heuristic(p_light, p_bsdf) as f64;
+                    truth_bsdf += f * power_heuristic(p_bsdf, p_light) as f64;
+                }
+            }
+
+            let mut rng = Rng::new(29);
+            let count = 200_000;
+            let (mut nee, mut nee2, mut bsdf, mut bsdf2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for _ in 0..count {
+                // The emitter strategy, as direct() runs it.
+                let x = luma(prepared.direct(p, n, v, &material, 1e-4, &mut rng)) as f64;
+                nee += x;
+                nee2 += x * x;
+                // The BSDF strategy: sample the mixture, then hit the emitter.
+                let u_lobe = rng.f32();
+                let (u1, u2) = rng.pair();
+                let mut y = 0.0f64;
+                if let Some((l, weight, pdf)) = material.sample(n, v, u_lobe, u1, u2) {
+                    if n.dot(l) > 0.0 {
+                        if let Some(hit) = prepared.bvh.intersect(p + n * 1e-4, l, 1e30) {
+                            if hit.triangle == emitter.triangle {
+                                let d2 = hit.t * hit.t;
+                                let cos_l = l.dot(normal).abs().max(1e-6);
+                                let p_light = select * d2 / (emitter.area * cos_l);
+                                y = luma(weight * emission * power_heuristic(pdf, p_light))
+                                    as f64;
+                            }
+                        }
+                    }
+                }
+                bsdf += y;
+                bsdf2 += y * y;
+            }
+            let count = count as f64;
+            let (nee_mean, bsdf_mean) = (nee / count, bsdf / count);
+            let se =
+                |sum: f64, sum2: f64| ((sum2 / count - (sum / count).powi(2)) / count).sqrt();
+            let (nee_se, bsdf_se) = (se(nee, nee2), se(bsdf, bsdf2));
+            println!(
+                "{label}: emitter NEE {nee_mean:.5} (quad {truth_nee:.5}), BSDF {bsdf_mean:.5} \
+                 (quad {truth_bsdf:.5}), sum {:.5} (quad {truth:.5})",
+                nee_mean + bsdf_mean
+            );
+            assert!(
+                (nee_mean - truth_nee).abs() < 4.0 * nee_se,
+                "{label}: NEE {nee_mean:.5} vs {truth_nee:.5} (se {nee_se})"
+            );
+            assert!(
+                (bsdf_mean - truth_bsdf).abs() < 4.0 * bsdf_se,
+                "{label}: BSDF {bsdf_mean:.5} vs {truth_bsdf:.5} (se {bsdf_se})"
+            );
+            let sigma = (nee_se * nee_se + bsdf_se * bsdf_se).sqrt();
+            assert!(
+                (nee_mean + bsdf_mean - truth).abs() < 4.0 * sigma,
+                "{label}: MIS total {:.5} vs {truth:.5}",
+                nee_mean + bsdf_mean
+            );
+        }
+    }
+
+    /// The sky direction table is a pdf and the sampler inverts it: the bins
+    /// integrate to one, and the sampled directions carry the table's density
+    /// (checked by re-weighting samples back to a uniform mean).
+    #[test]
+    fn sky_table_is_a_pdf_and_the_sampler_matches_it() {
+        let scene = Scene::default();
+        let prepared = prepare_scene(&scene, &[]);
+        assert!(prepared.sky_weight > 0.0);
+        let dz = 2.0 / SKY_BINS as f32;
+        let integral: f32 =
+            (0..SKY_BINS).map(|bin| prepared.sky_pdf_bin(bin) * dz * TAU).sum();
+        assert!((integral - 1.0).abs() < 1e-4, "pdf integrates to {integral}");
+
+        // Inversion: z-samples stratified over the bins must land in the same
+        // bin, and their density must be the table's.
+        let mut rng = Rng::new(41);
+        let count = 200_000;
+        let mut hist = [0usize; SKY_BINS];
+        for _ in 0..count {
+            let (dir, pdf) = prepared.sample_sky(rng.f32(), rng.f32());
+            assert!((dir.length() - 1.0).abs() < 1e-4);
+            let z = dir.z.clamp(-1.0, 1.0);
+            let bin = (((z + 1.0) * 0.5) * SKY_BINS as f32)
+                .floor()
+                .clamp(0.0, SKY_BINS as f32 - 1.0) as usize;
+            hist[bin] += 1;
+            // The sample reports the same density the table gives at its bin.
+            assert!((pdf - prepared.sky_pdf(dir)).abs() < 1e-5);
+        }
+        for bin in 0..SKY_BINS {
+            let expected = prepared.sky_cdf[bin]
+                - if bin == 0 { 0.0 } else { prepared.sky_cdf[bin - 1] };
+            let measured = hist[bin] as f32 / count as f32;
+            assert!(
+                (measured - expected).abs() < 0.01,
+                "bin {bin}: {measured} vs {expected}"
+            );
+        }
+    }
+
+    /// One point under the sky: the sky NEE strategy, the BSDF-miss strategy
+    /// and their MIS sum must each estimate the analytic sky integral (or its
+    /// MIS share). Catches a wrong table density or a missing weight.
+    #[test]
+    fn sky_mis_strategies_agree_with_a_brute_force_sky() {
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.settings.clamp = 0.0;
+        scene.world.top = [0.3, 0.45, 0.8];
+        scene.world.horizon = [0.8, 0.82, 0.86];
+        scene.world.bottom = [0.2, 0.18, 0.16];
+        scene.world.strength = 0.9;
+        // A zero-power light keeps the default sun out of the scene.
+        scene.lights.push(Light { kind: LightKind::Point, power: 0.0, ..Light::default() });
+        let prepared = prepare_scene(&scene, &[]);
+        let select = prepared.sky_weight / prepared.select_total;
+        assert!((select - 1.0).abs() < 1e-6, "the sky is the only light: {select}");
+
+        let p = Vec3::ZERO;
+        let n = Vec3::Z;
+        for (label, surface, v) in [
+            (
+                "rough dielectric",
+                Surface { color: [0.6, 0.5, 0.4], roughness: 0.35, ..Surface::default() },
+                Vec3::Z,
+            ),
+            (
+                // A smooth metal's lobe is narrower than the quadrature grid
+                // resolves; the analytic-light test covers that case.
+                "glossy metal",
+                Surface {
+                    color: [0.9, 0.8, 0.5],
+                    metallic: 1.0,
+                    roughness: 0.4,
+                    ..Surface::default()
+                },
+                Vec3::Z,
+            ),
+            (
+                "rough metal grazing",
+                Surface {
+                    color: [0.6, 0.6, 0.6],
+                    metallic: 1.0,
+                    roughness: 0.5,
+                    ..Surface::default()
+                },
+                Vec3::new(0.5, 0.5, 0.707).normalize(),
+            ),
+        ] {
+            let material = Material::prepare(&surface);
+            // Brute force: quadrature over the hemisphere, split by MIS weight.
+            let steps = 160;
+            let (mut truth, mut truth_nee, mut truth_bsdf) = (0.0f64, 0.0f64, 0.0f64);
+            for i in 0..steps {
+                let theta = (i as f32 + 0.5) / steps as f32 * (PI * 0.5);
+                let (sin, cos) = (theta.sin(), theta.cos());
+                for j in 0..steps {
+                    let phi = (j as f32 + 0.5) / steps as f32 * TAU;
+                    let l = Vec3::new(sin * phi.cos(), sin * phi.sin(), cos);
+                    let dw = sin * (PI * 0.5 / steps as f32) * (TAU / steps as f32);
+                    let f = luma(material.eval(n, v, l) * prepared.sky(l) * cos) as f64
+                        * dw as f64;
+                    truth += f;
+                    let p_light = select * prepared.sky_pdf(l);
+                    let p_bsdf = material.bsdf_pdf(n, v, l);
+                    truth_nee += f * power_heuristic(p_light, p_bsdf) as f64;
+                    truth_bsdf += f * power_heuristic(p_bsdf, p_light) as f64;
+                }
+            }
+
+            let mut rng = Rng::new(43);
+            let count = 200_000;
+            let (mut nee, mut nee2, mut bsdf, mut bsdf2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for _ in 0..count {
+                // The sky strategy, as direct() runs it.
+                let x = luma(prepared.direct(p, n, v, &material, 1e-4, &mut rng)) as f64;
+                nee += x;
+                nee2 += x * x;
+                // The BSDF strategy: sample the mixture, miss the (empty)
+                // scene, weight the sky against the table density.
+                let u_lobe = rng.f32();
+                let (u1, u2) = rng.pair();
+                let mut y = 0.0f64;
+                if let Some((l, weight, pdf)) = material.sample(n, v, u_lobe, u1, u2) {
+                    if n.dot(l) > 0.0 {
+                        let w = power_heuristic(pdf, select * prepared.sky_pdf(l));
+                        y = luma(weight * prepared.sky(l) * w) as f64;
+                    }
+                }
+                bsdf += y;
+                bsdf2 += y * y;
+            }
+            let count = count as f64;
+            let (nee_mean, bsdf_mean) = (nee / count, bsdf / count);
+            let se =
+                |sum: f64, sum2: f64| ((sum2 / count - (sum / count).powi(2)) / count).sqrt();
+            let (nee_se, bsdf_se) = (se(nee, nee2), se(bsdf, bsdf2));
+            println!(
+                "{label}: sky NEE {nee_mean:.5} (quad {truth_nee:.5}), BSDF {bsdf_mean:.5} \
+                 (quad {truth_bsdf:.5}), sum {:.5} (quad {truth:.5})",
+                nee_mean + bsdf_mean
+            );
+            assert!(
+                (nee_mean - truth_nee).abs() < 4.0 * nee_se,
+                "{label}: NEE {nee_mean:.5} vs {truth_nee:.5} (se {nee_se})"
+            );
+            assert!(
+                (bsdf_mean - truth_bsdf).abs() < 4.0 * bsdf_se,
+                "{label}: BSDF {bsdf_mean:.5} vs {truth_bsdf:.5} (se {bsdf_se})"
+            );
+            let sigma = (nee_se * nee_se + bsdf_se * bsdf_se).sqrt();
+            assert!(
+                (nee_mean + bsdf_mean - truth).abs() < 4.0 * sigma,
+                "{label}: MIS total {:.5} vs {truth:.5}",
+                nee_mean + bsdf_mean
+            );
+        }
+    }
+
+    /// A point light is a disk of its radius facing the shading point: NEE
+    /// must estimate the analytic disk integral. (This caught a sign error
+    /// that made every point light ~1e4 times too dim.)
+    #[test]
+    fn point_light_nee_matches_a_disk_quadrature() {
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.settings.clamp = 0.0;
+        scene.world.strength = 0.0;
+        scene.lights.push(Light {
+            kind: LightKind::Point,
+            at: Vec3::new(0.8, -0.6, 2.2),
+            power: 300.0,
+            radius: 0.4,
+            ..Light::default()
+        });
+        let prepared = prepare_scene(&scene, &[]);
+        let light = &prepared.lights[0];
+        let PreparedLightKind::Point { radius } = light.kind else { unreachable!() };
+        let p = Vec3::ZERO;
+        let n = Vec3::Z;
+        let v = Vec3::Z;
+        let material = Material::prepare(&Surface {
+            color: [0.6, 0.5, 0.4],
+            roughness: 0.35,
+            ..Surface::default()
+        });
+        // The same disk the sampler uses: through the centre, facing p.
+        let to_center = light.at - p;
+        let center_distance = to_center.length();
+        let axis = to_center / center_distance;
+        let r = radius.min(center_distance * 0.5).max(1e-6);
+        let emission = light.color * (light.power / (4.0 * PI * PI * r * r));
+        let (t, b) = sampling::onb(axis);
+        let steps = 160;
+        let (dr, dphi) = (r / steps as f32, TAU / steps as f32);
+        let mut truth = 0.0f64;
+        for i in 0..steps {
+            let rr = (i as f32 + 0.5) * dr;
+            for j in 0..steps {
+                let phi = (j as f32 + 0.5) * dphi;
+                let x = light.at + (t * phi.cos() + b * phi.sin()) * rr;
+                let to = x - p;
+                let d2 = to.length_squared();
+                let wi = to / d2.sqrt();
+                let cos_s = n.dot(wi).max(0.0);
+                let cos_l = wi.dot(axis).abs();
+                truth += luma(material.eval(n, v, wi) * emission * cos_s * cos_l / d2) as f64
+                    * (rr * dr * dphi) as f64;
+            }
+        }
+
+        let mut rng = Rng::new(13);
+        let count = 100_000;
+        let (mut sum, mut sum2) = (0.0f64, 0.0f64);
+        for _ in 0..count {
+            let x = luma(prepared.direct(p, n, v, &material, 1e-4, &mut rng)) as f64;
+            sum += x;
+            sum2 += x * x;
+        }
+        let count = count as f64;
+        let mean = sum / count;
+        let se = ((sum2 / count - mean * mean) / count).sqrt();
+        println!("point light NEE {mean:.5} vs disk quadrature {truth:.5} (se {se:.6})");
+        assert!((mean - truth).abs() < 4.0 * se, "{mean} vs {truth}");
+        assert!(mean > 0.0);
+    }
+
+    /// The emitter CDF is weighted by emitted power: brighter and larger
+    /// triangles get proportionally more of the selection mass.
+    #[test]
+    fn emitter_cdf_is_power_weighted() {
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        let dim = geom::box_mesh(0.4, 0.4, 0.4, None);
+        let bright = geom::box_mesh(1.0, 1.0, 1.0, None);
+        let meshes = [
+            MeshSource {
+                geometry: &dim,
+                surface: Surface {
+                    emission: [1.0, 1.0, 1.0],
+                    emission_strength: 2.0,
+                    ..Surface::default()
+                },
+            },
+            MeshSource {
+                geometry: &bright,
+                surface: Surface {
+                    emission: [1.0, 0.5, 0.25],
+                    emission_strength: 8.0,
+                    ..Surface::default()
+                },
+            },
+        ];
+        let prepared = prepare_scene(&scene, &meshes);
+        assert_eq!(prepared.emitters.len(), dim.indices.len() / 3 + bright.indices.len() / 3);
+        // The two boxes' powers, from their surface areas and emissions.
+        let (dim_area, bright_area) = (6.0 * 0.16f32, 6.0 * 1.0f32);
+        let dim_power = (luminance(sampling::srgb_to_linear([1.0, 1.0, 1.0])) * 2.0) * dim_area;
+        let bright_power =
+            (luminance(sampling::srgb_to_linear([1.0, 0.5, 0.25])) * 8.0) * bright_area;
+        let emitter_total = prepared.emitters.last().unwrap().cdf;
+        assert!(
+            (emitter_total - (dim_power + bright_power)).abs() < 1e-3 * emitter_total,
+            "{emitter_total} vs {}",
+            dim_power + bright_power
+        );
+        // The CDF is monotone and ends at the total; the bright box holds the
+        // larger share.
+        let mut last = 0.0;
+        for emitter in &prepared.emitters {
+            assert!(emitter.cdf > last);
+            last = emitter.cdf;
+        }
+        assert!((last - emitter_total).abs() < 1e-4);
+        assert!(bright_power > 8.0 * dim_power);
+        let first_bright = prepared.emitters.len() - bright.indices.len() / 3;
+        // The dim box holds a small minority of the selection mass.
+        assert!(prepared.emitters[first_bright - 1].cdf / emitter_total < 0.15);
+    }
+
+    #[test]
+    fn the_indirect_clamp_caps_luminance_and_keeps_hue() {
+        let c = Vec3::new(10.0, 5.0, 2.5);
+        let lum = luminance(c);
+        let clamped = clamp_indirect(c, 5.0);
+        assert!((luminance(clamped) - 5.0).abs() < 1e-4);
+        // Same hue: every channel scaled by the same factor.
+        let scale = 5.0 / lum;
+        assert!((clamped - c * scale).length() < 1e-4);
+        // Under the limit, and with the clamp off, nothing changes.
+        assert_eq!(clamp_indirect(Vec3::new(1.0, 0.5, 0.2), 5.0), Vec3::new(1.0, 0.5, 0.2));
+        assert_eq!(clamp_indirect(c, 0.0), c);
+    }
+
+    /// The camera-visible emission is not clamped (only the indirect tail is):
+    /// a bright emitter seen directly keeps its radiance even with a tiny
+    /// clamp, while the indirectly lit floor darkens.
+    #[test]
+    fn the_clamp_only_touches_indirect_light() {
+        let mut scene = simple_scene();
+        scene.settings.width = 48;
+        scene.settings.height = 32;
+        scene.settings.spp = 16;
+        scene.settings.bounces = 3;
+        scene.settings.ground = false;
+        scene.world.strength = 0.0;
+        scene.lights.clear();
+        let floor = geom::box_mesh(6.0, 6.0, 0.05, Some(-0.05));
+        let mut emitter = geom::box_mesh(1.0, 1.0, 0.05, None);
+        for position in &mut emitter.positions {
+            *position += Vec3::new(0.0, 0.0, 1.5);
+        }
+        let meshes = [
+            MeshSource {
+                geometry: &floor,
+                surface: Surface { color: [0.8, 0.8, 0.8], roughness: 0.9, ..Surface::default() },
+            },
+            MeshSource {
+                geometry: &emitter,
+                surface: Surface {
+                    emission: [1.0, 1.0, 1.0],
+                    emission_strength: 20.0,
+                    ..Surface::default()
+                },
+            },
+        ];
+        scene.settings.clamp = 0.0;
+        let open = render_scene(&scene, &meshes);
+        scene.settings.clamp = 0.05;
+        let clamped = render_scene(&scene, &meshes);
+        let peak = |image: &Image| {
+            image.pixels.iter().map(|p| p.max_element()).fold(0.0f32, f32::max)
+        };
+        // The emitter is seen directly: a 0.05 clamp does not cut it down to
+        // 0.05 (a whole-path clamp would). Its indirect surroundings still
+        // contribute a little to the same pixel, hence the tolerance.
+        assert!(peak(&open) > 5.0, "the emitter should be bright: {}", peak(&open));
+        assert!(peak(&clamped) > 20.0, "camera-visible emission was clamped: {}", peak(&clamped));
+        assert!(
+            (peak(&open) - peak(&clamped)).abs() < 0.05 * peak(&open),
+            "{} vs {}",
+            peak(&open),
+            peak(&clamped)
+        );
+        // The floor is lit indirectly: the clamp can only darken it.
+        let mean = |image: &Image| {
+            image.pixels.iter().map(|p| luminance(*p)).sum::<f32>() / image.pixels.len() as f32
+        };
+        assert!(mean(&clamped) < mean(&open), "{} vs {}", mean(&clamped), mean(&open));
+    }
+
     #[test]
     fn power_heuristic_weights_sum_to_one() {
         for (a, b) in [(0.5f32, 1.0f32), (3.0, 4.0), (1e-3, 2.0), (2.0, 1e-3), (1.0, 0.0)] {
@@ -1766,6 +3077,10 @@ mod tests {
             roughness: material.roughness,
             emission: material.emissive,
             emission_strength: material.emission,
+            transmission: material.transmission,
+            ior: material.ior,
+            clearcoat: material.clearcoat,
+            sheen: material.sheen,
         }
     }
 
@@ -1826,7 +3141,7 @@ mod tests {
             for x in 0..width {
                 let px = ((x as f32 + 0.5) / width as f32) * 2.0 - 1.0;
                 let py = 1.0 - ((y as f32 + 0.5) / height as f32) * 2.0;
-                let ray = camera.ray(px, py);
+                let ray = camera.ray(px, py, 0.0, 0.0);
                 let hit = METAL_BALLS.iter().any(|&(cx, cy, cz)| {
                     let center = Vec3::new(cx, cy, cz);
                     let t = (center - ray.origin).dot(ray.dir);
@@ -1838,13 +3153,20 @@ mod tests {
         mask
     }
 
+    /// The example scene the sampling probe renders: `BOBE_SCENE` names any
+    /// file in `examples/`, default `materials.pipe`.
+    fn probe_scene_name() -> String {
+        std::env::var("BOBE_SCENE").unwrap_or_else(|_| "materials.pipe".to_string())
+    }
+
     #[test]
-    #[ignore = "measurement: renders materials.pipe at 64 and 1024 spp; run in release with --ignored --nocapture"]
+    #[ignore = "measurement: renders an example scene at 64 and 1024 spp; run in release with --ignored --nocapture"]
     fn sampling_probe() {
-        // BOBE_PHASE names the dumps, BOBE_REF_SPP overrides the reference spp
-        // (0 skips it) and BOBE_CLAMP overrides the radiance clamp.
+        // BOBE_PHASE names the dumps, BOBE_SCENE picks the example scene,
+        // BOBE_REF_SPP overrides the reference spp (0 skips it) and
+        // BOBE_CLAMP overrides the radiance clamp.
         let phase = std::env::var("BOBE_PHASE").unwrap_or_else(|_| "old".to_string());
-        let output = eval_pipe("materials.pipe");
+        let output = eval_pipe(&probe_scene_name());
         let mut scene = output.scene.clone();
         scene.settings.width = PROBE_SIZE.0;
         scene.settings.height = PROBE_SIZE.1;
@@ -1890,7 +3212,7 @@ mod tests {
     #[test]
     #[ignore = "measurement: compares the raw dumps sampling_probe wrote; run in release"]
     fn sampling_compare() {
-        let output = eval_pipe("materials.pipe");
+        let output = eval_pipe(&probe_scene_name());
         // Every phase with dumps in the proof folder, in name order.
         let mut phases: Vec<String> = std::fs::read_dir(probe_dir())
             .map(|entries| {
@@ -1910,7 +3232,13 @@ mod tests {
                 refs.push((phase, load_raw(&path)));
             }
         }
-        let mask = metal_mask(&output.scene, PROBE_SIZE.0, PROBE_SIZE.1);
+        // The metal-ball mask only means something for materials.pipe; other
+        // scenes are measured whole.
+        let mask = if probe_scene_name() == "materials.pipe" {
+            Some(metal_mask(&output.scene, PROBE_SIZE.0, PROBE_SIZE.1))
+        } else {
+            None
+        };
         // Reference-free noise: the RMS of the half-difference of two seeds.
         for phase in &phases {
             let a = probe_dir().join(format!("{phase}_64.raw"));
@@ -1923,7 +3251,7 @@ mod tests {
             let (mut metal, mut metal_n, mut other, mut other_n) = (0.0f64, 0usize, 0.0f64, 0usize);
             for (i, (x, y)) in pa.iter().zip(&pb).enumerate() {
                 let d = ((luma(*x) - luma(*y)) as f64).powi(2) / 2.0;
-                if mask[i] {
+                if mask.as_ref().is_some_and(|mask| mask[i]) {
                     metal += d;
                     metal_n += 1;
                 } else {
@@ -1931,11 +3259,20 @@ mod tests {
                     other_n += 1;
                 }
             }
-            println!(
-                "{phase} noise (2 seeds): metal RMS {:.4}, other RMS {:.4}",
-                (metal / metal_n.max(1) as f64).sqrt(),
-                (other / other_n.max(1) as f64).sqrt()
-            );
+            if mask.is_some() {
+                println!(
+                    "{phase} noise (2 seeds): metal RMS {:.4}, other RMS {:.4}, mean luma {:.5}",
+                    (metal / metal_n.max(1) as f64).sqrt(),
+                    (other / other_n.max(1) as f64).sqrt(),
+                    mean_luma(&pa)
+                );
+            } else {
+                println!(
+                    "{phase} noise (2 seeds): RMS {:.4}, mean luma {:.5}",
+                    (other / other_n.max(1) as f64).sqrt(),
+                    mean_luma(&pa)
+                );
+            }
         }
         for phase in &phases {
             let path = probe_dir().join(format!("{phase}_64.raw"));
@@ -1958,14 +3295,28 @@ mod tests {
             };
             for (ref_phase, (rw, rh, reference)) in &refs {
                 assert_eq!((*rw, *rh), (width, height));
+                let metal = mask
+                    .as_deref()
+                    .map(|mask| {
+                        format!(
+                            ", metal RMS {:.4}",
+                            flat_rms_masked(
+                                &displayed(&pixels),
+                                &displayed(reference),
+                                width,
+                                height,
+                                Some(mask)
+                            )
+                        )
+                    })
+                    .unwrap_or_default();
                 println!(
-                    "{phase}_64 vs {ref_phase}_ref: linear PSNR {:.2} dB, mean luma {:.5} vs {:.5} (delta {:+.5}), flat RMS {:.4}, metal RMS {:.4}",
+                    "{phase}_64 vs {ref_phase}_ref: linear PSNR {:.2} dB, mean luma {:.5} vs {:.5} (delta {:+.5}), flat RMS {:.4}{metal}",
                     linear_psnr(&pixels, reference),
                     mean_luma(&pixels),
                     mean_luma(reference),
                     mean_luma(&pixels) - mean_luma(reference),
                     flat_rms_masked(&displayed(&pixels), &displayed(reference), width, height, None),
-                    flat_rms_masked(&displayed(&pixels), &displayed(reference), width, height, Some(&mask)),
                 );
             }
         }

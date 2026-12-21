@@ -29,6 +29,15 @@ pub struct Material {
     /// render ray hits the surface.
     pub emissive: [f32; 3],
     pub emission: f32,
+    /// How much of the surface is a dielectric interface (glass): 1 is fully
+    /// transmissive, 0 opaque.
+    pub transmission: f32,
+    /// The index of refraction of the transmissive part (1.5 is glass).
+    pub ior: f32,
+    /// A smooth glossy coat over the base: 0 none, 1 a full coat.
+    pub clearcoat: f32,
+    /// A grazing-angle fabric sheen: 0 none, 1 a full sheen.
+    pub sheen: f32,
 }
 
 impl Default for Material {
@@ -39,6 +48,10 @@ impl Default for Material {
             roughness: 0.5,
             emissive: [0.0, 0.0, 0.0],
             emission: 0.0,
+            transmission: 0.0,
+            ior: 1.5,
+            clearcoat: 0.0,
+            sheen: 0.0,
         }
     }
 }
@@ -1388,7 +1401,13 @@ impl Evaluator {
                 if let Some(fov) = args.opt_num(99, "fov", span)? {
                     self.scene.camera.fov = fov as f32;
                 }
-                // aperture=, focus= and ortho= are accepted but not implemented.
+                if let Some(aperture) = args.opt_num(99, "aperture", span)? {
+                    self.scene.camera.aperture = aperture.max(0.0) as f32;
+                }
+                if let Some(focus) = args.opt_num(99, "focus", span)? {
+                    self.scene.camera.focus = focus.max(0.0) as f32;
+                }
+                // ortho= is accepted but not implemented.
                 self.scene.camera.set = true;
                 Ok(Value::None)
             }
@@ -1429,8 +1448,27 @@ impl Evaluator {
                     if let Some(size) = args.opt_num(99, "sun_size", span)? {
                         world.sun_size = size as f32;
                     }
-                    // physical=, fog=, glow= and hdri= are accepted but not
-                    // implemented: the sky stays a gradient.
+                    // An equirectangular HDRI replaces the gradient sky; the
+                    // renderer loads it when it prepares the scene.
+                    match args.get(99, "hdri") {
+                        Some(Value::Str(path)) | Some(Value::Sym(path)) => {
+                            world.hdri = Some(path.clone());
+                        }
+                        Some(Value::Bool(false)) | Some(Value::None) => world.hdri = None,
+                        Some(Value::Num(n)) if *n == 0.0 => world.hdri = None,
+                        Some(other) => {
+                            return Err(EvalError::new(
+                                format!(
+                                    "world: hdri= must be a file name, found {}",
+                                    other.type_name()
+                                ),
+                                span,
+                            ));
+                        }
+                        None => {}
+                    }
+                    // physical=, fog= and glow= are accepted but not
+                    // implemented.
                 }
                 // Extensions: world(sky=colour|false) and world(ground=...).
                 match args.get(99, "sky") {
@@ -1536,14 +1574,20 @@ impl Evaluator {
                 if let Some(denoise) = args.flag(99, "denoise") {
                     settings.denoise = denoise;
                 }
+                if let Some(bloom) = args.opt_num(99, "bloom", span)? {
+                    settings.bloom = bloom.max(0.0) as f32;
+                }
+                if let Some(lens) = args.opt_num(99, "lens", span)? {
+                    settings.lens = lens.max(0.0) as f32;
+                }
                 if let Some(tonemap) = args.word(99, "tonemap") {
                     settings.tonemap = match tonemap.to_ascii_lowercase().as_str() {
                         "none" | "linear" => render::Tonemap::None,
                         _ => render::Tonemap::Aces,
                     };
                 }
-                // view=, transparent=, studio=, bloom=, lens= and round= are
-                // accepted but not implemented.
+                // view=, transparent=, studio= and round= are accepted but not
+                // implemented.
                 Ok(Value::None)
             }
             "add" | "union"
@@ -1855,17 +1899,13 @@ impl Evaluator {
                     &["name"],
                     &[
                         "name", "color", "metallic", "roughness", // stored
-                        "scale", "emission", "emissive", "transmission", "ior", "clearcoat",
-                        "sheen", "alpha", "depth", "shader", "color2", "bump", // checked, not stored
+                        "emission", "emissive", "transmission", "ior", "clearcoat", "sheen",
+                        "scale", "alpha", "depth", "shader", "color2", "bump", // checked, not stored
                     ],
                 )?;
-                // The material fields bobeRS has are colour, metallic, roughness
-                // and emission; the rest are evaluated (so errors still surface)
-                // and ignored.
-                for key in [
-                    "scale", "transmission", "ior", "clearcoat", "sheen", "alpha", "depth",
-                    "shader", "color2", "bump",
-                ] {
+                // These material fields are evaluated (so errors still surface)
+                // but have no effect yet.
+                for key in ["scale", "alpha", "depth", "shader", "color2", "bump"] {
                     if let Some((expr, _)) = map.get(key) {
                         let _ = self.eval_expr(expr)?;
                     }
@@ -1904,6 +1944,18 @@ impl Evaluator {
                 }
                 if let Some(emission) = self.num_optional(&map, "emission")? {
                     mesh.material.emission = emission.max(0.0) as f32;
+                }
+                if let Some(transmission) = self.num_optional(&map, "transmission")? {
+                    mesh.material.transmission = transmission.clamp(0.0, 1.0) as f32;
+                }
+                if let Some(ior) = self.num_optional(&map, "ior")? {
+                    mesh.material.ior = ior.clamp(1.0, 4.0) as f32;
+                }
+                if let Some(clearcoat) = self.num_optional(&map, "clearcoat")? {
+                    mesh.material.clearcoat = clearcoat.clamp(0.0, 1.0) as f32;
+                }
+                if let Some(sheen) = self.num_optional(&map, "sheen")? {
+                    mesh.material.sheen = sheen.clamp(0.0, 1.0) as f32;
                 }
             }
             other => {
@@ -3404,9 +3456,13 @@ fn material_preset(name: &str) -> Option<Material> {
     } else if has("glass") {
         material.roughness = 0.0;
         material.color = [0.98, 0.99, 1.0];
+        material.transmission = 1.0;
+        material.ior = 1.5;
     } else if has("water") {
         material.roughness = 0.0;
         material.color = [0.45, 0.8, 0.85];
+        material.transmission = 1.0;
+        material.ior = 1.33;
     } else if has("plastic") {
         material.roughness = 0.35;
     } else if has("rubber") {
@@ -4356,6 +4412,34 @@ mod tests {
     }
 
     #[test]
+    fn mat_carries_the_dielectric_fields() {
+        let out = eval_src(
+            "box(1, 1, 1) | mat(color=(0.5, 0.6, 0.9), transmission=1, ior=1.33, clearcoat=0.4, sheen=0.2)",
+        )
+        .unwrap();
+        let material = &out.parts[0].material;
+        assert_eq!(material.transmission, 1.0);
+        assert!((material.ior - 1.33).abs() < 1e-5);
+        assert!((material.clearcoat - 0.4).abs() < 1e-5);
+        assert!((material.sheen - 0.2).abs() < 1e-5);
+        // Defaults: opaque, glass-like ior, no coat or sheen.
+        let out = eval_src("box(1, 1, 1) | mat(color=(1, 0, 0))").unwrap();
+        let material = &out.parts[0].material;
+        assert_eq!(material.transmission, 0.0);
+        assert_eq!(material.ior, 1.5);
+        assert_eq!(material.clearcoat, 0.0);
+        assert_eq!(material.sheen, 0.0);
+        // The glass preset is actually transmissive now.
+        let out = eval_src("box(1, 1, 1) | mat(\"glass\")").unwrap();
+        assert_eq!(out.parts[0].material.transmission, 1.0);
+        assert_eq!(out.parts[0].material.ior, 1.5);
+        // Out-of-range values are clamped, not kept.
+        let out = eval_src("box(1, 1, 1) | mat(transmission=2, ior=0.5)").unwrap();
+        assert_eq!(out.parts[0].material.transmission, 1.0);
+        assert_eq!(out.parts[0].material.ior, 1.0);
+    }
+
+    #[test]
     fn selector_words_resolve_as_words() {
         let out = eval_src("m = cyl(0.5, 1, axis=x)").unwrap();
         assert!(out.parts[0].geometry.stats().watertight());
@@ -4388,8 +4472,8 @@ mod tests {
     fn scene_commands_take_bobs_shapes() {
         let out = eval_src(
             "light(\"area\", at=[(1, 2, 3), (-1, 0, 2)], look=(0, 0, 1), power=50, size=(2, 1), color=\"#ffaa00\")\n\
-             world(sun=(0, -1, 0.5), sky=(0.1, 0.2, 0.3), ground=\"#334455\")\n\
-             render(size=120, spp=4, bounces=2, clamp=0, tonemap=\"none\", ground=false)",
+             world(sun=(0, -1, 0.5), sky=(0.1, 0.2, 0.3), ground=\"#334455\", hdri=\"sky.hdr\")\n\
+             render(size=120, spp=4, bounces=2, clamp=0, tonemap=\"none\", ground=false, bloom=0.4, lens=0.2)",
         )
         .unwrap();
         let scene = &out.scene;
@@ -4403,6 +4487,7 @@ mod tests {
         // sky= is an extension: a colour sets every gradient band.
         assert_eq!(scene.world.top, [0.1, 0.2, 0.3]);
         assert_eq!(scene.world.horizon, [0.1, 0.2, 0.3]);
+        assert_eq!(scene.world.hdri.as_deref(), Some("sky.hdr"));
         assert!(scene.ground.enabled);
         assert_eq!(scene.ground.color, [0x33 as f32 / 255.0, 0x44 as f32 / 255.0, 0x55 as f32 / 255.0]);
         // render(size=120) is square; ground=false turns the plane off.
@@ -4412,6 +4497,8 @@ mod tests {
         assert_eq!(scene.settings.clamp, 0.0);
         assert_eq!(scene.settings.tonemap, render::Tonemap::None);
         assert!(!scene.settings.ground);
+        assert_eq!(scene.settings.bloom, 0.4);
+        assert_eq!(scene.settings.lens, 0.2);
     }
 
     #[test]

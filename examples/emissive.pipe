@@ -1,0 +1,23 @@
+# An emissive panel is the light: the wall, floor and balls are lit by the
+# glowing bar itself (emitter sampling + MIS), not by an analytic light.
+# A faint pin light keeps the default sun out of the scene.
+
+wall = box(6.4, 0.2, 5.4, z0=0) | move(0, 1.2, 0) | mat(color=(0.52, 0.5, 0.47), roughness=0.9)
+floor = box(8, 8, 0.1, z0=-0.1) | mat(color=(0.25, 0.25, 0.27), roughness=0.4)
+
+# The light: a small bright bar, so every wall point sees it at a distance.
+panel = box(1.8, 0.06, 0.9, z0=0) | move(-0.6, -1.2, 3.2)
+    | mat(color=(1, 1, 1), emissive=(1.0, 0.9, 0.75), emission=25)
+
+def ball(x, z) = sphere(0.32, segs=32, rings=16) | move(x, 0.95, z)
+red = ball(-1.0, 1.2) | mat(color=(0.8, 0.2, 0.15), roughness=0.3)
+chrome = ball(0.0, 1.2) | mat("chrome")
+white = ball(1.0, 1.2) | mat(color=(0.9, 0.9, 0.88), roughness=0.7)
+gold = ball(-1.0, 2.5) | mat("gold")
+wood = ball(0.0, 2.5) | mat("wood")
+ceramic = ball(1.0, 2.5) | mat("ceramic")
+
+light("point", at=(2.5, -3.0, 4.5), power=1, radius=0.5, color=(0.8, 0.9, 1.0))
+world(top=(0.2, 0.25, 0.4), horizon=(0.45, 0.47, 0.52), strength=0.12)
+camera((0, -8.2, 2.7), (0, 0, 2.05), fov=38)
+render(size=(720, 1280), spp=64)

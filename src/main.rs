@@ -91,7 +91,8 @@ operations  move(x, y, z)                  translate
             on(base) / align_z0(z)         stack on another part / set the bottom
             group("a/b", [names], pivot=)  GLB node hierarchy over the named parts
             smooth(angle=35) / flat()      shading; with no mesh they set the default
-            mat(name|color=, metallic=, roughness=)
+            mat(name|color=, metallic=, roughness=, emissive=, emission=,
+                transmission=, ior=, clearcoat=, sheen=)
                                           presets: steel gold copper glass ceramic wood ...
             inst(part, at=, rot=, scale=, name=)   copies as name_0, name_1, ... (a count)
             units("m"|"cm"|"mm"|"um"|"in"|"ft")   the scene's unit name (geometry stays metres)
@@ -119,12 +120,15 @@ animation   rig("r6") rig("r15")     a blocky character rig; joints(r) lists the
                     with dir=In|Out|InOut, or easing="QuadInOut"
 
 scene       light("point"|"area"|"sun", at=, look=|dir=, color=, power=, size=, radius=)
-            sun(dir, strength=3, color=, angle=)   camera(at, look, fov=40)
+            sun(dir, strength=3, color=, angle=)   camera(at, look, fov=40,
+                  aperture=, focus=)
             world(top=, horizon=, bottom=, color=, strength=, sun=, sun_strength=,
+                  hdri=,
                   sun_color=, sky=, ground=)
             ground(color=, roughness=, metallic=)   the plane under the parts
             render(size=(w,h), spp=64, bounces=4, clamp=10, exposure=, seed=,
-                   tonemap=aces|none, ground=true, threads=, frames=, fps=, denoise=false)
+                   tonemap=aces|none, ground=true, threads=, frames=, fps=, denoise=false,
+                   bloom=, lens=)
 
 math        sqrt sin cos tan asin acos atan atan2 abs floor ceil round radians degrees
             exp log pow int float min max len sum range linspace clamp lerp ease
@@ -839,6 +843,10 @@ fn surface(material: &Material) -> render::Surface {
         roughness: material.roughness,
         emission: material.emissive,
         emission_strength: material.emission,
+        transmission: material.transmission,
+        ior: material.ior,
+        clearcoat: material.clearcoat,
+        sheen: material.sheen,
     }
 }
 
