@@ -279,10 +279,12 @@ Bob's fields - `faces`, `watertight`, `volume`, `bbox_min`, `bbox_max`, `compone
 one), `genus` (when not 0), `material` (its name, when not `default`), `boundary_edges`/
 `non_manifold_edges` (when not watertight) and `open_at` (the middle of the first leak) - plus
 `verts`, `tris` and `surface_area` with `--full`, and the `lights`, `warnings`, `log`, `written`
-and `render` summaries when there is something to report. `--full` implies `--json` and keeps
+and `render` summaries when there is something to report. As in Bob, a compact number is
+rounded to 4 significant digits (a value below 1e-9 is 0); `--full` implies `--json` and keeps
 every field, with exact numbers and `eval_ms`. bobeRS adds `script`, `set` and `units`, and a
 `surface` object with the material's colour/metallic/roughness (Bob's `material` field is only
-the name). Warnings are Bob's: a material name that is no preset, a named material dropped by a
+the name, and the `surface` numbers are bobeRS's own, kept exact). Warnings are Bob's: a
+material name that is no preset, a named material dropped by a
 union, a cut that misses, a part left empty, and parts that almost touch (within 2% of the
 smaller one's size, up to 8 parts). `print(...)`, `section(...)` and `clearance(a, b)` fill the
 `log`.
@@ -1111,9 +1113,9 @@ The project itself is MIT licensed.
   outputs instead of Bob's batch error, and `inspect` reads OBJ and STL only
   (no GLB/3MF/STEP).
   The JSON carries the material name (`material`) plus bobeRS's `surface` object of
-  colour/metallic/roughness, and its numbers are
-  full-precision serde_json while Bob's compact form rounds to 4 significant digits
-  (`--full` is exact in both). `--out-dir` and `--out` parents are created when missing
+  colour/metallic/roughness (bobeRS's own field, kept exact); Bob's numbers use
+  his compact rounding (4 significant digits, written as briefly as they read
+  back), and `--full` is exact in both. `--out-dir` and `--out` parents are created when missing
   where Bob needs the folder to exist, and `--size` also takes `W,H` or uppercase `X`.
   Named colours like `"ceramic"` are a bobeRS extension.
 
@@ -1125,5 +1127,5 @@ The project itself is MIT licensed.
    drive Studio directly - the server itself ships now. IK and physics have no Bob
    counterpart to port (his animation is the `@anim` frame sweep), so they are not planned
    as parity work.
-4. **CLI parity, remaining**: Bob's exact compact JSON rounding, `inspect` for the formats
+4. **CLI parity, remaining**: `inspect` for the formats
    Bob reads beyond OBJ/STL (GLB/3MF/STEP), and strict outline validation.

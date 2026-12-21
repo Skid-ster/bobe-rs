@@ -970,6 +970,54 @@ fn part_summary(part: &Part, index: usize) -> String {
     line
 }
 
+/// A number for the JSON, as Bob's `G` formats it: exact with `full`, else 4
+/// significant digits written as briefly as they read back (a value below
+/// 1e-9 is 0). Whole digits are never dropped: the rounding stops at 0 decimal
+/// places, so 12345 stays 12345, exactly as in Bob. A non-finite number is null.
+fn json_number(x: f64, full: bool) -> serde_json::Value {
+    if !x.is_finite() {
+        return serde_json::Value::Null;
+    }
+    if full {
+        return x.into();
+    }
+    let a = x.abs();
+    if a < 1e-9 {
+        // Bob writes nearly zero as 0.
+        return 0.into();
+    }
+    let (mut y, mut d) = (a, 3usize);
+    while y >= 10.0 && d > 0 {
+        y /= 10.0;
+        d -= 1;
+    }
+    while y < 1.0 && d < 15 {
+        y *= 10.0;
+        d += 1;
+    }
+    // Bob formats with d decimals, parses back, and prints the shortest form.
+    let v = match format!("{x:.d$}").parse::<f64>() {
+        Ok(v) => v,
+        Err(_) => return x.into(),
+    };
+    // Bob's Display drops the ".0" of a whole number, so write it as a JSON
+    // integer: the same text, and the same type once parsed.
+    if v.fract() == 0.0 && v.abs() < 9.0e18 {
+        (v as i64).into()
+    } else {
+        v.into()
+    }
+}
+
+/// `[x,y,z]`, Bob's `jv`: compact numbers unless `full`.
+fn json_vec3(v: glam::Vec3, full: bool) -> serde_json::Value {
+    serde_json::json!([
+        json_number(v.x as f64, full),
+        json_number(v.y as f64, full),
+        json_number(v.z as f64, full),
+    ])
+}
+
 /// A part's checks in Bob's JSON shape: `faces`, `watertight`, `components`,
 /// `genus`, `volume`, the bbox, `surface_area` (full only), `material` (the
 /// material's name), the leak counts and `open_at` (where the first leak is).
@@ -991,15 +1039,9 @@ fn part_json(part: &Part, full: bool) -> serde_json::Value {
         }
         _ => {}
     }
-    map.insert("volume".into(), stats.volume.into());
-    map.insert(
-        "bbox_min".into(),
-        serde_json::json!([stats.bbox_min.x, stats.bbox_min.y, stats.bbox_min.z]),
-    );
-    map.insert(
-        "bbox_max".into(),
-        serde_json::json!([stats.bbox_max.x, stats.bbox_max.y, stats.bbox_max.z]),
-    );
+    map.insert("volume".into(), json_number(stats.volume, full));
+    map.insert("bbox_min".into(), json_vec3(stats.bbox_min, full));
+    map.insert("bbox_max".into(), json_vec3(stats.bbox_max, full));
     if full {
         map.insert("verts".into(), stats.vertices.into());
         map.insert("tris".into(), stats.triangles.into());
@@ -1014,7 +1056,7 @@ fn part_json(part: &Part, full: bool) -> serde_json::Value {
     }
     if !stats.watertight() {
         if let Some(open_at) = stats.open_at {
-            map.insert("open_at".into(), serde_json::json!([open_at.x, open_at.y, open_at.z]));
+            map.insert("open_at".into(), json_vec3(open_at, full));
         }
     }
     map.insert(
@@ -1272,6 +1314,42 @@ mod tests {
         // A closed part has no leak location.
         let box_part = Part { geometry: bobe_rs::geom::box_mesh(1.0, 1.0, 1.0, None), ..part };
         assert!(part_json(&box_part, false).get("open_at").is_none());
+    }
+
+    #[test]
+    fn compact_json_numbers_round_like_bobs() {
+        // Bob's G: 4 significant digits written as briefly as they read back.
+        assert_eq!(json_number(123.456, false), serde_json::json!(123.5));
+        assert_eq!(json_number(0.0285, false), serde_json::json!(0.0285));
+        assert_eq!(json_number(3.14159265, false), serde_json::json!(3.142));
+        // The rounding stops at 0 decimals, so whole digits are kept.
+        assert_eq!(json_number(12345.0, false), serde_json::json!(12345));
+        // Nearly zero is 0, as Bob writes it.
+        assert_eq!(json_number(4e-10, false), serde_json::json!(0));
+        // --full is exact.
+        assert_eq!(json_number(123.456, true), serde_json::json!(123.456));
+        // A non-finite number is null, as Bob writes it.
+        assert_eq!(json_number(f64::NAN, false), serde_json::Value::Null);
+        assert_eq!(json_number(f64::INFINITY, true), serde_json::Value::Null);
+
+        // part_json uses it for Bob's numbers: the volume rounds in compact
+        // form and stays exact with --full.
+        let sphere = Part {
+            name: Some("sphere".into()),
+            geometry: bobe_rs::geom::sphere_mesh(0.5, 16, None),
+            material: Material::default(),
+            group: None,
+            shared: None,
+        };
+        let compact = part_json(&sphere, false);
+        let full = part_json(&sphere, true);
+        let exact = sphere.geometry.stats().volume;
+        assert_eq!(compact["volume"], json_number(exact, false));
+        assert_eq!(full["volume"], serde_json::json!(exact));
+        assert_ne!(
+            compact["volume"], full["volume"],
+            "a sphere's volume has more than 4 significant digits"
+        );
     }
 
     #[test]
