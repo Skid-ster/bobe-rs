@@ -125,7 +125,7 @@ cli         bobers eval script.pipe                    build and print part chec
             bobers eval script.pipe --render frames.png       one numbered PNG per frame
             bobers eval script.pipe --render frames.gif       the frames as a GIF (or .y4m)
             bobers eval script.pipe --frames 12 --fps 12      override render(frames=, fps=)
-            bobers eval script.pipe --json             checks as JSON
+            bobers eval script.pipe --json             checks as JSON (--full: every field)
             bobers eval script.pipe --set w=2          replace the script's top-level w
             bobers eval script.pipe --variant "a=1;b=2"  one more run per variant (out_0,
                                           out_1, ... with --out)
@@ -190,7 +190,7 @@ fn print_help() {
     println!("  --scene               write every part, not just the last");
     println!("  --out-dir DIR         batch: write DIR/<script>.<ext> for every script and variant");
     println!("  --ext EXT             batch output extension (glb by default with --out-dir)");
-    println!("  --json                one JSON line per run");
+    println!("  --json                one JSON line per run (--full: every field, exact)");
     println!("  --quiet|-q            print nothing from a run (files are still written)");
     println!("  --preview             a quick 400 px look at 8 samples");
     println!("  --size WxH|W          render size (square when one number)");
@@ -214,6 +214,7 @@ struct Options {
     exts: Vec<String>,
     scene: bool,
     json: bool,
+    full: bool,
     quiet: bool,
     preview: bool,
     denoise: bool,
@@ -258,6 +259,10 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--denoise" => o.denoise = true,
             "--scene" => o.scene = true,
             "--json" => o.json = true,
+            "--full" => {
+                o.json = true;
+                o.full = true;
+            }
             "--quiet" | "-q" => o.quiet = true,
             // bobeRS has no strictness switch yet: outlines are not validated either way.
             "--strict" | "--no-strict" => {}
@@ -331,6 +336,7 @@ struct Plan {
     outs: Vec<String>,
     renders: Vec<String>,
     json: bool,
+    full: bool,
     quiet: bool,
     /// The `-- set: ...` header of a multi-variant run.
     label: Option<String>,
@@ -372,6 +378,7 @@ fn eval_command(args: &[String], render_command: bool) -> Result<(), String> {
                 outs: Vec::new(),
                 renders: Vec::new(),
                 json: o.json,
+                full: o.full,
                 quiet: o.quiet,
                 label: None,
                 set_tag: None,
@@ -410,15 +417,17 @@ fn eval_command(args: &[String], render_command: bool) -> Result<(), String> {
                     plan.renders = o.renders.clone();
                 }
             }
+            let started = std::time::Instant::now();
             if let Err(message) = eval_run(&plan, &o, &source) {
+                let elapsed = started.elapsed().as_secs_f64() * 1000.0;
                 if !batch {
                     if plan.json && !message.is_empty() {
-                        println!("{}", error_json(&plan, &message));
+                        println!("{}", error_json(&plan, &message, elapsed));
                     }
                     return Err(if plan.json { String::new() } else { message });
                 }
                 failed = true;
-                println!("{}", error_json(&plan, &message));
+                println!("{}", error_json(&plan, &message, elapsed));
             }
         }
     }
@@ -426,6 +435,7 @@ fn eval_command(args: &[String], render_command: bool) -> Result<(), String> {
 }
 
 fn eval_run(plan: &Plan, o: &Options, source: &Result<String, String>) -> Result<(), String> {
+    let started = std::time::Instant::now();
     let source = source.as_ref().map_err(|e| e.clone())?;
     let tokens = lexer::tokenize(source).map_err(|e| format!("{}: {e}", plan.script))?;
     let mut program =
@@ -436,7 +446,7 @@ fn eval_run(plan: &Plan, o: &Options, source: &Result<String, String>) -> Result
 
     let eval_started = std::time::Instant::now();
     let output = eval::eval(&program).map_err(|e| format!("{}: {e}", plan.script))?;
-    let _eval_ms = eval_started.elapsed().as_secs_f64() * 1000.0;
+    let eval_ms = eval_started.elapsed().as_secs_f64() * 1000.0;
 
     if !plan.quiet && !plan.json {
         if let Some(label) = &plan.label {
@@ -452,19 +462,12 @@ fn eval_run(plan: &Plan, o: &Options, source: &Result<String, String>) -> Result
 
     let mut written = Vec::new();
     write_outputs(plan, o, &output, &mut written)?;
-    let _render_summary = render_outputs(plan, o, &program, &output, &mut written)?;
+    let render_summary = render_outputs(plan, o, &program, &output, &mut written)?;
 
     if plan.json && !plan.quiet {
-        let parts: Vec<serde_json::Value> =
-            output.parts.iter().enumerate().map(|(i, part)| part_json(part, i)).collect();
-        let mut value = serde_json::json!({
-            "script": plan.script,
-            "units": output.units,
-            "parts": parts,
-        });
-        if let Some(set) = &plan.set_tag {
-            value["set"] = serde_json::Value::String(set.clone());
-        }
+        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+        let value =
+            output_json(plan, &output, elapsed, eval_ms, &written, render_summary.as_deref());
         println!("{value}");
     }
     Ok(())
@@ -868,30 +871,100 @@ fn part_summary(part: &Part, index: usize) -> String {
     line
 }
 
-fn part_json(part: &Part, index: usize) -> serde_json::Value {
+/// A part's checks in Bob's JSON shape: `faces`, `watertight`, `components`,
+/// `genus`, `volume`, the bbox, and (full or not watertight) the leak counts.
+/// `material` is bobeRS's object: Bob writes a material name, which bobeRS does
+/// not have. `verts`, `tris` and `surface_area` are full-only in Bob; bobeRS has
+/// no surface area, and no `open_at` for where a leak is.
+fn part_json(part: &Part, full: bool) -> serde_json::Value {
     let stats = part.geometry.stats();
-    serde_json::json!({
-        "name": part.display_name(index),
-        "vertices": stats.vertices,
-        "faces": stats.triangles,
-        "watertight": stats.watertight(),
-        "boundary_edges": stats.boundary_edges,
-        "non_manifold_edges": stats.non_manifold_edges,
-        "shells": stats.shells,
-        "genus": stats.genus,
-        "volume": stats.volume,
-        "bbox_min": [stats.bbox_min.x, stats.bbox_min.y, stats.bbox_min.z],
-        "bbox_max": [stats.bbox_max.x, stats.bbox_max.y, stats.bbox_max.z],
-        "material": {
+    let mut map = serde_json::Map::new();
+    map.insert("faces".into(), stats.triangles.into());
+    map.insert("watertight".into(), stats.watertight().into());
+    if full || stats.shells != 1 {
+        map.insert("components".into(), stats.shells.into());
+    }
+    match stats.genus {
+        Some(genus) if full || genus != 0 => {
+            map.insert("genus".into(), genus.into());
+        }
+        None if full => {
+            map.insert("genus".into(), serde_json::Value::Null);
+        }
+        _ => {}
+    }
+    map.insert("volume".into(), stats.volume.into());
+    map.insert(
+        "bbox_min".into(),
+        serde_json::json!([stats.bbox_min.x, stats.bbox_min.y, stats.bbox_min.z]),
+    );
+    map.insert(
+        "bbox_max".into(),
+        serde_json::json!([stats.bbox_max.x, stats.bbox_max.y, stats.bbox_max.z]),
+    );
+    if full {
+        map.insert("verts".into(), stats.vertices.into());
+        map.insert("tris".into(), stats.triangles.into());
+    }
+    map.insert(
+        "material".into(),
+        serde_json::json!({
             "color": part.material.color,
             "metallic": part.material.metallic,
             "roughness": part.material.roughness,
-        },
-    })
+        }),
+    );
+    if full || !stats.watertight() {
+        map.insert("boundary_edges".into(), stats.boundary_edges.into());
+        map.insert("non_manifold_edges".into(), stats.non_manifold_edges.into());
+    }
+    serde_json::Value::Object(map)
 }
 
-/// `{"script":...,"ok":false,"error":"..."}`.
-fn error_json(plan: &Plan, message: &str) -> serde_json::Value {
+/// Bob's per-run JSON line: `ok`, `elapsed_ms`, `parts`, `lights`, `written` and
+/// `render`, plus bobeRS's `script`, `set` and `units`. Bob's `warnings` and
+/// `log` have no bobeRS source yet.
+fn output_json(
+    plan: &Plan,
+    output: &eval::EvalOutput,
+    elapsed_ms: f64,
+    eval_ms: f64,
+    written: &[String],
+    render_summary: Option<&str>,
+) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert("script".into(), plan.script.clone().into());
+    if let Some(set) = &plan.set_tag {
+        map.insert("set".into(), set.clone().into());
+    }
+    map.insert("ok".into(), true.into());
+    if plan.full {
+        map.insert("elapsed_ms".into(), elapsed_ms.into());
+        map.insert("eval_ms".into(), eval_ms.into());
+    } else {
+        // Bob's compact form rounds milliseconds to a whole number.
+        map.insert("elapsed_ms".into(), (elapsed_ms.round() as i64).into());
+    }
+    let mut parts = serde_json::Map::new();
+    for (i, part) in output.parts.iter().enumerate() {
+        parts.insert(part.display_name(i), part_json(part, plan.full));
+    }
+    map.insert("parts".into(), parts.into());
+    map.insert("units".into(), output.units.clone().into());
+    if plan.full || !output.scene.lights.is_empty() {
+        map.insert("lights".into(), output.scene.lights.len().into());
+    }
+    if !written.is_empty() || plan.full {
+        map.insert("written".into(), serde_json::json!(written));
+    }
+    if let Some(summary) = render_summary {
+        map.insert("render".into(), summary.into());
+    }
+    serde_json::Value::Object(map)
+}
+
+/// `{"script":...,"ok":false,"error":"..."}`; `elapsed_ms` only with `--full`, as in Bob.
+fn error_json(plan: &Plan, message: &str, elapsed_ms: f64) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     map.insert("script".into(), plan.script.clone().into());
     if let Some(set) = &plan.set_tag {
@@ -899,6 +972,9 @@ fn error_json(plan: &Plan, message: &str) -> serde_json::Value {
     }
     map.insert("ok".into(), false.into());
     map.insert("error".into(), message.into());
+    if plan.full {
+        map.insert("elapsed_ms".into(), elapsed_ms.into());
+    }
     serde_json::Value::Object(map)
 }
 

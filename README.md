@@ -227,8 +227,16 @@ cargo run -- spec
 `--out` writes the last part (as `bob --out` does); `--scene` writes every part, and
 `--out anim.json` writes the animation clip. `--out` and `--render` may repeat, and a
 `.png`/`.gif`/`.y4m` `--out` is a render (`--render` is the same). `bobers render` is `eval`
-that requires a picture output. `--json` prints the checks as JSON, and `--quiet`/`-q`
-silences a run (files are still written; as in Bob it also silences `--json`).
+that requires a picture output. `--json` prints one JSON line per run in Bob's shape:
+`{"script":..., "ok":true, "elapsed_ms":..., "parts": {"mug": {...}}, ...}`, where each part has
+Bob's fields - `faces`, `watertight`, `volume`, `bbox_min`, `bbox_max`, `components` (when not
+one), `genus` (when not 0), `boundary_edges`/`non_manifold_edges` (when not watertight) -
+plus `verts` and `tris`, and the `lights`, `written` and `render` summaries when there is
+something to report. `--full` implies `--json` and keeps every field, with exact numbers and
+`eval_ms`. bobeRS adds `script`, `set`, `units` and a `material` object;
+it has no `warnings`, `log`, `open_at`, `surface_area` or material-name data (see Known
+limits). `--quiet`/`-q` silences a run (files are still written; as in Bob it also silences
+`--json`).
 `--out-dir DIR` is Bob's batch: every script (and every `--variant` of it) runs and writes
 `DIR/<stem>.<ext>` (`DIR/<stem>_<k>.<ext>` for variant k), with one JSON line per run;
 `--ext` picks the extension (it may repeat, and defaults to `glb` with `--out-dir`), and
@@ -305,9 +313,19 @@ child of its group node.
 ## Test output
 
 ```
-running 203 tests
+running 217 tests
 ...
-test result: ok. 203 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 213 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out
+
+Running unittests src\main.rs
+running 4 tests
+....
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+Running tests\cli.rs
+running 11 tests
+...........
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
 Running tests\corpus.rs
 running 2 tests
@@ -812,6 +830,13 @@ The project itself is MIT licensed.
   `join(...)` or `add(...)` for that.
 - GLB uses unsigned-int indices and one primitive per part; no texture coordinates. Group
   nodes and inst sharing are GLB-only (OBJ writes flat objects).
+- CLI parity is partial. `inspect` is missing (there is no OBJ/STL mesh loader in the base),
+  `--strict`/`--no-strict` are accepted but bobeRS has no strict outline validation to switch,
+  and a `--variant` with `--out` keeps bobeRS's numbered outputs instead of Bob's batch error.
+  The JSON has no `warnings`, `log`, `open_at` (where a leak is), `surface_area` or material
+  name (`material` is a bobeRS object of colour/metallic/roughness), and its numbers are
+  full-precision serde_json while Bob's compact form rounds to 4 significant digits
+  (`--full` is exact in both).
 
 ## Next steps
 
@@ -826,4 +851,5 @@ The project itself is MIT licensed.
 6. **Animation, deeper**: R15 joint data from real avatar descriptions, IK, physics,
    `CurveAnimation`, face tracks, an MCP server so agents can drive Studio directly, and
    armature/skin export in the GLB.
-7. **CLI parity**: batch `--out-dir`, `--ext`, `--json` field-for-field parity with Bob.
+7. **CLI parity, remaining**: `inspect`, strict outline validation, and the JSON fields the
+   base has no data for (`warnings`, `log`, `open_at`, `surface_area`, material names).

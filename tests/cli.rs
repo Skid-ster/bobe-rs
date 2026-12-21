@@ -1,5 +1,5 @@
-//! End-to-end CLI tests: the batch (`--out-dir`), the flags shared with Bob's
-//! `cli.rt` and the JSON lines.
+//! End-to-end CLI tests: the batch (`--out-dir`/`--ext`), Bob's JSON fields and
+//! the flags Bob's `cli.rt` has that bobeRS now shares.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -8,6 +8,14 @@ use serde_json::Value;
 
 fn bobers(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_bobers")).args(args).output().unwrap()
+}
+
+fn example(name: &str) -> String {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join(name)
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -56,8 +64,9 @@ fn batch_out_dir_writes_every_script_and_variant() {
     assert!(out.join("cube.glb").exists());
     let lines = json_lines(&result);
     assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["ok"], true);
     assert_eq!(lines[0]["script"], mug);
-    assert!(lines[0]["parts"].is_array(), "{:?}", lines[0]);
+    assert!(lines[0]["parts"].is_object(), "{:?}", lines[0]);
     assert_eq!(lines[1]["script"], cube);
 
     // --out-dir alone defaults the extension to glb.
@@ -159,7 +168,53 @@ fn a_failing_batch_run_does_not_stop_the_rest() {
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!(lines[0]["ok"], false);
     assert!(lines[0]["error"].as_str().is_some_and(|e| !e.is_empty()));
-    assert!(lines[1]["parts"].is_array(), "{:?}", lines[1]);
+    assert_eq!(lines[1]["ok"], true);
+}
+
+#[test]
+fn json_has_bobs_part_fields() {
+    let base = example("base.pipe");
+    let result = bobers(&["eval", &base, "--json"]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let lines = json_lines(&result);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let value = &lines[0];
+    assert_eq!(value["ok"], true);
+    assert!(value["elapsed_ms"].is_number());
+    let parts = value["parts"].as_object().unwrap();
+    assert!(parts.contains_key("saucer"), "{parts:?}");
+    assert!(parts.contains_key("mug"), "{parts:?}");
+
+    let saucer = &parts["saucer"];
+    assert!(saucer["faces"].is_u64());
+    assert_eq!(saucer["watertight"], true);
+    assert!(saucer["volume"].is_number());
+    assert_eq!(saucer["bbox_min"].as_array().unwrap().len(), 3);
+    assert_eq!(saucer["bbox_max"].as_array().unwrap().len(), 3);
+    // Compact JSON leaves out what is plain: one component, genus 0, clean edges, verts.
+    assert!(saucer.get("components").is_none(), "{saucer:?}");
+    assert!(saucer.get("genus").is_none(), "{saucer:?}");
+    assert!(saucer.get("verts").is_none(), "{saucer:?}");
+    assert!(saucer.get("boundary_edges").is_none(), "{saucer:?}");
+    // The mug is four shells, so that field is kept.
+    assert_eq!(parts["mug"]["components"], 4);
+    // bobeRS's own fields: a material object and the scene unit.
+    assert!(saucer["material"]["color"].is_array());
+    assert_eq!(value["units"], "m");
+
+    // --full keeps every field, exact.
+    let full = bobers(&["eval", &base, "--full"]);
+    assert!(full.status.success(), "{}", String::from_utf8_lossy(&full.stderr));
+    let value = &json_lines(&full)[0];
+    assert!(value["eval_ms"].is_number(), "{value}");
+    assert!(value["elapsed_ms"].is_f64(), "{value}");
+    let saucer = &value["parts"]["saucer"];
+    assert_eq!(saucer["verts"], 130);
+    assert_eq!(saucer["tris"], saucer["faces"]);
+    assert_eq!(saucer["components"], 1);
+    assert_eq!(saucer["genus"], 0);
+    assert!(saucer["boundary_edges"].is_u64());
+    assert!(saucer["non_manifold_edges"].is_u64());
 }
 
 #[test]
