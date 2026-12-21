@@ -274,12 +274,13 @@ cargo run -- spec
 that requires a picture output. `--json` prints one JSON line per run in Bob's shape:
 `{"script":..., "ok":true, "elapsed_ms":..., "parts": {"mug": {...}}, ...}`, where each part has
 Bob's fields - `faces`, `watertight`, `volume`, `bbox_min`, `bbox_max`, `components` (when not
-one), `genus` (when not 0), `boundary_edges`/`non_manifold_edges` (when not watertight) -
+one), `genus` (when not 0), `boundary_edges`/`non_manifold_edges`/`open_at` (when not
+watertight) -
 plus `verts`, `tris` and `surface_area` (full only, as in Bob), and the `lights`, `warnings`,
 `written` and `render` summaries when
 there is something to report. `--full` implies `--json` and keeps every field, with exact
 numbers and `eval_ms`. bobeRS adds `script`, `set`, `units` and a `material` object;
-it has no `open_at` or material-name data (see Known limits). `--quiet`/`-q` silences a run (files are still written; as in Bob it also silences
+it has no material-name data in its JSON (see Known limits). `--quiet`/`-q` silences a run (files are still written; as in Bob it also silences
 `--json`).
 `--out-dir DIR` is Bob's batch: every script (and every `--variant` of it) runs and writes
 `DIR/<stem>.<ext>` (`DIR/<stem>_<k>.<ext>` for variant k), with one JSON line per run;
@@ -359,14 +360,14 @@ child of its group node.
 ## Test output
 
 ```
-running 282 tests
+running 283 tests
 ...
-test result: ok. 282 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out
+test result: ok. 283 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out
 
 Running unittests src\main.rs
-running 8 tests
+running 9 tests
 .....
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
 Running tests\cli.rs
 running 11 tests
@@ -1023,7 +1024,7 @@ The project itself is MIT licensed.
 - CLI parity is partial. A `--variant` with `--out` keeps bobeRS's numbered
   outputs instead of Bob's batch error, and `inspect` reads OBJ and STL only
   (no GLB/3MF/STEP).
-  The JSON has no `open_at` (where a leak is) or material
+  The JSON has no material
   name (`material` is a bobeRS object of colour/metallic/roughness), and its numbers are
   full-precision serde_json while Bob's compact form rounds to 4 significant digits
   (`--full` is exact in both).
@@ -1037,4 +1038,4 @@ The project itself is MIT licensed.
 3. **Animation, deeper**: IK, physics, smooth skin weights, and an MCP server so agents can
    drive Studio directly.
 4. **CLI parity, remaining**: the JSON fields the
-   base has no data for (`open_at`, material names).
+   base has no data for (material names).

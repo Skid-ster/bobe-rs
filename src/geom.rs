@@ -199,15 +199,24 @@ impl Geometry {
 
         let mut boundary_edges = 0;
         let mut non_manifold_edges = 0;
-        for (forward, backward) in edges.values() {
+        // The first open or non-manifold edge (by welded vertex ids), for where a leak is.
+        let mut open_edge: Option<(u32, u32)> = None;
+        for (&(u, v), &(forward, backward)) in &edges {
             let total = forward + backward;
+            let bad = total == 1 || !(forward == 1 && backward == 1);
+            if bad && open_edge.is_none_or(|(a, b)| (u, v) < (a, b)) {
+                open_edge = Some((u, v));
+            }
             if total == 1 {
                 boundary_edges += 1;
-            } else if !(*forward == 1 && *backward == 1) {
+            } else if !(forward == 1 && backward == 1) {
                 // More than two faces, or two faces running the same way.
                 non_manifold_edges += 1;
             }
         }
+        let open_at = open_edge.map(|(u, v)| {
+            (welded_positions[u as usize] + welded_positions[v as usize]) * 0.5
+        });
 
         let mut roots = std::collections::HashSet::new();
         for (vertex, is_used) in used.iter().enumerate() {
@@ -249,6 +258,7 @@ impl Geometry {
             surface_area,
             bbox_min,
             bbox_max,
+            open_at,
             genus,
         }
     }
@@ -270,6 +280,8 @@ pub struct Stats {
     pub surface_area: f64,
     pub bbox_min: Vec3,
     pub bbox_max: Vec3,
+    /// The middle of the first open or non-manifold edge, to say where a leak is.
+    pub open_at: Option<Vec3>,
     /// Euler-characteristic genus when watertight and a single shell.
     pub genus: Option<i64>,
 }
@@ -1722,8 +1734,7 @@ mod tests {
     }
 
     #[test]
-    fn terrain_is_a_watertight_heightfield() {
-        let g = terrain_mesh(10.0, 6.0, 1.0, 32, 0.0, 6, 0.0, 0.1, 0.0, Vec3::ZERO);
+    fn terrain_is_a_watertight_heightfield() {        let g = terrain_mesh(10.0, 6.0, 1.0, 32, 0.0, 6, 0.0, 0.1, 0.0, Vec3::ZERO);
         let s = g.stats();
         assert!(s.watertight(), "{s:?}");
         assert_eq!(s.shells, 1);
@@ -1753,6 +1764,22 @@ mod tests {
         let basin = terrain_mesh(10.0, 6.0, 1.0, 32, 0.0, 6, 0.0, 0.1, 0.0, Vec3::new(0.0, 0.0, 2.0));
         assert!(centre_z(&basin) < 0.0, "{}", centre_z(&basin));
         assert!(basin.stats().watertight());
+    }
+
+    #[test]
+    fn stats_point_at_where_a_mesh_is_open() {
+        // A single triangle: three boundary edges, so it is open, and the leak
+        // location is the middle of its first edge.
+        let g = Geometry {
+            positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            normals: vec![Vec3::Z; 3],
+            indices: vec![0, 1, 2],
+        };
+        let s = g.stats();
+        assert!(!s.watertight());
+        assert_eq!(s.open_at, Some(Vec3::new(0.5, 0.0, 0.0)));
+        // A closed box has none.
+        assert_eq!(box_mesh(1.0, 1.0, 1.0, None).stats().open_at, None);
     }
 
     #[test]

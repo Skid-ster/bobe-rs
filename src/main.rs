@@ -1006,6 +1006,11 @@ fn part_json(part: &Part, full: bool) -> serde_json::Value {
         map.insert("boundary_edges".into(), stats.boundary_edges.into());
         map.insert("non_manifold_edges".into(), stats.non_manifold_edges.into());
     }
+    if !stats.watertight() {
+        if let Some(open_at) = stats.open_at {
+            map.insert("open_at".into(), serde_json::json!([open_at.x, open_at.y, open_at.z]));
+        }
+    }
     serde_json::Value::Object(map)
 }
 
@@ -1175,6 +1180,29 @@ mod tests {
         assert!(part_json(&part, false).get("surface_area").is_none());
         let full = part_json(&part, true);
         assert!((full["surface_area"].as_f64().unwrap() - 6.0).abs() < 1e-6, "{full}");
+    }
+
+    #[test]
+    fn open_meshes_report_where_they_leak() {
+        let part = Part {
+            name: Some("triangle".into()),
+            geometry: bobe_rs::geom::Geometry {
+                positions: vec![glam::Vec3::ZERO, glam::Vec3::X, glam::Vec3::Y],
+                normals: vec![glam::Vec3::Z; 3],
+                indices: vec![0, 1, 2],
+            },
+            material: Material::default(),
+            group: None,
+            shared: None,
+        };
+        let json = part_json(&part, false);
+        assert_eq!(json["watertight"], false);
+        let at: Vec<f32> =
+            json["open_at"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap() as f32).collect();
+        assert_eq!(at, [0.5, 0.0, 0.0]);
+        // A closed part has no leak location.
+        let box_part = Part { geometry: bobe_rs::geom::box_mesh(1.0, 1.0, 1.0, None), ..part };
+        assert!(part_json(&box_part, false).get("open_at").is_none());
     }
 
     #[test]
