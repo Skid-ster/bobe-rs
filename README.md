@@ -170,7 +170,7 @@ scene       light("point"|"area"|"sun", at=, look=|dir=, color=, power=, size=, 
             sun(dir, strength=3, color=, angle=)   camera(at, look, fov=40,
                   aperture=, focus=)
             world(top=, horizon=, bottom=, color=, strength=, sun=, sun_strength=,
-                  hdri=,
+                  hdri=, physical=,
                   sun_color=, sky=, ground=)
             ground(color=, roughness=, metallic=)
             render(size=(w,h), spp=64, bounces=4, clamp=10, exposure=, seed=,
@@ -928,7 +928,9 @@ The project itself is MIT licensed.
   no transparent RGBA output, and no spot lights (a spot is a point light). Direct
   light comes from next-event estimation, MIS-weighted against BSDF sampling for analytic
   lights and emissive triangles (the sun stays a delta, NEE-only); the sky is a three-band
-  gradient, not Bob's physical sky model (`physical=` is accepted and ignored); `view=` and
+  gradient, or Bob's physical clear-sky model with `world(physical=haze)` (the haze is the Mie
+  turbidity, and as in Bob it turns the sun on at strength 3; `fog=` and `glow=` are accepted
+  and ignored); `view=` and
   `studio=` are accepted and ignored. Point lights
   are sampled as spheres of their `radius=`, area lights as rectangles. ACES and none are the
   tone curves: agx/filmic/standard fall back to ACES. Renders are deterministic per seed
@@ -1002,7 +1004,7 @@ The project itself is MIT licensed.
 1. **Materials**: true coat/sheen BRDFs, roughness and bump maps,
    per-part material warnings on `add`, and sRGB tuple/hex parity everywhere.
 2. **Renderer depth**: solid-angle light sampling, contribution-aware light selection,
-   spot lights, transparent RGBA output, and Bob's physical sky.
+   spot lights, transparent RGBA output, and `view=`/`studio=`/`round=`.
 3. **Animation, deeper**: IK, physics, smooth skin weights, and an MCP server so agents can
    drive Studio directly.
 4. **CLI parity, remaining**: `inspect`, strict outline validation, and the JSON fields the

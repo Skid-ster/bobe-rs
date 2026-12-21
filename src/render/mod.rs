@@ -152,6 +152,9 @@ pub struct World {
     pub sun_size: f32,
     /// An equirectangular HDRI (a `.hdr` path): it replaces the gradient sky.
     pub hdri: Option<String>,
+    /// Haze (Mie turbidity) of Bob's physical sky: > 0 switches the sky from
+    /// the three-band gradient to the clear-sky scattering model.
+    pub physical: f32,
 }
 
 impl Default for World {
@@ -166,6 +169,7 @@ impl Default for World {
             sun_strength: 0.0,
             sun_size: 2.0,
             hdri: None,
+            physical: 0.0,
         }
     }
 }
@@ -918,10 +922,8 @@ struct Prepared {
     emitters: Vec<Emitter>,
     /// The combined selection weight: analytic lights + emitters + sky.
     select_total: f32,
-    sky_top: Vec3,
-    sky_horizon: Vec3,
-    sky_bottom: Vec3,
-    sky_strength: f32,
+    /// The sky the scene sees (gradient or physical) with its sampling table.
+    sky: SkyModel,
     /// The sky's selection weight (`4π * ∫ luminance dω`), 0 when it is black.
     sky_weight: f32,
     /// Luminance per `z` bin (the bin centres) and its cumulative sum: the
@@ -958,11 +960,84 @@ fn sky_color(top: Vec3, horizon: Vec3, bottom: Vec3, dir: Vec3) -> Vec3 {
     }
 }
 
+/// `smoothstep` of `x` over `[a, b]` (Bob's `smooth_step`).
+fn smooth_range(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Optical transmittance toward elevation cosine `z`: Rayleigh and Mie
+/// extinction (the Mie scaled by `k`, for light that scattered high up) and
+/// ozone, over a Kasten-Young air mass. Bob's `sky_tr`.
+fn sky_transmittance(haze: f32, z: f32, k: f32) -> Vec3 {
+    let z = z.max(0.0) * 800.0;
+    let air_mass = (z * z + 1601.0).sqrt() - z;
+    let rayleigh = Vec3::new(0.046, 0.108, 0.265);
+    let mie = Vec3::splat(0.023 * haze);
+    let ozone = Vec3::new(0.03, 0.035, 0.002);
+    let optical = (rayleigh + mie) * k + ozone;
+    let depth = optical * -air_mass;
+    Vec3::new(depth.x.exp(), depth.y.exp(), depth.z.exp())
+}
+
+/// The analytic sky: Bob's three-band gradient, or his physical clear-sky
+/// model when `physical` (the haze / Mie turbidity) is above zero.
+#[derive(Clone, Copy)]
+struct SkyModel {
+    top: Vec3,
+    horizon: Vec3,
+    bottom: Vec3,
+    strength: f32,
+    physical: f32,
+    sun_dir: Vec3,
+    sun_strength: f32,
+}
+
+impl SkyModel {
+    fn gradient(&self, dir: Vec3) -> Vec3 {
+        sky_color(self.top, self.horizon, self.bottom, dir) * self.strength
+    }
+
+    /// The sky along `dir`: the gradient, or single scattering (Rayleigh plus
+    /// a Henyey-Greenstein Mie phase) lit by the sun as seen through the air,
+    /// fading as the sun sinks into the Earth's shadow. The physical model
+    /// blends into the ground band below the horizon.
+    fn radiance(&self, dir: Vec3) -> Vec3 {
+        if self.physical <= 0.0 {
+            return self.gradient(dir);
+        }
+        let d = dir.normalize_or_zero();
+        let haze = self.physical;
+        let sun = self.sun_dir;
+        let cg = d.dot(sun).clamp(-1.0, 1.0);
+        let mie = 0.021 * haze;
+        let hg = 1.5776 - 1.52 * cg;
+        let pm = mie * 0.0337 / (hg * hg.sqrt()).max(1e-6);
+        let rayleigh = Vec3::new(0.046, 0.108, 0.265);
+        let scatter = rayleigh * (0.0597 * (1.0 + cg * cg)) + Vec3::splat(pm);
+        let extinction = rayleigh + Vec3::splat(mie * 1.1);
+        let view = sky_transmittance(haze, d.z, 1.0);
+        // Light scattered higher up crossed less air; a second, short path
+        // stands in for multiple scattering, which keeps the sky blue as the
+        // sun sets.
+        let k = 1.0 - d.z.clamp(0.0, 1.0);
+        let sun_air = sky_transmittance(haze, sun.z, k * k * k * k)
+            + sky_transmittance(haze, sun.z, 0.15) * 0.2;
+        let ratio =
+            Vec3::new(scatter.x / extinction.x, scatter.y / extinction.y, scatter.z / extinction.z);
+        let lit = ratio
+            * (Vec3::ONE - view)
+            * sun_air
+            * (4.0 * self.sun_strength * self.strength * smooth_range(-0.12, 0.0, sun.z));
+        lit.lerp(self.bottom * luminance(lit), (-d.z).max(0.0).sqrt())
+    }
+}
+
 impl Prepared {
     fn sky(&self, dir: Vec3) -> Vec3 {
         match &self.env {
-            Some(map) => map.sample(dir) * self.sky_strength,
-            None => sky_color(self.sky_top, self.sky_horizon, self.sky_bottom, dir) * self.sky_strength,
+            Some(map) => map.sample(dir) * self.sky.strength,
+            None => self.sky.radiance(dir),
         }
     }
 
@@ -1616,17 +1691,35 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         }
     }
 
+    // The sky the scene sees: the gradient, or Bob's physical model.
+    let sky = SkyModel {
+        top: sampling::srgb_to_linear(scene.world.top),
+        horizon: sampling::srgb_to_linear(scene.world.horizon),
+        bottom: sampling::srgb_to_linear(scene.world.bottom),
+        strength: scene.world.strength.max(0.0),
+        physical: scene.world.physical.max(0.0),
+        sun_dir: scene.world.sun_dir.normalize_or(Vec3::Z),
+        sun_strength: scene.world.sun_strength.max(0.0),
+    };
+
     // Lights: the script's, plus the world sun when it is on. A scene with
     // neither gets a default sun so an unlit script still renders.
     let mut lights: Vec<PreparedLight> = scene.lights.iter().map(prepare_light).collect();
     if scene.world.sun_strength > 0.0 {
-        lights.push(prepare_light(&Light {
+        let mut sun = prepare_light(&Light {
             kind: LightKind::Sun,
             dir: scene.world.sun_dir.normalize_or(Vec3::Z),
             color: scene.world.sun_color,
             power: scene.world.sun_strength,
             ..Light::default()
-        }));
+        });
+        if sky.physical > 0.0 {
+            // A physical sky reddens its sun through the same air the sky
+            // scatters in, and it sets below the horizon.
+            sun.color *= sky_transmittance(sky.physical, sky.sun_dir.z, 1.0)
+                * smooth_range(-0.03, 0.01, sky.sun_dir.z);
+        }
+        lights.push(sun);
     }
     if lights.is_empty() {
         lights.push(prepare_light(&Light {
@@ -1677,17 +1770,24 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
 
     // The sky as a light: a 64-bin luminance table over z (uniform azimuth),
     // so NEE can aim at it and MIS can weight the misses.
-    let sky_top = sampling::srgb_to_linear(scene.world.top);
-    let sky_horizon = sampling::srgb_to_linear(scene.world.horizon);
-    let sky_bottom = sampling::srgb_to_linear(scene.world.bottom);
-    let sky_strength = scene.world.strength.max(0.0);
     let dz = 2.0 / SKY_BINS as f32;
     let mut sky_l = [0.0f32; SKY_BINS];
     for (bin, value) in sky_l.iter_mut().enumerate() {
         let z = -1.0 + (bin as f32 + 0.5) * dz;
-        *value = luminance(
-            sky_color(sky_top, sky_horizon, sky_bottom, Vec3::new(0.0, 0.0, z)) * sky_strength,
-        );
+        if sky.physical > 0.0 {
+            // The physical sky depends on the azimuth from the sun: average a
+            // few directions per band so the 1D table still guides NEE.
+            const AZIMUTHS: usize = 8;
+            let r = (1.0 - z * z).max(0.0).sqrt();
+            let mut sum = 0.0;
+            for a in 0..AZIMUTHS {
+                let phi = a as f32 / AZIMUTHS as f32 * TAU;
+                sum += luminance(sky.radiance(Vec3::new(r * phi.cos(), r * phi.sin(), z)));
+            }
+            *value = sum / AZIMUTHS as f32;
+        } else {
+            *value = luminance(sky.gradient(Vec3::new(0.0, 0.0, z)));
+        }
     }
     let sky_l_total: f32 = sky_l.iter().sum();
     let mut sky_cdf = [0.0f32; SKY_BINS];
@@ -1720,10 +1820,7 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         light_total: total,
         emitters,
         select_total: total + emitter_total + sky_weight,
-        sky_top,
-        sky_horizon,
-        sky_bottom,
-        sky_strength,
+        sky,
         sky_weight,
         sky_l,
         sky_l_total,
@@ -1961,6 +2058,66 @@ mod tests {
         scene.settings.threads = 2;
         let two = render_scene(&scene, &mesh);
         assert_eq!(one.pixels, two.pixels);
+    }
+
+    #[test]
+    fn the_physical_sky_scatters_blue_and_reddens_at_sunset() {
+        let day = SkyModel {
+            top: Vec3::ZERO,
+            horizon: Vec3::ZERO,
+            bottom: Vec3::ZERO,
+            strength: 1.0,
+            physical: 2.0,
+            sun_dir: Vec3::new(0.4, -0.5, 0.75).normalize(),
+            sun_strength: 3.0,
+        };
+        // A clear midday zenith is blue, not red.
+        let zenith = day.radiance(Vec3::Z);
+        assert!(zenith.z > zenith.x * 1.5, "a clear sky is blue: {zenith:?}");
+        // At the sun's elevation the glow toward it beats the opposite azimuth.
+        let elevation = day.sun_dir.z;
+        let r = (1.0 - elevation * elevation).max(0.0).sqrt();
+        let az = day.sun_dir.truncate().normalize_or(glam::Vec2::X);
+        let toward = day.radiance(Vec3::new(az.x * r, az.y * r, elevation));
+        let away = day.radiance(Vec3::new(-az.x * r, -az.y * r, elevation));
+        assert!(luminance(toward) > luminance(away), "{toward:?} vs {away:?}");
+        // Near sunset the horizon toward the sun is warm (red over blue).
+        let sunset = SkyModel { sun_dir: Vec3::new(1.0, 0.0, 0.02).normalize(), ..day };
+        let horizon = sunset.radiance(Vec3::new(1.0, 0.0, 0.05).normalize());
+        assert!(horizon.x > horizon.z, "a sunset horizon is warm: {horizon:?}");
+        // Thick air at the horizon removes more light, and more blue, than
+        // the thin air overhead.
+        let low = sky_transmittance(2.0, 0.0, 1.0);
+        let high = sky_transmittance(2.0, 1.0, 1.0);
+        assert!(low.max_element() < high.max_element(), "{low:?} {high:?}");
+        assert!(low.z / low.x < high.z / high.x, "blue is scattered out first");
+        // physical = 0 is the plain gradient.
+        let gradient = SkyModel { physical: 0.0, ..day };
+        let dir = Vec3::new(0.3, 0.2, 0.9).normalize();
+        assert_eq!(gradient.radiance(dir), gradient.gradient(dir));
+    }
+
+    #[test]
+    fn a_physical_sky_renders_blue_above_the_horizon() {
+        let mut scene = Scene::default();
+        scene.settings.width = 8;
+        scene.settings.height = 6;
+        scene.settings.spp = 1;
+        scene.settings.ground = false;
+        scene.world.physical = 2.0;
+        scene.world.sun_dir = Vec3::new(0.2, -0.3, 0.8).normalize();
+        scene.world.sun_strength = 3.0;
+        // Looking along +Y with +Z up: the top row of the frame sees the sky.
+        scene.camera = Camera {
+            eye: Vec3::new(0.0, 0.0, 1.0),
+            look: Vec3::new(0.0, 1.0, 1.0),
+            fov: 90.0,
+            ..Camera::default()
+        };
+        let image = render_scene(&scene, &[]);
+        let top = image.pixels[0];
+        assert!(luminance(top) > 1e-4, "the physical sky is black: {top:?}");
+        assert!(top.z > top.x, "a clear daytime sky is blue: {top:?}");
     }
 
     #[test]
@@ -2495,6 +2652,46 @@ mod tests {
         }
     }
 
+    /// A physical-sky measurement: the haze model at 64 spp against a
+    /// 1024-spp reference, so the scattering sky is shown to converge.
+    ///
+    /// `cargo test --release --lib physical_sky_measurement -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement: renders a 1024-spp reference; run in release with --ignored --nocapture"]
+    fn physical_sky_measurement() {
+        // The same scene with the gradient and the physical sky, each at
+        // 64 spp against its own 512-spp reference: the physical model must
+        // not add noise of its own.
+        for physical in [0.0f32, 3.0] {
+            let mut scene = measurement_scene();
+            scene.settings.denoise = false;
+            scene.world.physical = physical;
+            scene.world.sun_dir = Vec3::new(0.4, -0.5, 0.35).normalize();
+            scene.world.sun_strength = 3.0;
+            let sphere = geom::sphere_mesh_rings(0.5, 32, 24);
+            let plane = geom::box_mesh(6.0, 6.0, 0.05, Some(-0.05));
+            let meshes = [
+                MeshSource {
+                    geometry: &sphere,
+                    surface: Surface { color: [0.9, 0.2, 0.2], roughness: 0.4, ..Surface::default() },
+                },
+                MeshSource {
+                    geometry: &plane,
+                    surface: Surface { color: [0.7, 0.7, 0.72], roughness: 0.8, ..Surface::default() },
+                },
+            ];
+            let (width, height) = (scene.settings.width, scene.settings.height);
+            let mut reference_scene = scene.clone();
+            reference_scene.settings.spp = 512;
+            reference_scene.settings.seed = 999;
+            let reference = displayed(&render_scene(&reference_scene, &meshes), 0.0, Tonemap::Aces);
+            let test = displayed(&render_scene(&scene, &meshes), 0.0, Tonemap::Aces);
+            let (db, rms) = (psnr(&test, &reference), flat_rms(&test, &reference, width, height));
+            println!("sky physical={physical}: 64 spp {db:.2} dB, flat RMS {rms:.4}");
+            assert!(db > 22.0, "the sky should converge, got {db:.2} dB");
+        }
+    }
+
     // ------------------------------------------------- sampling / MIS proof
 
     /// A point under one area light: both MIS strategies together must
@@ -2843,6 +3040,13 @@ mod tests {
     /// MIS share). Catches a wrong table density or a missing weight.
     #[test]
     fn sky_mis_strategies_agree_with_a_brute_force_sky() {
+        // Both the gradient and Bob's physical sky keep NEE and BSDF MIS consistent.
+        for physical in [0.0f32, 2.0] {
+            check_sky_mis(physical);
+        }
+    }
+
+    fn check_sky_mis(physical: f32) {
         let mut scene = Scene::default();
         scene.settings.ground = false;
         scene.settings.clamp = 0.0;
@@ -2850,9 +3054,20 @@ mod tests {
         scene.world.horizon = [0.8, 0.82, 0.86];
         scene.world.bottom = [0.2, 0.18, 0.16];
         scene.world.strength = 0.9;
+        scene.world.physical = physical;
+        if physical > 0.0 {
+            // A physical sky needs its sun up, which is what lights it.
+            scene.world.sun_dir = Vec3::new(0.4, -0.5, 0.75).normalize();
+            scene.world.sun_strength = 3.0;
+        }
         // A zero-power light keeps the default sun out of the scene.
         scene.lights.push(Light { kind: LightKind::Point, power: 0.0, ..Light::default() });
-        let prepared = prepare_scene(&scene, &[]);
+        let mut prepared = prepare_scene(&scene, &[]);
+        // The sun light is a separate MIS pair; drop it so the sky is the only
+        // NEE strategy under test (the sky keeps its sun).
+        prepared.lights.clear();
+        prepared.light_total = 0.0;
+        prepared.select_total = prepared.sky_weight;
         let select = prepared.sky_weight / prepared.select_total;
         assert!((select - 1.0).abs() < 1e-6, "the sky is the only light: {select}");
 

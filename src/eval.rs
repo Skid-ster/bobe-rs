@@ -1473,8 +1473,15 @@ impl Evaluator {
                         }
                         None => {}
                     }
-                    // physical=, fog= and glow= are accepted but not
-                    // implemented.
+                    // physical=, fog= and glow=: physical is the sky model;
+                    // fog and glow have no bobeRS renderer yet.
+                    if let Some(physical) = args.opt_num(99, "physical", span)? {
+                        world.physical = physical.max(0.0) as f32;
+                        // As in Bob: a physical sky needs its sun on.
+                        if world.physical > 0.0 && world.sun_strength == 0.0 {
+                            world.sun_strength = 3.0;
+                        }
+                    }
                 }
                 // Extensions: world(sky=colour|false) and world(ground=...).
                 match args.get(99, "sky") {
@@ -4493,6 +4500,21 @@ mod tests {
         // A word outside the selector list is still an undefined variable.
         let err = eval_src("m = cyl(0.5, 1, axis=q)").unwrap_err();
         assert!(err.to_string().contains("undefined variable `q`"), "{err}");
+    }
+
+    #[test]
+    fn physical_sky_sets_the_haze_and_turns_the_sun_on() {
+        let out = eval_src("world(physical=4)").unwrap();
+        assert_eq!(out.scene.world.physical, 4.0);
+        // As in Bob: a physical sky with no sun strength gets sun 3.
+        assert_eq!(out.scene.world.sun_strength, 3.0);
+        // An explicit sun strength wins.
+        let out = eval_src("world(physical=4, sun_strength=1)").unwrap();
+        assert_eq!(out.scene.world.sun_strength, 1.0);
+        // Without physical= (or 0) nothing changes.
+        let out = eval_src("world(strength=2)").unwrap();
+        assert_eq!(out.scene.world.physical, 0.0);
+        assert_eq!(out.scene.world.sun_strength, 0.0);
     }
 
     #[test]
