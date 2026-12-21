@@ -1,0 +1,4208 @@
+//! Evaluate a parsed Bob program into parts (meshes with materials).
+//!
+//! The evaluator follows Bob's runtime model where the language touches it:
+//! a scope stack (function parameters shadow outer names), user `def`
+//! functions resolved before builtins, short-circuiting `and`/`or` that return
+//! an operand, operator overloading for numbers, strings, lists and meshes, and
+//! the two recursion guards (call depth 200, evaluation depth 1000).
+
+use std::collections::HashMap;
+use std::fmt;
+
+use glam::{Mat4, Quat, Vec3};
+
+use crate::anim::{self, Clip, Easing, EasingDirection, EasingStyle, Rig};
+use crate::ast::{Arg, BinOp, Call, CompClause, Expr, Param, Program, Stmt, UnOp};
+use crate::boolean::{self, BoolOp};
+use crate::geom::{self, Geometry};
+use crate::lexer::{Span, fmt_num};
+use crate::ops;
+use crate::render;
+
+/// A simple surface material. Colour is sRGB, 0..1, as Bob and CSS use it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Material {
+    pub color: [f32; 3],
+    pub metallic: f32,
+    pub roughness: f32,
+    /// Emissive colour (sRGB) and strength: added to the radiance when a
+    /// render ray hits the surface.
+    pub emissive: [f32; 3],
+    pub emission: f32,
+}
+
+impl Default for Material {
+    fn default() -> Self {
+        Self {
+            color: [0.8, 0.8, 0.8],
+            metallic: 0.0,
+            roughness: 0.5,
+            emissive: [0.0, 0.0, 0.0],
+            emission: 0.0,
+        }
+    }
+}
+
+/// A mesh plus the material it was built with.
+#[derive(Clone, Debug)]
+pub struct MeshValue {
+    pub geometry: Geometry,
+    pub material: Material,
+    /// Bob's `Mesh.smooth`: `None` when nothing set it, a positive angle to
+    /// smooth at, `Some(0.0)` for flat shading.
+    pub smooth: Option<f64>,
+}
+
+impl MeshValue {
+    fn new(geometry: Geometry, material: Material) -> Self {
+        Self { geometry, material, smooth: None }
+    }
+
+    /// Apply smooth (`angle > 0`) or flat shading to the geometry.
+    fn shade(&mut self, angle: f64) {
+        if angle > 0.0 {
+            self.geometry.smooth_normals(angle);
+        } else {
+            self.geometry.flat_normals();
+        }
+        self.smooth = Some(angle);
+    }
+
+    /// The global `smooth()`/`flat()` default applies only to parts that did
+    /// not choose their own shading, as in Bob.
+    fn apply_default_shading(&mut self, default: Option<f64>) {
+        if let Some(angle) = default.filter(|_| self.smooth.is_none()) {
+            self.shade(angle);
+        }
+    }
+}
+
+/// One top-level part: what `eval` reports and exporters write.
+#[derive(Clone, Debug)]
+pub struct Part {
+    pub name: Option<String>,
+    pub geometry: Geometry,
+    pub material: Material,
+    /// The group path from `group("a/b", ...)`, if the part was tagged.
+    pub group: Option<String>,
+    /// An `inst` copy's link to the mesh it shares.
+    pub shared: Option<SharedMesh>,
+}
+
+/// An `inst` copy's link to its source mesh: copies with the same `id` share
+/// one glTF mesh, each placed by its own transform.
+#[derive(Clone, Debug)]
+pub struct SharedMesh {
+    pub id: u64,
+    /// This copy's world transform (the exporter takes the ratio to the first).
+    pub transform: Mat4,
+}
+
+impl Part {
+    pub fn display_name(&self, index: usize) -> String {
+        self.name.clone().unwrap_or_else(|| format!("part{index}"))
+    }
+}
+
+/// A runtime value. Bob has numbers, strings, lists, meshes, bare words and
+/// none; bobeRS keeps booleans and tuples as their own values.
+#[derive(Clone, Debug)]
+pub enum Value {
+    Num(f64),
+    Str(String),
+    Bool(bool),
+    /// A bare word such as `x` or `top_rim`: Bob's `Sym` selector.
+    Sym(String),
+    List(Vec<Value>),
+    Tuple(Vec<Value>),
+    Mesh(MeshValue),
+    /// A character rig made by `rig("r6")` / `rig("r15")`.
+    Rig(Rig),
+    None,
+}
+
+impl Value {
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Value::Num(_) => "number",
+            Value::Str(_) => "string",
+            Value::Bool(_) => "boolean",
+            Value::Sym(_) => "word",
+            Value::List(_) => "list",
+            Value::Tuple(_) => "tuple",
+            Value::Mesh(_) => "mesh",
+            Value::Rig(_) => "rig",
+            Value::None => "none",
+        }
+    }
+}
+
+/// Bob's truthiness: 0, "", empty lists and none are false.
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Num(n) => *n != 0.0,
+        Value::Str(s) | Value::Sym(s) => !s.is_empty(),
+        Value::Bool(b) => *b,
+        Value::List(items) | Value::Tuple(items) => !items.is_empty(),
+        Value::Mesh(_) => true,
+        Value::Rig(_) => true,
+        Value::None => false,
+    }
+}
+
+/// Numbers, with booleans counting as 1 and 0 (as Bob's true/false do).
+fn as_num(value: &Value) -> Option<f64> {
+    match value {
+        Value::Num(n) => Some(*n),
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        _ => None,
+    }
+}
+
+/// How a value prints inside a string, as Bob's `show` does.
+pub fn show(value: &Value) -> String {
+    match value {
+        Value::Num(n) => fmt_num(*n),
+        Value::Str(s) | Value::Sym(s) => s.clone(),
+        Value::Bool(b) => if *b { "1".into() } else { "0".into() },
+        Value::None => "none".into(),
+        Value::Mesh(mesh) => format!(
+            "<mesh V={} F={}>",
+            mesh.geometry.vertex_count(),
+            mesh.geometry.triangle_count()
+        ),
+        Value::List(items) => {
+            let inner: Vec<String> = items.iter().map(show).collect();
+            format!("[{}]", inner.join(", "))
+        }
+        Value::Tuple(items) => {
+            let inner: Vec<String> = items.iter().map(show).collect();
+            format!("({})", inner.join(", "))
+        }
+        Value::Rig(rig) => format!("<rig {} joints={}>", rig.name, rig.joints.len()),
+    }
+}
+
+/// Whether part `p` is `w` or one of the copies `w_0`, `w_1`, ... that `inst`
+/// makes (Bob's `named`).
+fn named(p: &str, w: &str) -> bool {
+    let Some(rest) = p.strip_prefix(w) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    rest.strip_prefix('_')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Roblox's `AnimationPriority` names, lowest first.
+const ANIM_PRIORITIES: &[&str] =
+    &["Core", "Idle", "Movement", "Action", "Action2", "Action3", "Action4"];
+
+/// `t * fps` without float noise at exact frames (frame 29 at 30 fps is 29).
+fn snap(value: f64) -> f64 {
+    let rounded = value.round();
+    if (value - rounded).abs() < 1e-9 { rounded } else { value }
+}
+
+/// The easing of a `pose(...)`: `style=` + `dir=`, or one `easing="QuadInOut"`.
+fn easing_args(args: &CallArgs, span: Span) -> Result<Easing, EvalError> {
+    let mut easing = Easing::LINEAR;
+    if let Some(style) = args.word(99, "style") {
+        easing.style = EasingStyle::parse(&style).ok_or_else(|| {
+            EvalError::new(
+                format!(
+                    "pose: unknown easing style `{style}`{}",
+                    closest(&style, anim::EASING_STYLES)
+                ),
+                span,
+            )
+        })?;
+    }
+    if let Some(direction) = args.word(99, "dir").or_else(|| args.word(99, "direction")) {
+        easing.direction = EasingDirection::parse(&direction).ok_or_else(|| {
+            EvalError::new(
+                format!(
+                    "pose: unknown easing direction `{direction}` (In, Out, InOut)"
+                ),
+                span,
+            )
+        })?;
+    }
+    if let Some(combined) = args.word(99, "easing") {
+        easing = parse_easing_name(&combined).ok_or_else(|| {
+            EvalError::new(
+                format!(
+                    "pose: unknown easing `{combined}` (styles: {}; directions In, Out, InOut)",
+                    anim::EASING_STYLES.join(", ")
+                ),
+                span,
+            )
+        })?;
+    }
+    Ok(easing)
+}
+
+/// `"QuadInOut"`, `"quad_in_out"`, `"SineOut"`: a style name with an optional
+/// direction (default In).
+fn parse_easing_name(name: &str) -> Option<Easing> {
+    let key: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    for style in anim::EASING_STYLES {
+        let style_key = style.to_ascii_lowercase();
+        if let Some(rest) = key.strip_prefix(&style_key) {
+            let direction = if rest.is_empty() {
+                EasingDirection::In
+            } else {
+                EasingDirection::parse(rest)?
+            };
+            return Some(Easing { style: EasingStyle::parse(style)?, direction });
+        }
+    }
+    None
+}
+
+/// Levenshtein distance, as Bob's `edits`.
+fn edits(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut diag = row[0];
+        row[0] = i + 1;
+        for j in 0..b.len() {
+            let up = row[j + 1];
+            let d = if x == b[j] { diag } else { diag + 1 };
+            row[j + 1] = d.min(up + 1).min(row[j] + 1);
+            diag = up;
+        }
+    }
+    row[b.len()]
+}
+
+/// Bob's "did you mean" hint: the closest candidate within `len/3 + 1` edits.
+pub fn closest(word: &str, candidates: &[&str]) -> String {
+    let mut best: Option<(&str, usize)> = None;
+    for candidate in candidates {
+        let d = edits(word, candidate);
+        if best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((candidate, d));
+        }
+    }
+    match best {
+        Some((candidate, d)) if d <= word.len() / 3 + 1 => {
+            format!(" (did you mean `{candidate}`?)")
+        }
+        _ => String::new(),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EvalError {
+    pub message: String,
+    pub span: Option<Span>,
+}
+
+impl EvalError {
+    pub fn new(message: impl Into<String>, span: Span) -> Self {
+        Self { message: message.into(), span: Some(span) }
+    }
+}
+
+impl fmt::Display for EvalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.span {
+            Some(span) => write!(f, "{}:{}: {}", span.line, span.col, self.message),
+            None => write!(f, "{}", self.message),
+        }
+    }
+}
+
+impl std::error::Error for EvalError {}
+
+#[derive(Debug)]
+pub struct EvalOutput {
+    /// Every top-level statement that produced a mesh, in source order.
+    pub parts: Vec<Part>,
+    pub vars: HashMap<String, Value>,
+    /// The last unit name `units(...)` set; geometry stays in metres, as in Bob.
+    pub units: String,
+    /// The pivots given to `group(..., pivot=)`, in call order: the GLB group
+    /// nodes take their origins from them.
+    pub group_pivots: Vec<(String, Vec3)>,
+    /// The camera, lights, world and render settings the scene commands set.
+    pub scene: crate::render::Scene,
+    /// The animation clip `pose(...)` recorded, if any keys were made.
+    pub clip: Option<Clip>,
+}
+
+/// A user function made by `def`.
+#[derive(Clone, Debug)]
+struct UserFn {
+    name: String,
+    params: Vec<Param>,
+    body: Expr,
+}
+
+/// Evaluate a whole program.
+///
+/// Bob's guard allows 1000 nested expressions, and a native recursive
+/// evaluator needs more stack than a default thread has to reach it, so the
+/// work runs on a thread with a generous stack: the guard, not the stack,
+/// decides when a script is too deep.
+pub fn eval(program: &Program) -> Result<EvalOutput, EvalError> {
+    eval_at(program, Frame::default())
+}
+
+/// The frame a script runs at during a frame sweep (`render(frames=N)`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Frame {
+    /// Seconds since the clip started; `t`.
+    pub time: Option<f64>,
+    /// Frames per second; `fps` and `frame = t * fps`.
+    pub fps: Option<f64>,
+    /// The total frame count; `frames`.
+    pub frames: Option<usize>,
+}
+
+/// Evaluate a program at one animation frame: `t`, `frame`, `frames` and
+/// `fps` are live while it runs, so a script can be swept over a clip.
+/// `Frame::default()` is a still: `t = 0`, frame 0 of 1 at the scene's fps.
+pub fn eval_at(program: &Program, frame: Frame) -> Result<EvalOutput, EvalError> {
+    const EVAL_STACK: usize = 16 * 1024 * 1024;
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("bobers eval".into())
+            .stack_size(EVAL_STACK)
+            .spawn_scoped(scope, || eval_on_this_thread(program, frame))
+            .expect("spawn the evaluator thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+fn eval_on_this_thread(program: &Program, frame: Frame) -> Result<EvalOutput, EvalError> {
+    let mut evaluator = Evaluator {
+        vars: Vec::new(),
+        funcs: Vec::new(),
+        parts: Vec::new(),
+        default_smooth: None,
+        units: "m".to_string(),
+        group_pivots: Vec::new(),
+        scene: crate::render::Scene::default(),
+        next_share: 0,
+        depth: 0,
+        eval_depth: 0,
+        frame,
+        rig: None,
+        clip: Clip::new(),
+        rig_parts: Vec::new(),
+    };
+    for stmt in &program.stmts {
+        match stmt {
+            Stmt::Assign { name, value, .. } => {
+                let mut result = evaluator.eval_expr(value)?;
+                if let Value::Mesh(mesh) = &mut result {
+                    mesh.apply_default_shading(evaluator.default_smooth);
+                    evaluator.parts.push(Part {
+                        name: Some(name.clone()),
+                        geometry: mesh.geometry.clone(),
+                        material: mesh.material.clone(),
+                        group: None,
+                        shared: None,
+                    });
+                }
+                evaluator.set_var(name, result);
+            }
+            Stmt::Def { name, params, body, .. } => {
+                evaluator.funcs.push(UserFn {
+                    name: name.clone(),
+                    params: params.clone(),
+                    body: body.clone(),
+                });
+            }
+            Stmt::Expr(expr) => {
+                let mut result = evaluator.eval_expr(expr)?;
+                if let Value::Mesh(mesh) = &mut result {
+                    mesh.apply_default_shading(evaluator.default_smooth);
+                    evaluator.parts.push(Part {
+                        name: None,
+                        geometry: mesh.geometry.clone(),
+                        material: mesh.material.clone(),
+                        group: None,
+                        shared: None,
+                    });
+                }
+            }
+        }
+    }
+    // After the whole script: a rig's parts are moved to the pose at the
+    // current time, once every pose() key has been recorded.
+    evaluator.apply_animation();
+    let clip = if evaluator.clip.is_empty() { None } else { Some(evaluator.clip) };
+    let mut vars = HashMap::new();
+    for (name, value) in evaluator.vars {
+        vars.insert(name, value);
+    }
+    Ok(EvalOutput {
+        parts: evaluator.parts,
+        vars,
+        units: evaluator.units,
+        group_pivots: evaluator.group_pivots,
+        scene: evaluator.scene,
+        clip,
+    })
+}
+
+/// Bob's recursion limits: a call may nest 200 deep, an expression 1000.
+const MAX_CALL_DEPTH: usize = 200;
+const MAX_EVAL_DEPTH: usize = 1000;
+/// The most copies `array` and `radial` make (Sculta's limit, as Bob takes it).
+const MAX_COPIES: usize = 256;
+
+struct Evaluator {
+    /// The scope stack: later entries shadow earlier ones, as in Bob.
+    vars: Vec<(String, Value)>,
+    funcs: Vec<UserFn>,
+    /// Parts made by scene commands such as `inst`, in creation order.
+    parts: Vec<Part>,
+    /// `smooth()`/`flat()` with no part: the angle new shapes are shaded at.
+    default_smooth: Option<f64>,
+    /// The unit name `units(...)` set; the geometry stays in metres.
+    units: String,
+    /// The pivots given to `group(..., pivot=)`, in call order.
+    group_pivots: Vec<(String, Vec3)>,
+    /// The camera, lights, world and render settings the scene commands set.
+    scene: crate::render::Scene,
+    /// The next id for `inst` copies that share one mesh.
+    next_share: u64,
+    depth: usize,
+    eval_depth: usize,
+    /// The animation frame the script runs at (`render(frames=...)` sweeps
+    /// it); the default is a still at t = 0.
+    frame: Frame,
+    /// The rig of the last `rig(...)` call, if any.
+    rig: Option<Rig>,
+    /// The clip `clip(...)` configured and `pose(...)` keyed.
+    clip: Clip,
+    /// Indices in `parts` of the rig's blocky body parts.
+    rig_parts: Vec<usize>,
+}
+
+impl Evaluator {
+    fn lookup(&self, name: &str) -> Option<Value> {
+        self.vars.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.clone())
+    }
+
+    fn set_var(&mut self, name: &str, value: Value) {
+        if let Some((_, slot)) = self.vars.iter_mut().rev().find(|(n, _)| n == name) {
+            *slot = value;
+            return;
+        }
+        self.vars.push((name.to_string(), value));
+    }
+
+    fn find_fn(&self, name: &str) -> Option<usize> {
+        // Bob scans from the start: the first definition of a name wins.
+        self.funcs.iter().position(|f| f.name == name)
+    }
+
+    fn eval_expr(&mut self, expr: &Expr) -> Result<Value, EvalError> {
+        if self.eval_depth > MAX_EVAL_DEPTH {
+            return Err(EvalError::new("recursion too deep", expr.span()));
+        }
+        self.eval_depth += 1;
+        let result = self.eval_inner(expr);
+        self.eval_depth -= 1;
+        result
+    }
+
+    fn eval_inner(&mut self, expr: &Expr) -> Result<Value, EvalError> {
+        match expr {
+            Expr::Number(n) => Ok(Value::Num(*n)),
+            Expr::Str(s) => Ok(Value::Str(s.clone())),
+            Expr::Bool(b) => Ok(Value::Bool(*b)),
+            Expr::List(items) => Ok(Value::List(self.eval_all(items)?)),
+            Expr::Tuple(items) => Ok(Value::Tuple(self.eval_all(items)?)),
+            Expr::Var { name, span } => self.lookup_name(name, *span),
+            Expr::Call(call) => self.call(call),
+            Expr::Pipe { first, rest } => {
+                let mut value = self.eval_expr(first)?;
+                for call in rest {
+                    value = self.pipe_call(call, value)?;
+                }
+                Ok(value)
+            }
+            Expr::Unary { op, expr, span } => self.eval_unary(*op, expr, *span),
+            Expr::Binary { op, lhs, rhs, span } => self.eval_binary(*op, lhs, rhs, *span),
+            Expr::Index { base, index, span } => {
+                let base = self.eval_expr(base)?;
+                let index = self.eval_expr(index)?;
+                index_value(base, index, *span)
+            }
+            Expr::Cond { then_expr, cond, else_expr, .. } => {
+                if truthy(&self.eval_expr(cond)?) {
+                    self.eval_expr(then_expr)
+                } else {
+                    self.eval_expr(else_expr)
+                }
+            }
+            Expr::Comp { body, clauses, .. } => {
+                let mut out = Vec::new();
+                self.comp_loop(body, clauses, 0, &mut out)?;
+                Ok(Value::List(out))
+            }
+        }
+    }
+
+    fn eval_all(&mut self, items: &[Expr]) -> Result<Vec<Value>, EvalError> {
+        items.iter().map(|item| self.eval_expr(item)).collect()
+    }
+
+    fn lookup_name(&self, name: &str, span: Span) -> Result<Value, EvalError> {
+        if let Some(value) = self.lookup(name) {
+            return Ok(value);
+        }
+        if name == "pi" {
+            return Ok(Value::Num(std::f64::consts::PI));
+        }
+        // The time names of an animation frame; a still is frame 0 of 1 at the
+        // scene's fps (30 unless render(fps=) or clip(fps=) said otherwise).
+        let fps = self.frame.fps.unwrap_or(self.scene.settings.fps);
+        let time = self.frame.time.unwrap_or(0.0);
+        let total = self.frame.frames.unwrap_or(self.scene.settings.frames);
+        match name {
+            "t" => return Ok(Value::Num(time)),
+            "frame" => return Ok(Value::Num(snap(time * fps))),
+            "frames" => return Ok(Value::Num(total as f64)),
+            "fps" => return Ok(Value::Num(fps)),
+            _ => {}
+        }
+        if SELECTOR_WORDS.contains(&name) {
+            return Ok(Value::Sym(name.to_string()));
+        }
+        let known: Vec<&str> = self.vars.iter().map(|(n, _)| n.as_str()).collect();
+        Err(EvalError::new(
+            format!("undefined variable `{name}`{}", closest(name, &known)),
+            span,
+        ))
+    }
+
+    fn call(&mut self, call: &Call) -> Result<Value, EvalError> {
+        if let Some(idx) = self.find_fn(&call.name) {
+            return self.call_user(idx, call, None);
+        }
+        if let Some(value) = self.math(call)? {
+            return Ok(value);
+        }
+        self.construct(call)
+    }
+
+    fn pipe_call(&mut self, call: &Call, value: Value) -> Result<Value, EvalError> {
+        if let Some(idx) = self.find_fn(&call.name) {
+            return self.call_user(idx, call, Some(value));
+        }
+        self.apply_op(call, value)
+    }
+
+    fn call_user(
+        &mut self,
+        idx: usize,
+        call: &Call,
+        piped: Option<Value>,
+    ) -> Result<Value, EvalError> {
+        if self.depth > MAX_CALL_DEPTH {
+            return Err(EvalError::new("recursion too deep", call.span));
+        }
+        let func = self.funcs[idx].clone();
+        let mut positional = Vec::new();
+        if let Some(value) = piped {
+            positional.push(value);
+        }
+        let mut named = Vec::new();
+        for arg in &call.args {
+            match arg {
+                Arg::Positional(expr) => positional.push(self.eval_expr(expr)?),
+                Arg::Named { name, value, .. } => named.push((name.clone(), self.eval_expr(value)?)),
+            }
+        }
+        if positional.len() > func.params.len() {
+            return Err(EvalError::new(
+                format!(
+                    "{}: takes {} positional arguments, got {}; name the others",
+                    func.name,
+                    func.params.len(),
+                    positional.len()
+                ),
+                call.span,
+            ));
+        }
+        let known: Vec<&str> = func.params.iter().map(|p| p.name.as_str()).collect();
+        for (name, _) in &named {
+            if !func.params.iter().any(|p| &p.name == name) {
+                return Err(EvalError::new(
+                    format!("{}: unknown keyword `{name}`{}", func.name, closest(name, &known)),
+                    call.span,
+                ));
+            }
+        }
+        let mark = self.vars.len();
+        for (i, param) in func.params.iter().enumerate() {
+            let value = if let Some(value) = positional.get(i) {
+                if named.iter().any(|(n, _)| n == &param.name) {
+                    self.vars.truncate(mark);
+                    return Err(EvalError::new(
+                        format!("{}: `{}` is given both by position and by keyword", func.name, param.name),
+                        call.span,
+                    ));
+                }
+                Ok(value.clone())
+            } else if let Some((_, value)) = named.iter().find(|(n, _)| n == &param.name) {
+                Ok(value.clone())
+            } else if let Some(default) = &param.default {
+                // Bound one at a time, so a default sees the params before it.
+                self.eval_expr(default)
+            } else {
+                Err(EvalError::new(
+                    format!("{}: missing argument `{}`", func.name, param.name),
+                    call.span,
+                ))
+            };
+            match value {
+                Ok(value) => self.vars.push((param.name.clone(), value)),
+                Err(error) => {
+                    self.vars.truncate(mark);
+                    return Err(error);
+                }
+            }
+        }
+        self.depth += 1;
+        let result = self.eval_expr(&func.body);
+        self.depth -= 1;
+        self.vars.truncate(mark);
+        result
+    }
+
+    fn eval_unary(&mut self, op: UnOp, expr: &Expr, span: Span) -> Result<Value, EvalError> {
+        match op {
+            UnOp::Not => Ok(Value::Bool(!truthy(&self.eval_expr(expr)?))),
+            UnOp::Pos => self.eval_expr(expr),
+            UnOp::Neg => match self.eval_expr(expr)? {
+                Value::Num(n) => Ok(Value::Num(-n)),
+                Value::Bool(b) => Ok(Value::Num(if b { -1.0 } else { 0.0 })),
+                Value::List(items) | Value::Tuple(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        match item {
+                            Value::Num(n) => out.push(Value::Num(-n)),
+                            _ => return Err(EvalError::new("cannot negate a list of non-numbers", span)),
+                        }
+                    }
+                    Ok(Value::List(out))
+                }
+                other => Err(EvalError::new(format!("cannot negate a {}", other.type_name()), span)),
+            },
+        }
+    }
+
+    fn eval_binary(
+        &mut self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        span: Span,
+    ) -> Result<Value, EvalError> {
+        match op {
+            BinOp::And => {
+                let left = self.eval_expr(lhs)?;
+                if !truthy(&left) {
+                    return Ok(left);
+                }
+                self.eval_expr(rhs)
+            }
+            BinOp::Or => {
+                let left = self.eval_expr(lhs)?;
+                if truthy(&left) {
+                    return Ok(left);
+                }
+                self.eval_expr(rhs)
+            }
+            _ => {
+                let left = self.eval_expr(lhs)?;
+                let right = self.eval_expr(rhs)?;
+                binop(op, left, right, span)
+            }
+        }
+    }
+
+    fn comp_loop(
+        &mut self,
+        body: &Expr,
+        clauses: &[CompClause],
+        i: usize,
+        out: &mut Vec<Value>,
+    ) -> Result<(), EvalError> {
+        if i == clauses.len() {
+            out.push(self.eval_expr(body)?);
+            return Ok(());
+        }
+        let clause = &clauses[i];
+        let iterable = self.eval_expr(&clause.iter)?;
+        let items = match iterable {
+            Value::List(items) | Value::Tuple(items) => items,
+            other => {
+                return Err(EvalError::new(
+                    format!("cannot iterate over a {}", other.type_name()),
+                    clause.span,
+                ));
+            }
+        };
+        let mark = self.vars.len();
+        for item in items {
+            if clause.vars.len() == 1 {
+                self.vars.push((clause.vars[0].clone(), item));
+            } else {
+                let parts = match item {
+                    Value::List(parts) | Value::Tuple(parts) => parts,
+                    _ => {
+                        self.vars.truncate(mark);
+                        return Err(EvalError::new(
+                            "cannot unpack a non-list in a comprehension",
+                            clause.span,
+                        ));
+                    }
+                };
+                for (k, var) in clause.vars.iter().enumerate() {
+                    self.vars.push((var.clone(), parts.get(k).cloned().unwrap_or(Value::None)));
+                }
+            }
+            let keep = match &clause.filter {
+                Some(filter) => truthy(&self.eval_expr(filter)?),
+                None => true,
+            };
+            if keep {
+                self.comp_loop(body, clauses, i + 1, out)?;
+            }
+            self.vars.truncate(mark);
+        }
+        Ok(())
+    }
+
+    fn construct(&mut self, call: &Call) -> Result<Value, EvalError> {
+        match call.name.as_str() {
+            "box" | "cube" => {
+                let map = bind(call, &["w", "d", "h"], &["w", "d", "h", "z0", "at", "rot"])?;
+                let w = self.num_optional(&map, "w")?.unwrap_or(1.0);
+                let d = self.num_optional(&map, "d")?.unwrap_or(w);
+                let h = self.num_optional(&map, "h")?.unwrap_or(d);
+                positive(w, "w", call.span)?;
+                positive(d, "d", call.span)?;
+                positive(h, "h", call.span)?;
+                self.placed(geom::box_mesh(w, d, h, None), &map, call.span)
+            }
+            "cylinder" | "cyl" => {
+                let map = bind(
+                    call,
+                    &["r", "h", "segs"],
+                    &["r", "h", "segs", "z0", "at", "rot", "axis"],
+                )?;
+                let r = self.num_optional(&map, "r")?.unwrap_or(0.5);
+                let h = self.num_optional(&map, "h")?.unwrap_or(1.0);
+                let segs = self.segs(&map, call.span)?;
+                positive(r, "r", call.span)?;
+                positive(h, "h", call.span)?;
+                let mut geometry = geom::cylinder_mesh(r, h, segs, None);
+                geometry.orient_axis(self.axis_of(&map, call.span)?);
+                self.placed(geometry, &map, call.span)
+            }
+            "cone" => {
+                let map = bind(
+                    call,
+                    &["r0", "r1", "h", "segs"],
+                    &["r0", "r1", "h", "segs", "z0", "at", "rot", "axis"],
+                )?;
+                let r0 = self.num_optional(&map, "r0")?.unwrap_or(0.5);
+                let r1 = self.num_optional(&map, "r1")?.unwrap_or(0.0);
+                let h = self.num_optional(&map, "h")?.unwrap_or(1.0);
+                let segs = self.segs(&map, call.span)?;
+                if !r0.is_finite() || !r1.is_finite() || r0 < 0.0 || r1 < 0.0 || r0 + r1 == 0.0 {
+                    return Err(EvalError::new(
+                        "`cone` radii must be >= 0 and not both zero",
+                        call.span,
+                    ));
+                }
+                positive(h, "h", call.span)?;
+                let mut geometry = geom::cone_mesh(r0, r1, h, segs);
+                geometry.orient_axis(self.axis_of(&map, call.span)?);
+                self.placed(geometry, &map, call.span)
+            }
+            "sphere" | "uvsphere" => {
+                let map = bind(call, &["r", "segs"], &["r", "segs", "rings", "z0", "at", "rot"])?;
+                let r = self.num_optional(&map, "r")?.unwrap_or(0.5);
+                let segs = self.segs(&map, call.span)?;
+                let rings = match self.num_optional(&map, "rings")? {
+                    Some(value) => segment_count(value, call.span)?,
+                    None => (segs / 2).max(12),
+                };
+                positive(r, "r", call.span)?;
+                self.placed(geom::sphere_mesh_rings(r, segs, rings), &map, call.span)
+            }
+            "icosphere" => {
+                let map = bind(call, &["r", "subdiv"], &["r", "subdiv", "z0", "at", "rot"])?;
+                let r = self.num_optional(&map, "r")?.unwrap_or(0.5);
+                let subdiv = self.num_optional(&map, "subdiv")?.unwrap_or(1.0);
+                positive(r, "r", call.span)?;
+                if !subdiv.is_finite() || subdiv < 0.0 {
+                    return Err(EvalError::new("`subdiv` must be zero or more", call.span));
+                }
+                self.placed(geom::icosphere_mesh(r, subdiv as usize), &map, call.span)
+            }
+            "torus" => {
+                let map = bind(
+                    call,
+                    &["R", "r", "segs"],
+                    &["R", "r", "segs", "rings", "z0", "at", "rot", "axis"],
+                )?;
+                let big = self.num_optional(&map, "R")?.unwrap_or(1.0);
+                let r = self.num_optional(&map, "r")?.unwrap_or(0.25);
+                let segs = self.segs(&map, call.span)?;
+                let rings = match self.num_optional(&map, "rings")? {
+                    Some(value) => segment_count(value, call.span)?,
+                    None => (segs / 2).max(12),
+                };
+                positive(big, "R", call.span)?;
+                positive(r, "r", call.span)?;
+                let mut geometry = geom::torus_mesh(big, r, segs, rings);
+                geometry.orient_axis(self.axis_of(&map, call.span)?);
+                self.placed(geometry, &map, call.span)
+            }
+            "tube" => {
+                let map = bind(
+                    call,
+                    &["path", "r"],
+                    &["path", "r", "segs", "closed", "z0", "at", "rot"],
+                )?;
+                let path = self.points_arg(&map, "path", call.span)?;
+                let radii = self.radii_arg(&map, "r", call.span)?;
+                let segs = self.segs(&map, call.span)?;
+                let closed = self.bool_optional(&map, "closed")?.unwrap_or(false);
+                self.placed(geom::tube_mesh(&path, &radii, segs, closed), &map, call.span)
+            }
+            "revolve" | "lathe" => {
+                let map = bind(call, &["profile", "segs"], &["profile", "segs", "z0", "at", "rot"])?;
+                let profile = self.profile_arg(&map, call.span)?;
+                let segs = self
+                    .num_optional(&map, "segs")?
+                    .map_or(Ok(32), |value| segment_count(value, call.span))?;
+                self.placed(geom::revolve_mesh(&profile, segs), &map, call.span)
+            }
+            "pipe" | "tube_cyl" => {
+                let map = bind(
+                    call,
+                    &["ro", "ri", "h", "segs"],
+                    &["ro", "ri", "h", "segs", "z0", "at", "rot", "axis"],
+                )?;
+                let ro = self.num_optional(&map, "ro")?.unwrap_or(0.5);
+                let ri = self.num_optional(&map, "ri")?.unwrap_or(0.4);
+                let h = self.num_optional(&map, "h")?.unwrap_or(1.0);
+                let segs = self.segs(&map, call.span)?;
+                positive(ro, "ro", call.span)?;
+                positive(h, "h", call.span)?;
+                if !ri.is_finite() || ri <= 0.0 || ri >= ro {
+                    return Err(EvalError::new(
+                        "`pipe` needs 0 < ri < ro (the inner radius inside the outer one)",
+                        call.span,
+                    ));
+                }
+                let mut geometry = geom::pipe_mesh(ro, ri, h, segs);
+                geometry.orient_axis(self.axis_of(&map, call.span)?);
+                self.placed(geometry, &map, call.span)
+            }
+            "polygon" | "ngon" => {
+                let map = bind(call, &["n", "r", "h"], &["n", "r", "h", "z0", "at", "rot"])?;
+                let n = self.num_optional(&map, "n")?.unwrap_or(6.0);
+                if !n.is_finite() || n < 3.0 {
+                    return Err(EvalError::new("`polygon` needs n of at least 3 sides", call.span));
+                }
+                let r = self.num_optional(&map, "r")?.unwrap_or(0.5);
+                let h = self.num_optional(&map, "h")?.unwrap_or(1.0);
+                positive(r, "r", call.span)?;
+                positive(h, "h", call.span)?;
+                self.placed(geom::polygon_mesh(n.round().min(4096.0) as usize, r, h), &map, call.span)
+            }
+            "extrude2d" | "prism" => {
+                let map =
+                    bind(call, &["pts", "z0", "z1"], &["pts", "z0", "z1", "holes", "at", "rot"])?;
+                if map.contains_key("holes") {
+                    return Err(EvalError::new(
+                        "extrude2d: holes= is not supported yet (a simple outline only)",
+                        call.span,
+                    ));
+                }
+                let outline = self.points_arg(&map, "pts", call.span)?;
+                let profile: Vec<(f64, f64)> =
+                    outline.iter().map(|p| (p.x as f64, p.y as f64)).collect();
+                // z0/z1 are the extrusion range, so placement takes only rot= and at=.
+                let z0 = self.num_optional(&map, "z0")?.unwrap_or(0.0);
+                let z1 = self.num_optional(&map, "z1")?.unwrap_or(1.0);
+                let mut geometry = geom::prism_mesh(&profile, z0, z1);
+                if geometry.triangle_count() == 0 {
+                    return Err(EvalError::new(
+                        "extrude2d: needs an outline of at least 3 distinct (x, y) points",
+                        call.span,
+                    ));
+                }
+                if let Some(rot) = self.vec3_optional(&map, "rot")? {
+                    geometry.transform(euler_matrix(rot));
+                }
+                self.place_at(geometry, &map, call.span)
+            }
+            "plane" => {
+                let map = bind(call, &["sx", "sy", "t"], &["sx", "sy", "t", "z0", "at", "rot"])?;
+                let sx = self.num_optional(&map, "sx")?.unwrap_or(1.0);
+                let sy = self.num_optional(&map, "sy")?.unwrap_or(sx);
+                let t = self.num_optional(&map, "t")?.unwrap_or(0.001);
+                positive(sx, "sx", call.span)?;
+                positive(sy, "sy", call.span)?;
+                positive(t, "t", call.span)?;
+                self.placed(geom::box_mesh(sx, sy, t, None), &map, call.span)
+            }
+            "smooth" => self.smooth_or_flat(call, true),
+            "flat" => self.smooth_or_flat(call, false),
+            "join" => {
+                let args = self.eval_args(call)?;
+                let mut joined: Option<MeshValue> = None;
+                for value in &args.pos {
+                    gather_meshes(value, &mut joined);
+                }
+                joined
+                    .map(Value::Mesh)
+                    .ok_or_else(|| EvalError::new("join: takes parts or lists of parts", call.span))
+            }
+            "inst" | "instance" => self.inst(call),
+            "group" => self.group(call),
+            "units" | "unit" => {
+                let map = bind(call, &["unit"], &["unit"])?;
+                let unit = match map.get("unit") {
+                    Some((expr, span)) => match self.eval_expr(expr)? {
+                        Value::Str(s) | Value::Sym(s) => s,
+                        other => {
+                            return Err(EvalError::new(
+                                format!(
+                                    "units: the unit must be a word or string, found {}",
+                                    other.type_name()
+                                ),
+                                *span,
+                            ));
+                        }
+                    },
+                    None => "m".to_string(),
+                };
+                if !UNIT_NAMES.contains(&unit.trim().to_ascii_lowercase().as_str()) {
+                    return Err(EvalError::new(
+                        format!("units: unknown unit `{unit}` (valid: m, cm, mm, um, in, ft)"),
+                        call.span,
+                    ));
+                }
+                self.units = unit;
+                Ok(Value::None)
+            }
+            "del" | "remove" => {
+                let map = bind(call, &["name"], &["name"])?;
+                let name = match map.get("name") {
+                    Some((expr, span)) => match self.eval_expr(expr)? {
+                        Value::Str(s) | Value::Sym(s) => s,
+                        other => {
+                            return Err(EvalError::new(
+                                format!(
+                                    "del: the part name must be a word or string, found {}",
+                                    other.type_name()
+                                ),
+                                *span,
+                            ));
+                        }
+                    },
+                    None => return Err(EvalError::new("del: needs a part name", call.span)),
+                };
+                // As in Bob: drop the first part with that name, and the name itself.
+                if let Some(i) =
+                    self.parts.iter().position(|part| part.name.as_deref() == Some(name.as_str()))
+                {
+                    self.parts.remove(i);
+                }
+                if let Some(i) = self.vars.iter().rposition(|(n, _)| n == &name) {
+                    self.vars.remove(i);
+                }
+                Ok(Value::None)
+            }
+            // ------------------------------------------------------ animation
+            "rig" => self.make_rig(call),
+            "pose" => self.pose(call),
+            "clip" => self.clip_settings(call),
+            "joints" | "bones" => self.joints(call),
+            // ------------------------------------------------------ rendering
+            "light" | "lamp" => {
+                let args = self.eval_args(call)?;
+                let span = call.span;
+                let kind_name = args
+                    .word(0, "kind")
+                    .map(|kind| kind.to_ascii_lowercase())
+                    .unwrap_or_else(|| "point".to_string());
+                let kind = match kind_name.as_str() {
+                    "sun" | "directional" => render::LightKind::Sun,
+                    "area" => render::LightKind::Area,
+                    // spot and anything else fall back to a point light.
+                    _ => render::LightKind::Point,
+                };
+                let color = args.color(99, "color", span)?.unwrap_or([1.0, 1.0, 1.0]);
+                let power = match args.opt_num(99, "power", span)? {
+                    Some(power) => power,
+                    None => args.opt_num(99, "strength", span)?.unwrap_or(
+                        if kind == render::LightKind::Sun { 3.0 } else { 800.0 },
+                    ),
+                } as f32;
+                let size = match args.get(99, "size") {
+                    Some(Value::List(xs) | Value::Tuple(xs)) if xs.len() == 2 => {
+                        let width = as_num(&xs[0]).ok_or_else(|| {
+                            EvalError::new("light: size= must be a number or (w, h)", span)
+                        })?;
+                        let height = as_num(&xs[1]).ok_or_else(|| {
+                            EvalError::new("light: size= must be a number or (w, h)", span)
+                        })?;
+                        (width.max(0.0) as f32, height.max(0.0) as f32)
+                    }
+                    Some(value) => {
+                        let side = as_num(value).ok_or_else(|| {
+                            EvalError::new("light: size= must be a number or (w, h)", span)
+                        })?;
+                        (side.max(0.0) as f32, 0.0)
+                    }
+                    None => (1.0, 0.0),
+                };
+                let radius = args
+                    .opt_num(99, "radius", span)?
+                    .unwrap_or(if kind == render::LightKind::Sun { 0.5 } else { 0.1 })
+                    as f32;
+                let ats = match args.get(99, "at") {
+                    Some(value) => placements_of(value).ok_or_else(|| {
+                        EvalError::new(
+                            format!(
+                                "{}: at= must be a point or a list of points",
+                                call.name
+                            ),
+                            span,
+                        )
+                    })?,
+                    None => vec![Vec3::new(3.0, -3.0, 5.0)],
+                };
+                let look = args.point(99, "look");
+                let given_dir = args.point(99, "dir");
+                for at in ats {
+                    let dir = match kind {
+                        // Kept as the direction toward the sun.
+                        render::LightKind::Sun => match (look, given_dir) {
+                            (Some(look), _) => (at - look).normalize_or(Vec3::Z),
+                            (None, Some(dir)) => -dir.normalize_or(Vec3::NEG_Z),
+                            (None, None) => Vec3::new(0.3, -0.4, 1.0).normalize(),
+                        },
+                        // Area: the direction the rectangle emits.
+                        _ => match (look, given_dir) {
+                            (Some(look), _) => (look - at).normalize_or(Vec3::NEG_Z),
+                            (None, Some(dir)) => dir.normalize_or(Vec3::NEG_Z),
+                            (None, None) => Vec3::new(-0.3, 0.4, -1.0).normalize(),
+                        },
+                    };
+                    self.scene.lights.push(render::Light {
+                        kind,
+                        at,
+                        dir,
+                        color,
+                        power,
+                        size,
+                        radius,
+                    });
+                }
+                Ok(Value::None)
+            }
+            "sun" => {
+                let args = self.eval_args(call)?;
+                let span = call.span;
+                // Bob's sun shines along dir=; the light stores where it is.
+                let dir = args
+                    .point(0, "dir")
+                    .unwrap_or(Vec3::new(-0.4, 0.5, -0.75))
+                    .normalize_or(Vec3::NEG_Z);
+                let color = args.color(99, "color", span)?.unwrap_or([1.0, 0.96, 0.9]);
+                let strength = match args.opt_num(99, "strength", span)? {
+                    Some(strength) => strength,
+                    None => args.opt_num(99, "power", span)?.unwrap_or(3.0),
+                };
+                let radius = args.opt_num(99, "angle", span)?.unwrap_or(0.5) as f32;
+                self.scene.lights.push(render::Light {
+                    kind: render::LightKind::Sun,
+                    at: Vec3::ZERO,
+                    dir: -dir,
+                    color,
+                    power: strength.max(0.0) as f32,
+                    size: (0.0, 0.0),
+                    radius,
+                });
+                Ok(Value::None)
+            }
+            "camera" => {
+                let args = self.eval_args(call)?;
+                let span = call.span;
+                if let Some(at) = args.point(0, "at").or_else(|| args.point(99, "eye")) {
+                    self.scene.camera.eye = at;
+                }
+                if let Some(look) = args.point(1, "look").or_else(|| args.point(99, "target")) {
+                    self.scene.camera.look = look;
+                }
+                if let Some(fov) = args.opt_num(99, "fov", span)? {
+                    self.scene.camera.fov = fov as f32;
+                }
+                // aperture=, focus= and ortho= are accepted but not implemented.
+                self.scene.camera.set = true;
+                Ok(Value::None)
+            }
+            "world" | "sky" => {
+                let args = self.eval_args(call)?;
+                let span = call.span;
+                {
+                    let world = &mut self.scene.world;
+                    if let Some(color) = args.color(99, "color", span)? {
+                        world.top = color;
+                        world.horizon = color;
+                        world.bottom = color;
+                    }
+                    if let Some(color) = args.color(99, "top", span)? {
+                        world.top = color;
+                    }
+                    if let Some(color) = args.color(99, "horizon", span)? {
+                        world.horizon = color;
+                    }
+                    if let Some(color) = args.color(99, "bottom", span)? {
+                        world.bottom = color;
+                    }
+                    if let Some(strength) = args.opt_num(99, "strength", span)? {
+                        world.strength = strength.max(0.0) as f32;
+                    }
+                    if let Some(sun) = args.point(99, "sun") {
+                        world.sun_dir = sun.normalize_or(Vec3::Z);
+                        if world.sun_strength <= 0.0 {
+                            world.sun_strength = 3.0;
+                        }
+                    }
+                    if let Some(strength) = args.opt_num(99, "sun_strength", span)? {
+                        world.sun_strength = strength.max(0.0) as f32;
+                    }
+                    if let Some(color) = args.color(99, "sun_color", span)? {
+                        world.sun_color = color;
+                    }
+                    if let Some(size) = args.opt_num(99, "sun_size", span)? {
+                        world.sun_size = size as f32;
+                    }
+                    // physical=, fog=, glow= and hdri= are accepted but not
+                    // implemented: the sky stays a gradient.
+                }
+                // Extensions: world(sky=colour|false) and world(ground=...).
+                match args.get(99, "sky") {
+                    Some(Value::Bool(false)) => self.scene.world.strength = 0.0,
+                    Some(Value::Num(n)) if *n == 0.0 => self.scene.world.strength = 0.0,
+                    Some(Value::Bool(_)) | Some(Value::Num(_)) | None => {}
+                    Some(value) => {
+                        let color = parse_color(value, span)?;
+                        self.scene.world.top = color;
+                        self.scene.world.horizon = color;
+                        self.scene.world.bottom = color;
+                    }
+                }
+                match args.get(99, "ground") {
+                    Some(Value::Bool(false)) => self.scene.ground.enabled = false,
+                    Some(Value::Num(n)) if *n == 0.0 => self.scene.ground.enabled = false,
+                    Some(Value::Bool(_)) | Some(Value::Num(_)) => {
+                        self.scene.ground.enabled = true;
+                    }
+                    Some(value) => {
+                        self.scene.ground.enabled = true;
+                        self.scene.ground.color = parse_color(value, span)?;
+                    }
+                    None => {}
+                }
+                Ok(Value::None)
+            }
+            "ground" | "floor" => {
+                let args = self.eval_args(call)?;
+                let span = call.span;
+                self.scene.ground.enabled = true;
+                if let Some(preset) = args.word(0, "name").and_then(|name| material_preset(&name)) {
+                    self.scene.ground.color = preset.color;
+                    self.scene.ground.metallic = preset.metallic;
+                    self.scene.ground.roughness = preset.roughness;
+                }
+                if let Some(color) = args.color(99, "color", span)? {
+                    self.scene.ground.color = color;
+                }
+                if let Some(metallic) = args.opt_num(99, "metallic", span)? {
+                    self.scene.ground.metallic = metallic.clamp(0.0, 1.0) as f32;
+                }
+                if let Some(roughness) = args.opt_num(99, "roughness", span)? {
+                    self.scene.ground.roughness = roughness.clamp(0.0, 1.0) as f32;
+                }
+                Ok(Value::None)
+            }
+            "render" | "settings" => {
+                let args = self.eval_args(call)?;
+                let span = call.span;
+                let settings = &mut self.scene.settings;
+                if let Some(size) = args.get(99, "size") {
+                    match size {
+                        Value::List(xs) | Value::Tuple(xs) if xs.len() == 2 => {
+                            let width = as_num(&xs[0]).ok_or_else(|| {
+                                EvalError::new("render: size= must be (width, height)", span)
+                            })?;
+                            let height = as_num(&xs[1]).ok_or_else(|| {
+                                EvalError::new("render: size= must be (width, height)", span)
+                            })?;
+                            settings.width = width.max(1.0) as usize;
+                            settings.height = height.max(1.0) as usize;
+                        }
+                        value => {
+                            let side = as_num(value).ok_or_else(|| {
+                                EvalError::new("render: size= must be (width, height)", span)
+                            })?;
+                            settings.width = side.max(1.0) as usize;
+                            settings.height = settings.width;
+                        }
+                    }
+                }
+                if let Some(spp) = args.opt_num(99, "spp", span)? {
+                    settings.spp = spp.max(1.0) as usize;
+                }
+                if let Some(bounces) = args.opt_num(99, "bounces", span)? {
+                    settings.bounces = bounces.max(1.0) as usize;
+                }
+                if let Some(clamp) = args.opt_num(99, "clamp", span)? {
+                    settings.clamp = clamp.max(0.0) as f32;
+                }
+                if let Some(exposure) = args.opt_num(99, "exposure", span)? {
+                    settings.exposure = exposure as f32;
+                }
+                if let Some(seed) = args.opt_num(99, "seed", span)? {
+                    settings.seed = seed.max(0.0) as u64;
+                }
+                if let Some(threads) = args.opt_num(99, "threads", span)? {
+                    settings.threads = threads.max(0.0) as usize;
+                }
+                if let Some(frames) = args.opt_num(99, "frames", span)? {
+                    settings.frames = frames.max(1.0) as usize;
+                }
+                if let Some(fps) = args.opt_num(99, "fps", span)? {
+                    if !fps.is_finite() || fps <= 0.0 {
+                        return Err(EvalError::new("render: fps must be above 0", span));
+                    }
+                    settings.fps = fps;
+                }
+                if let Some(ground) = args.flag(99, "ground") {
+                    settings.ground = ground;
+                }
+                if let Some(tonemap) = args.word(99, "tonemap") {
+                    settings.tonemap = match tonemap.to_ascii_lowercase().as_str() {
+                        "none" | "linear" => render::Tonemap::None,
+                        _ => render::Tonemap::Aces,
+                    };
+                }
+                // denoise=, view=, transparent=, studio=, bloom=, lens= and
+                // round= are accepted but not implemented.
+                Ok(Value::None)
+            }
+            "add" | "union"
+                if call.args.len() == 1 && matches!(call.args.first(), Some(Arg::Positional(_))) =>
+            {
+                // Bob's add with one argument and no at= just returns the mesh
+                // (lists of meshes are merged).
+                let args = self.eval_args(call)?;
+                let mut gathered: Option<MeshValue> = None;
+                for value in &args.pos {
+                    gather_meshes(value, &mut gathered);
+                }
+                gathered.map(Value::Mesh).ok_or_else(|| {
+                    EvalError::new(format!("{}: needs a mesh", call.name), call.span)
+                })
+            }
+            "move" | "translate" | "rot" | "rotate" | "scale" | "add" | "cut" | "subtract"
+            | "difference" | "intersect" | "union" | "mat" | "material" | "bevel" | "fillet"
+            | "chamfer" | "mirror" | "array" | "radial" | "shell" | "solidify" | "hollow"
+            | "subsurf" | "subdivide" | "align" | "align_z0" | "on" => {
+                Err(EvalError::new(
+                    format!("`{}` is an operation: put it after a mesh with `|`", call.name),
+                    call.span,
+                ))
+            }
+            other => Err(EvalError::new(format!("unknown function `{other}`"), call.span)),
+        }
+    }
+
+    fn apply_op(&mut self, call: &Call, value: Value) -> Result<Value, EvalError> {
+        let Value::Mesh(mut mesh) = value else {
+            return Err(EvalError::new(
+                format!("`{}` needs a mesh before it (use `shape(...) | {}(...)`)", call.name, call.name),
+                call.span,
+            ));
+        };
+        match call.name.as_str() {
+            "move" | "translate" => {
+                let map = bind(call, &["x", "y", "z"], &["x", "y", "z"])?;
+                let x = self.num_optional(&map, "x")?.unwrap_or(0.0);
+                let y = self.num_optional(&map, "y")?.unwrap_or(0.0);
+                let z = self.num_optional(&map, "z")?.unwrap_or(0.0);
+                mesh.geometry.transform(Mat4::from_translation(Vec3::new(x as f32, y as f32, z as f32)));
+            }
+            "rot" | "rotate" => {
+                let map = bind(call, &["x", "y", "z", "deg"], &["x", "y", "z", "deg"])?;
+                let x = self.num_optional(&map, "x")?.unwrap_or(0.0);
+                let y = self.num_optional(&map, "y")?.unwrap_or(0.0);
+                let z = self.num_optional(&map, "z")?.unwrap_or(0.0);
+                let degrees = self.bool_optional(&map, "deg")?.unwrap_or(true);
+                let rotation = if degrees {
+                    Vec3::new(x as f32, y as f32, z as f32)
+                } else {
+                    Vec3::new(x.to_degrees() as f32, y.to_degrees() as f32, z.to_degrees() as f32)
+                };
+                // X first, then Y, then Z.
+                mesh.geometry.transform(euler_matrix(rotation));
+            }
+            "scale" => {
+                let map = bind(call, &["x", "y", "z"], &["x", "y", "z"])?;
+                let x = self.num_optional(&map, "x")?;
+                let y = self.num_optional(&map, "y")?;
+                let z = self.num_optional(&map, "z")?;
+                let scale = match (x, y, z) {
+                    (Some(s), None, None) => Vec3::splat(s as f32),
+                    (Some(x), Some(y), Some(z)) => Vec3::new(x as f32, y as f32, z as f32),
+                    (None, None, None) => {
+                        return Err(EvalError::new("`scale` needs a factor: `scale(s)` or `scale(x, y, z)`", call.span));
+                    }
+                    _ => {
+                        return Err(EvalError::new("`scale` takes either one factor or three", call.span));
+                    }
+                };
+                if scale.x == 0.0 || scale.y == 0.0 || scale.z == 0.0 || !scale.is_finite() {
+                    return Err(EvalError::new("`scale` factors must be finite and non-zero", call.span));
+                }
+                mesh.geometry.transform(Mat4::from_scale(scale));
+            }
+            "bevel" | "fillet" | "chamfer" => {
+                let map = bind(call, &["edges", "w", "segs"], &["edges", "w", "segs"])?;
+                let selector = match map.get("edges") {
+                    Some((expr, span)) => match self.eval_expr(expr)? {
+                        Value::Sym(s) | Value::Str(s) => s,
+                        other => {
+                            return Err(EvalError::new(
+                                format!(
+                                    "`{}`: the edges come first as a word or string \
+                                     (top_rim, all, ...), found {}",
+                                    call.name,
+                                    other.type_name()
+                                ),
+                                *span,
+                            ));
+                        }
+                    },
+                    None => "all".to_string(),
+                };
+                let w = self.num_optional(&map, "w")?.unwrap_or(0.1);
+                let segs = match self.num_optional(&map, "segs")? {
+                    Some(value) => {
+                        if !value.is_finite() || value < 1.0 {
+                            return Err(EvalError::new("`segs` must be at least 1", call.span));
+                        }
+                        value.round().min(64.0) as usize
+                    }
+                    None if call.name == "fillet" => 4,
+                    None => 1,
+                };
+                mesh.geometry = crate::bevel::bevel(&mesh.geometry, &selector, w, segs)
+                    .map_err(|error| EvalError::new(error, call.span))?;
+                // The bevel rebuilt the normals flat; a shading angle set earlier
+                // still applies, as Bob's mesh-level smooth angle would.
+                if let Some(angle) = mesh.smooth {
+                    mesh.shade(angle);
+                }
+            }
+            "mirror" => {
+                let map = bind(call, &["axis"], &["axis"])?;
+                let axis = self.axis_arg(&map, "axis", 0, call.span)?;
+                mesh.geometry = ops::mirror(&mesh.geometry, axis)
+                    .map_err(|error| EvalError::new(error, call.span))?;
+            }
+            "array" => {
+                let map = bind(call, &["n", "step"], &["n", "step", "at"])?;
+                let offsets: Vec<Vec3> = if map.contains_key("at") {
+                    // bobeRS extension: at= places the copies at explicit offsets,
+                    // like add(at=), instead of n steps.
+                    let points = self.placements_optional(&map, "at")?.unwrap_or_default();
+                    if points.is_empty() {
+                        return Err(EvalError::new("array: at= needs at least one point", call.span));
+                    }
+                    if points.len() > MAX_COPIES {
+                        return Err(EvalError::new("array: at most 256 copies", call.span));
+                    }
+                    points
+                } else {
+                    let n = self.copy_count(&map, 2.0, call.span)?;
+                    let step = self.vec3_optional(&map, "step")?.unwrap_or(Vec3::X);
+                    (0..n).map(|i| step * i as f32).collect()
+                };
+                mesh.geometry = ops::array(&mesh.geometry, &offsets)
+                    .map_err(|error| EvalError::new(error, call.span))?;
+            }
+            "radial" => {
+                let map = bind(call, &["n", "r", "axis"], &["n", "r", "axis"])?;
+                let n = self.copy_count(&map, 6.0, call.span)?;
+                let r = self.num_optional(&map, "r")?.unwrap_or(0.0);
+                let axis = self.axis_arg(&map, "axis", 2, call.span)?;
+                mesh.geometry = ops::radial(&mesh.geometry, n, r, axis)
+                    .map_err(|error| EvalError::new(error, call.span))?;
+            }
+            "shell" | "solidify" | "hollow" => {
+                let map = bind(call, &["t", "open_top"], &["t", "open_top", "offset"])?;
+                let t = self.num_optional(&map, "t")?.unwrap_or(0.1);
+                if !t.is_finite() || t <= 0.0 {
+                    return Err(EvalError::new("thickness must be a positive number", call.span));
+                }
+                // Sculta's solidify(t, offset=-1): only walls inside are made.
+                if call.name != "shell" {
+                    if let Some(offset) = self.num_optional(&map, "offset")? {
+                        if offset != -1.0 {
+                            return Err(EvalError::new(
+                                "solidify: only offset=-1 (walls inside the surface) is supported",
+                                call.span,
+                            ));
+                        }
+                    }
+                }
+                // shell opens the top by default; solidify closes it, as in Bob.
+                let open = self.bool_optional(&map, "open_top")?.unwrap_or(call.name == "shell");
+                mesh.geometry = if call.name == "shell" {
+                    ops::shell(&mesh.geometry, t, open)
+                } else {
+                    ops::solidify(&mesh.geometry, t, open)
+                }
+                .map_err(|error| EvalError::new(error, call.span))?;
+            }
+            "subsurf" | "subdivide" => {
+                let map = bind(call, &["levels", "crease"], &["levels", "crease"])?;
+                let levels = self.num_optional(&map, "levels")?.unwrap_or(1.0);
+                if !levels.is_finite() || levels < 0.0 {
+                    return Err(EvalError::new("`levels` must be zero or more", call.span));
+                }
+                let levels = levels.round().min(4.0) as usize;
+                // crease= an angle in degrees, or true for Sculta's 55 (true reads as 1).
+                let crease = self.num_optional(&map, "crease")?.unwrap_or(0.0);
+                let crease = if crease == 1.0 { 55.0 } else { crease };
+                if !crease.is_finite() || !(0.0..=180.0).contains(&crease) {
+                    return Err(EvalError::new(
+                        "`crease` must be an angle from 0 to 180 degrees",
+                        call.span,
+                    ));
+                }
+                mesh.geometry = ops::subsurf(&mesh.geometry, levels, crease);
+                if let Some(angle) = mesh.smooth {
+                    mesh.shade(angle);
+                }
+            }
+            "align" => {
+                let map = bind(call, &["axis", "mode", "val"], &["axis", "mode", "val"])?;
+                let axis = self.axis_arg(&map, "axis", 2, call.span)?;
+                let mode = match map.get("mode") {
+                    Some((expr, span)) => match self.eval_expr(expr)? {
+                        Value::Sym(word) | Value::Str(word)
+                            if ["min", "center", "max"].contains(&word.as_str()) =>
+                        {
+                            word
+                        }
+                        other => {
+                            return Err(EvalError::new(
+                                format!(
+                                    "align: mode must be min, center or max, found {}",
+                                    other.type_name()
+                                ),
+                                *span,
+                            ));
+                        }
+                    },
+                    None => "center".to_string(),
+                };
+                let val = self.num_optional(&map, "val")?.unwrap_or(0.0);
+                ops::align(&mut mesh.geometry, axis, &mode, val);
+            }
+            "align_z0" => {
+                let map = bind(call, &["z"], &["z"])?;
+                let z = self.num_optional(&map, "z")?.unwrap_or(0.0);
+                ops::align(&mut mesh.geometry, 2, "min", z);
+            }
+            "on" => {
+                let map = bind(call, &["base"], &["base"])?;
+                let base = self.mesh_arg(&map, "base", call.span)?;
+                let top = base.geometry.bounds().map(|(_, hi)| hi.z).unwrap_or(0.0);
+                ops::align(&mut mesh.geometry, 2, "min", top as f64);
+            }
+            "add" => {
+                // Bob's add is a boolean union; bobeRS keeps its documented
+                // concatenation, so at= copies are simply appended.
+                let map = bind(call, &["mesh"], &["mesh", "at"])?;
+                for copy in self.placed_copies(&map, call.span)? {
+                    mesh.geometry.append(&copy.geometry);
+                }
+            }
+            "cut" | "intersect" | "union" | "subtract" | "difference" => {
+                let map = bind(call, &["mesh"], &["mesh", "at"])?;
+                let other = self.tool_at(&map, call.span)?;
+                let op = match call.name.as_str() {
+                    "cut" | "subtract" | "difference" => BoolOp::Cut,
+                    "intersect" => BoolOp::Intersect,
+                    _ => BoolOp::Union,
+                };
+                mesh.geometry = boolean::boolean(&mesh.geometry, &other.geometry, op).map_err(
+                    |error| EvalError::new(format!("`{}` failed: {error}", call.name), call.span),
+                )?;
+            }
+            "join" => {
+                let map = bind(call, &["mesh"], &["mesh"])?;
+                let other = self.mesh_arg(&map, "mesh", call.span)?;
+                mesh.geometry.append(&other.geometry);
+            }
+            "smooth" => {
+                let map = bind(call, &["angle"], &["angle"])?;
+                let angle = self.num_optional(&map, "angle")?.unwrap_or(35.0);
+                mesh.shade(angle);
+            }
+            "flat" => {
+                bind(call, &[], &[])?;
+                mesh.shade(0.0);
+            }
+            "mat" | "material" => {
+                // Bob's first argument is the preset/name and color= is keyword-only;
+                // bobeRS also accepts a positional colour, as it always has.
+                let map = bind(
+                    call,
+                    &["name"],
+                    &[
+                        "name", "color", "metallic", "roughness", // stored
+                        "scale", "emission", "emissive", "transmission", "ior", "clearcoat",
+                        "sheen", "alpha", "depth", "shader", "color2", "bump", // checked, not stored
+                    ],
+                )?;
+                // The material fields bobeRS has are colour, metallic, roughness
+                // and emission; the rest are evaluated (so errors still surface)
+                // and ignored.
+                for key in [
+                    "scale", "transmission", "ior", "clearcoat", "sheen", "alpha", "depth",
+                    "shader", "color2", "bump",
+                ] {
+                    if let Some((expr, _)) = map.get(key) {
+                        let _ = self.eval_expr(expr)?;
+                    }
+                }
+                if let Some((expr, span)) = map.get("name") {
+                    let value = self.eval_expr(expr)?;
+                    match &value {
+                        Value::Str(name) | Value::Sym(name) => {
+                            if let Some(preset) = material_preset(name) {
+                                mesh.material = preset;
+                            } else if name.starts_with('#') {
+                                // A hex-looking name is a colour attempt: validate it.
+                                mesh.material.color = parse_color_str(name)
+                                    .map_err(|message| EvalError::new(message, *span))?;
+                            } else if let Ok(color) = parse_color_str(name) {
+                                mesh.material.color = color;
+                            }
+                            // Any other word is just a material name: no preset.
+                        }
+                        other => mesh.material.color = parse_color(other, *span)?,
+                    }
+                }
+                if let Some((expr, span)) = map.get("color") {
+                    let value = self.eval_expr(expr)?;
+                    mesh.material.color = parse_color(&value, *span)?;
+                }
+                if let Some(metallic) = self.num_optional(&map, "metallic")? {
+                    mesh.material.metallic = metallic.clamp(0.0, 1.0) as f32;
+                }
+                if let Some(roughness) = self.num_optional(&map, "roughness")? {
+                    mesh.material.roughness = roughness.clamp(0.0, 1.0) as f32;
+                }
+                if let Some((expr, span)) = map.get("emissive") {
+                    let value = self.eval_expr(expr)?;
+                    mesh.material.emissive = parse_color(&value, *span)?;
+                }
+                if let Some(emission) = self.num_optional(&map, "emission")? {
+                    mesh.material.emission = emission.max(0.0) as f32;
+                }
+            }
+            other => {
+                return Err(EvalError::new(format!("unknown operation `{other}`"), call.span));
+            }
+        }
+        Ok(Value::Mesh(mesh))
+    }
+
+    fn num_optional(
+        &mut self,
+        map: &HashMap<String, (&Expr, Span)>,
+        name: &str,
+    ) -> Result<Option<f64>, EvalError> {
+        let Some((expr, arg_span)) = map.get(name) else {
+            return Ok(None);
+        };
+        match self.eval_expr(expr)? {
+            value if as_num(&value).is_some() => Ok(Some(as_num(&value).unwrap())),
+            other => Err(EvalError::new(
+                format!("`{name}` must be a number, found {}", other.type_name()),
+                *arg_span,
+            )),
+        }
+    }
+
+    fn bool_optional(
+        &mut self,
+        map: &HashMap<String, (&Expr, Span)>,
+        name: &str,
+    ) -> Result<Option<bool>, EvalError> {
+        let Some((expr, arg_span)) = map.get(name) else {
+            return Ok(None);
+        };
+        match self.eval_expr(expr)? {
+            Value::Bool(b) => Ok(Some(b)),
+            Value::Num(n) => Ok(Some(n != 0.0)),
+            other => Err(EvalError::new(
+                format!("`{name}` must be a boolean, found {}", other.type_name()),
+                *arg_span,
+            )),
+        }
+    }
+
+    fn mesh_arg(
+        &mut self,
+        map: &HashMap<String, (&Expr, Span)>,
+        name: &str,
+        span: Span,
+    ) -> Result<MeshValue, EvalError> {
+        let Some((expr, arg_span)) = map.get(name) else {
+            return Err(EvalError::new(format!("missing argument `{name}`"), span));
+        };
+        match self.eval_expr(expr)? {
+            Value::Mesh(mesh) => Ok(mesh),
+            other => Err(EvalError::new(
+                format!("`{name}` must be a mesh, found {}", other.type_name()),
+                *arg_span,
+            )),
+        }
+    }
+
+    fn profile_arg(
+        &mut self,
+        map: &HashMap<String, (&Expr, Span)>,
+        span: Span,
+    ) -> Result<Vec<(f64, f64)>, EvalError> {
+        let Some((expr, arg_span)) = map.get("profile") else {
+            return Err(EvalError::new("missing argument `profile`", span));
+        };
+        let value = self.eval_expr(expr)?;
+        let Value::List(items) = value else {
+            return Err(EvalError::new(
+                format!("`profile` must be a list of (r, z) points, found {}", value.type_name()),
+                *arg_span,
+            ));
+        };
+        let mut profile = Vec::with_capacity(items.len());
+        for item in &items {
+            match item {
+                Value::Tuple(pair) | Value::List(pair) if pair.len() == 2 => {
+                    let (Value::Num(r), Value::Num(z)) = (&pair[0], &pair[1]) else {
+                        return Err(EvalError::new("profile points must be two numbers (r, z)", *arg_span));
+                    };
+                    if !r.is_finite() || !z.is_finite() || *r < 0.0 {
+                        return Err(EvalError::new(
+                            format!("profile point ({r}, {z}) is invalid: r must be >= 0"),
+                            *arg_span,
+                        ));
+                    }
+                    profile.push((*r, *z));
+                }
+                other => {
+                    return Err(EvalError::new(
+                        format!("profile points must be (r, z) pairs, found {}", other.type_name()),
+                        *arg_span,
+                    ));
+                }
+            }
+        }
+        if profile.len() < 2 {
+            return Err(EvalError::new("`profile` needs at least two points", *arg_span));
+        }
+        Ok(profile)
+    }
+
+    // ------------------------------------------------ shapes, placement, math
+
+    fn segs(&mut self, map: &HashMap<String, (&Expr, Span)>, span: Span) -> Result<usize, EvalError> {
+        self.num_optional(map, "segs")?.map_or(Ok(32), |value| segment_count(value, span))
+    }
+
+    fn axis_of(&mut self, map: &HashMap<String, (&Expr, Span)>, span: Span) -> Result<usize, EvalError> {
+        self.axis_arg(map, "axis", 2, span)
+    }
+
+    /// An axis argument (`x`/`y`/`z` or 0/1/2 as a word or string), or `default`.
+    fn axis_arg(
+        &mut self,
+        map: &HashMap<String, (&Expr, Span)>,
+        name: &str,
+        default: usize,
+        span: Span,
+    ) -> Result<usize, EvalError> {
+        let Some((expr, _)) = map.get(name) else {
+            return Ok(default);
+        };
+        match self.eval_expr(expr)? {
+            Value::Sym(word) | Value::Str(word) if word.len() == 1 && "xyzXYZ".contains(&word) => {
+                Ok(axis_index(&word))
+            }
+            other => Err(EvalError::new(
+                format!("axis must be x, y or z, not {}", other.type_name()),
+                span,
+            )),
+        }
+    }
+
+    /// A copy count for `array`/`radial`: 1 to 256, as Bob's `copies_of`.
+    fn copy_count(
+        &mut self,
+        map: &HashMap<String, (&Expr, Span)>,
+        default: f64,
+        span: Span,
+    ) -> Result<usize, EvalError> {
+        let n = self.num_optional(map, "n")?.unwrap_or(default);
+        if !n.is_finite() || n < 1.0 {
+            return Err(EvalError::new("count must be at least 1", span));
+        }
+        if n > MAX_COPIES as f64 {
+            return Err(EvalError::new("count must be at most 256", span));
+        }
+        Ok(n as usize)
+    }
+
+    /// Apply rot=, then z0= (by bounding box), then at= (a copy at each point):
+    /// the same order as Bob's `place`.
+    fn placed(
+        &mut self,
+        mut geometry: Geometry,
+        map: &HashMap<String, (&Expr, Span)>,
+        span: Span,
+    ) -> Result<Value, EvalError> {
+        if let Some(rot) = self.vec3_optional(map, "rot")? {
+            geometry.transform(euler_matrix(rot));
+        }
+        if let (Some(z0), Some((min, _))) = (self.num_optional(map, "z0")?, geometry.bounds()) {
+            geometry.transform(Mat4::from_translation(Vec3::new(0.0, 0.0, z0 as f32 - min.z)));
+        }
+        self.place_at(geometry, map, span)
+    }
+
+    /// The at= part of placement: one copy per point (boolean-unioned when
+    /// there are several), as Bob's `place` does.
+    fn place_at(
+        &mut self,
+        mut geometry: Geometry,
+        map: &HashMap<String, (&Expr, Span)>,
+        span: Span,
+    ) -> Result<Value, EvalError> {
+        if let Some(points) = self.placements_optional(map, "at")? {
+            if points.is_empty() {
+                return Err(EvalError::new("`at` needs at least one point", span));
+            }
+            if points.len() == 1 {
+                geometry.transform(Mat4::from_translation(points[0]));
+            } else {
+                let mut merged = translated(&geometry, points[0]);
+                for point in &points[1..] {
+                    merged = boolean::boolean(&merged, &translated(&geometry, *point), BoolOp::Union)
+                        .map_err(|error| {
+                            EvalError::new(format!("`at=` copies could not be unioned: {error}"), span)
+                        })?;
+                }
+                geometry = merged;
+            }
+        }
+        Ok(Value::Mesh(MeshValue::new(geometry, Material::default())))
+    }
+
+    fn vec3_optional(
+        &mut self,
+        map: &HashMap<String, (&Expr, Span)>,
+        name: &str,
+    ) -> Result<Option<Vec3>, EvalError> {
+        let Some((expr, span)) = map.get(name) else {
+            return Ok(None);
+        };
+        let value = self.eval_expr(expr)?;
+        point_of(&value)
+            .map(Some)
+            .ok_or_else(|| EvalError::new(format!("`{name}` must be (x, y, z)"), *span))
+    }
+
+    fn placements_optional(
+        &mut self,
+        map: &HashMap<String, (&Expr, Span)>,
+        name: &str,
+    ) -> Result<Option<Vec<Vec3>>, EvalError> {
+        let Some((expr, span)) = map.get(name) else {
+            return Ok(None);
+        };
+        let value = self.eval_expr(expr)?;
+        placements_of(&value)
+            .map(Some)
+            .ok_or_else(|| EvalError::new(format!("`{name}` must be (x,y,z) or a list of them"), *span))
+    }
+
+    fn points_arg(
+        &mut self,
+        map: &HashMap<String, (&Expr, Span)>,
+        name: &str,
+        span: Span,
+    ) -> Result<Vec<Vec3>, EvalError> {
+        let Some((expr, arg_span)) = map.get(name) else {
+            return Err(EvalError::new(format!("missing argument `{name}`"), span));
+        };
+        let value = self.eval_expr(expr)?;
+        match to_pts3(&value) {
+            Some(points) if !points.is_empty() => Ok(points),
+            _ => Err(EvalError::new(
+                format!("`{name}` must be a list of (x, y, z) points"),
+                *arg_span,
+            )),
+        }
+    }
+
+    fn radii_arg(
+        &mut self,
+        map: &HashMap<String, (&Expr, Span)>,
+        name: &str,
+        _span: Span,
+    ) -> Result<Vec<f64>, EvalError> {
+        let Some((expr, arg_span)) = map.get(name) else {
+            return Ok(vec![0.08]);
+        };
+        let bad = |found: &str| {
+            EvalError::new(
+                format!("`{name}` must be a radius or a list of radii, found {found}"),
+                *arg_span,
+            )
+        };
+        match self.eval_expr(expr)? {
+            Value::Num(r) => Ok(vec![r]),
+            Value::List(items) | Value::Tuple(items) => items
+                .iter()
+                .map(|item| match item {
+                    Value::Num(r) => Ok(*r),
+                    other => Err(bad(other.type_name())),
+                })
+                .collect(),
+            other => Err(bad(other.type_name())),
+        }
+    }
+
+    fn smooth_or_flat(&mut self, call: &Call, smooth: bool) -> Result<Value, EvalError> {
+        let mut positional = Vec::new();
+        let mut angle_arg = None;
+        for arg in &call.args {
+            match arg {
+                Arg::Positional(expr) => positional.push(self.eval_expr(expr)?),
+                Arg::Named { name, value, .. } if name == "angle" => {
+                    angle_arg = Some(self.eval_expr(value)?);
+                }
+                Arg::Named { name, .. } => {
+                    return Err(EvalError::new(
+                        format!("unknown option `{name}` for `{}`", call.name),
+                        call.span,
+                    ));
+                }
+            }
+        }
+        let angle = if smooth {
+            match angle_arg.as_ref().and_then(as_num) {
+                Some(angle) => angle,
+                None => positional.iter().find_map(as_num).unwrap_or(35.0),
+            }
+        } else {
+            0.0
+        };
+        if let Some(mut mesh) = positional.into_iter().find_map(|value| match value {
+            Value::Mesh(mesh) => Some(mesh),
+            _ => None,
+        }) {
+            mesh.shade(if smooth { angle } else { 0.0 });
+            return Ok(Value::Mesh(mesh));
+        }
+        self.default_smooth = Some(if smooth { angle } else { 0.0 });
+        Ok(Value::None)
+    }
+
+    fn inst(&mut self, call: &Call) -> Result<Value, EvalError> {
+        let map = bind(call, &["part", "at"], &["part", "at", "rot", "scale", "name"])?;
+        let source = self.mesh_arg(&map, "part", call.span)?;
+        let at = self.placements_optional(&map, "at")?.ok_or_else(|| {
+            EvalError::new("inst: at= must be (x,y,z) or a list of them", call.span)
+        })?;
+        if at.is_empty() {
+            return Err(EvalError::new("inst: at= needs at least one point", call.span));
+        }
+        let n = at.len();
+        let rotations = self.per_point_vec3(&map, "rot", n, Vec3::ZERO, call.span)?;
+        let scales = self.per_point_vec3(&map, "scale", n, Vec3::ONE, call.span)?;
+        let base = match map.get("name") {
+            Some((expr, _)) => match self.eval_expr(expr)? {
+                Value::Str(name) | Value::Sym(name) => name,
+                other => show(&other),
+            },
+            None => "inst".to_string(),
+        };
+        let share = if n > 1 {
+            let id = self.next_share;
+            self.next_share += 1;
+            Some(id)
+        } else {
+            None
+        };
+        for i in 0..n {
+            if scales[i].min_element() <= 0.0 || !scales[i].is_finite() {
+                return Err(EvalError::new("inst: scales must be above 0", call.span));
+            }
+            let matrix = Mat4::from_translation(at[i])
+                * euler_matrix(rotations[i])
+                * Mat4::from_scale(scales[i]);
+            let mut copy = source.clone();
+            copy.geometry.transform(matrix);
+            copy.apply_default_shading(self.default_smooth);
+            self.parts.push(Part {
+                name: Some(format!("{base}_{i}")),
+                geometry: copy.geometry,
+                material: copy.material,
+                group: None,
+                shared: share.map(|id| SharedMesh { id, transform: matrix }),
+            });
+        }
+        Ok(Value::Num(n as f64))
+    }
+
+    fn per_point_vec3(
+        &mut self,
+        map: &HashMap<String, (&Expr, Span)>,
+        name: &str,
+        n: usize,
+        default: Vec3,
+        span: Span,
+    ) -> Result<Vec<Vec3>, EvalError> {
+        let Some((expr, _)) = map.get(name) else {
+            return Ok(vec![default; n]);
+        };
+        let value = self.eval_expr(expr)?;
+        if let Value::Num(s) = value {
+            return Ok(vec![Vec3::splat(s as f32); n]);
+        }
+        if let Some(point) = point_of(&value) {
+            return Ok(vec![point; n]);
+        }
+        match &value {
+            Value::List(items) if items.len() == n => {
+                if let Some(points) = items.iter().map(point_of).collect::<Option<Vec<_>>>() {
+                    return Ok(points);
+                }
+            }
+            _ => {}
+        }
+        Err(EvalError::new(
+            format!("`{name}` needs one value or one for each at= point"),
+            span,
+        ))
+    }
+
+    /// The mesh argument, copied to every point of at= (one copy without it).
+    fn placed_copies(
+        &mut self,
+        map: &HashMap<String, (&Expr, Span)>,
+        span: Span,
+    ) -> Result<Vec<MeshValue>, EvalError> {
+        let other = self.mesh_arg(map, "mesh", span)?;
+        match self.placements_optional(map, "at")? {
+            None => Ok(vec![other]),
+            Some(points) if points.is_empty() => {
+                Err(EvalError::new("`at` needs at least one point", span))
+            }
+            Some(points) => Ok(points
+                .iter()
+                .map(|point| {
+                    let mut copy = other.clone();
+                    copy.geometry.transform(Mat4::from_translation(*point));
+                    copy
+                })
+                .collect()),
+        }
+    }
+
+    /// The cutter of cut/intersect/union: at= copies boolean-unioned first,
+    /// as Bob's `tool` does.
+    fn tool_at(
+        &mut self,
+        map: &HashMap<String, (&Expr, Span)>,
+        span: Span,
+    ) -> Result<MeshValue, EvalError> {
+        let mut copies = self.placed_copies(map, span)?;
+        let mut merged = copies.remove(0);
+        for copy in copies {
+            merged.geometry = boolean::boolean(&merged.geometry, &copy.geometry, BoolOp::Union)
+                .map_err(|error| {
+                    EvalError::new(format!("`at=` copies could not be unioned: {error}"), span)
+                })?;
+        }
+        Ok(merged)
+    }
+
+    fn group(&mut self, call: &Call) -> Result<Value, EvalError> {
+        let map = bind(call, &["path", "parts"], &["path", "parts", "pivot"])?;
+        let path = match map.get("path") {
+            Some((expr, span)) => match self.eval_expr(expr)? {
+                Value::Str(path) | Value::Sym(path) => path,
+                other => {
+                    return Err(EvalError::new(
+                        format!(
+                            "group: the path must be a word or string, found {}",
+                            other.type_name()
+                        ),
+                        *span,
+                    ));
+                }
+            },
+            None => String::new(),
+        };
+        // A name also takes inst's copies name_0, name_1, ... as in Bob.
+        let mut names: Vec<String> = Vec::new();
+        if let Some((expr, span)) = map.get("parts") {
+            match self.eval_expr(expr)? {
+                Value::List(items) | Value::Tuple(items) => {
+                    for item in &items {
+                        match item {
+                            Value::Str(name) | Value::Sym(name) => names.push(name.clone()),
+                            other => {
+                                return Err(EvalError::new(
+                                    format!(
+                                        "group: the parts must be words or strings, found {}",
+                                        other.type_name()
+                                    ),
+                                    *span,
+                                ));
+                            }
+                        }
+                    }
+                }
+                other => {
+                    return Err(EvalError::new(
+                        format!(
+                            "group: the parts must be a list of names, found {}",
+                            other.type_name()
+                        ),
+                        *span,
+                    ));
+                }
+            }
+        }
+        let mut found = 0;
+        for name in &names {
+            for part in &mut self.parts {
+                if let Some(part_name) = &part.name {
+                    if named(part_name, name) {
+                        part.group = Some(path.clone());
+                        found += 1;
+                    }
+                }
+            }
+        }
+        if path.is_empty() || found == 0 {
+            return Err(EvalError::new(
+                "group: needs a path and a list of parts made earlier, in quotes: \
+                 group(\"house/door\", [\"door\"], pivot=(x,y,z))",
+                call.span,
+            ));
+        }
+        if let Some(pivot) = self.vec3_optional(&map, "pivot")? {
+            self.group_pivots.push((path, pivot));
+        }
+        Ok(Value::None)
+    }
+
+    // ---------------------------------------------------------- animation
+
+    /// `rig("r6")` / `rig("r15")`: build the blocky rig, tag every part with
+    /// its joint group node and make it the rig `pose(...)` keys.
+    fn make_rig(&mut self, call: &Call) -> Result<Value, EvalError> {
+        let args = self.eval_args(call)?;
+        let name = args.word(0, "name").unwrap_or_else(|| "r6".to_string());
+        let rig = Rig::by_name(&name).ok_or_else(|| {
+            EvalError::new(
+                format!(
+                    "rig: unknown rig `{name}`{} (r6, r15)",
+                    closest(&name.to_ascii_lowercase(), &["r6", "r15"])
+                ),
+                call.span,
+            )
+        })?;
+        let scale = self.clip.part_scale as f32;
+        let rest = rig.world_transforms(&|_| Quat::IDENTITY);
+
+        // One group node per pose-tree node, its origin on the joint pivot
+        // (bob metres): the GLB then imports as a joint hierarchy.
+        let paths = rig.group_paths();
+        for (path, part) in &paths {
+            let pivot = match rig.joint_driving(part) {
+                Some(joint) => {
+                    let parent = rest.get(&joint.part0).copied().unwrap_or(Mat4::IDENTITY);
+                    let point = parent.transform_point3(Vec3::new(
+                        joint.c0_pos[0] as f32,
+                        joint.c0_pos[1] as f32,
+                        joint.c0_pos[2] as f32,
+                    ));
+                    anim::to_bob([point.x as f64, point.y as f64, point.z as f64]) * scale
+                }
+                None => Vec3::ZERO,
+            };
+            self.group_pivots.push((path.clone(), pivot));
+        }
+
+        for body in &rig.parts {
+            let [sx, sy, sz] = body.size;
+            // Roblox (X, Y, Z) -> bob (X, Z, Y), in metres.
+            let mut geometry = geom::box_mesh(
+                sx * self.clip.part_scale,
+                sz * self.clip.part_scale,
+                sy * self.clip.part_scale,
+                None,
+            );
+            geometry.transform(Mat4::from_translation(
+                anim::to_bob(body.center) * scale,
+            ));
+            let group = paths
+                .iter()
+                .find(|(_, part)| part == &body.name)
+                .map(|(path, _)| path.clone());
+            self.parts.push(Part {
+                name: Some(body.name.clone()),
+                geometry,
+                material: Material { color: body.color, ..Material::default() },
+                group,
+                shared: None,
+            });
+            self.rig_parts.push(self.parts.len() - 1);
+        }
+        self.clip.rig = Some(rig.name.clone());
+        self.rig = Some(rig.clone());
+        Ok(Value::Rig(rig))
+    }
+
+    /// `pose(t, "LeftShoulder", (rx, ry, rz), style=, dir=)`: key one joint's
+    /// euler at `t` seconds, interpolated with the key's easing.
+    fn pose(&mut self, call: &Call) -> Result<Value, EvalError> {
+        let args = self.eval_args(call)?;
+        let span = call.span;
+        let time = args.num(0, "t", span)?;
+        if !time.is_finite() {
+            return Err(EvalError::new("pose: t must be a finite time in seconds", span));
+        }
+        let joint = args.word(1, "joint").ok_or_else(|| {
+            EvalError::new(
+                "pose: needs a joint: pose(0.5, \"LeftShoulder\", (0, 0, 45))",
+                span,
+            )
+        })?;
+        let euler = args.point(2, "euler").ok_or_else(|| {
+            EvalError::new("pose: needs an euler angle (rx, ry, rz) in degrees", span)
+        })?;
+        let easing = easing_args(&args, span)?;
+        let part = match &self.rig {
+            Some(rig) => {
+                let index = rig.resolve_joint(&joint).ok_or_else(|| {
+                    EvalError::new(
+                        format!(
+                            "pose: the {} rig has no joint `{joint}` (joints: {})",
+                            rig.name,
+                            rig.joint_names().join(", ")
+                        ),
+                        span,
+                    )
+                })?;
+                rig.joints[index].part1.clone()
+            }
+            None => joint.clone(),
+        };
+        // A new keyframe is a snapshot of the pose around it (the nearest
+        // earlier key, else the nearest later one, else the rig's rest tree):
+        // keying one joint must not silently reset the others to identity.
+        let nearest = self
+            .clip
+            .keys
+            .iter()
+            .rev()
+            .find(|k| k.time <= time)
+            .or_else(|| self.clip.keys.first())
+            .map(|k| k.root.clone());
+        let default_tree = nearest.or_else(|| self.rig.as_ref().map(Rig::pose_tree));
+        let key = self.clip.key_mut(time, default_tree, None);
+        if key.root.find(&part).is_none() {
+            key.root.children.push(anim::PoseNode::identity(&part));
+        }
+        let node = key.root.find_mut(&part).expect("the part node exists");
+        node.set_euler([euler.x as f64, euler.y as f64, euler.z as f64], easing);
+        Ok(Value::None)
+    }
+
+    /// `clip(length=, fps=, loop=, name=, priority=, part_scale=)`.
+    fn clip_settings(&mut self, call: &Call) -> Result<Value, EvalError> {
+        let args = self.eval_args(call)?;
+        let span = call.span;
+        if let Some(length) = args.opt_num(0, "length", span)? {
+            if !length.is_finite() || length < 0.0 {
+                return Err(EvalError::new("clip: length must be 0 or more seconds", span));
+            }
+            self.clip.length = length;
+        }
+        if let Some(fps) = args.opt_num(1, "fps", span)? {
+            if !fps.is_finite() || fps <= 0.0 {
+                return Err(EvalError::new("clip: fps must be above 0", span));
+            }
+            self.clip.fps = fps;
+            self.scene.settings.fps = fps;
+        }
+        if let Some(looped) = args.flag(2, "loop") {
+            self.clip.looped = looped;
+        }
+        if let Some(name) = args.word(99, "name") {
+            self.clip.name = name;
+        }
+        if let Some(priority) = args.word(99, "priority") {
+            let matched = ANIM_PRIORITIES
+                .iter()
+                .find(|p| p.eq_ignore_ascii_case(&priority))
+                .copied();
+            match matched {
+                Some(priority) => self.clip.priority = priority.to_string(),
+                None => {
+                    return Err(EvalError::new(
+                        format!(
+                            "clip: unknown priority `{priority}`{}",
+                            closest(&priority, ANIM_PRIORITIES)
+                        ),
+                        span,
+                    ));
+                }
+            }
+        }
+        if let Some(scale) = args.opt_num(99, "part_scale", span)? {
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err(EvalError::new("clip: part_scale must be above 0", span));
+            }
+            self.clip.part_scale = scale;
+        }
+        Ok(Value::None)
+    }
+
+    /// `joints()`: the active rig's joint names; `joints(r)` for a rig value.
+    fn joints(&mut self, call: &Call) -> Result<Value, EvalError> {
+        let args = self.eval_args(call)?;
+        let names = match args.get(0, "rig") {
+            Some(Value::Rig(rig)) => rig.joint_names(),
+            Some(other) => {
+                return Err(EvalError::new(
+                    format!("joints: needs a rig, found {}", other.type_name()),
+                    call.span,
+                ));
+            }
+            None => match &self.rig {
+                Some(rig) => rig.joint_names(),
+                None => {
+                    return Err(EvalError::new(
+                        "joints: needs a rig: joints(rig(\"r6\"))",
+                        call.span,
+                    ));
+                }
+            },
+        };
+        Ok(Value::List(names.into_iter().map(Value::Str).collect()))
+    }
+
+    /// Move the rig's parts to their pose at the current time, once every
+    /// `pose(...)` key is known: `delta = W(posed) @ W(rest)^-1` per part,
+    /// converted from Roblox studs to bob metres.
+    fn apply_animation(&mut self) {
+        let Some(rig) = self.rig.clone() else { return };
+        let time = self.frame.time.unwrap_or(0.0);
+        let posed = rig.world_transforms(&|part| self.clip.sample_quat(part, time));
+        let rest = rig.world_transforms(&|_| Quat::IDENTITY);
+        let convert = anim::bob_matrix() * Mat4::from_scale(Vec3::splat(self.clip.part_scale as f32));
+        let inverse = convert.inverse();
+        for index in self.rig_parts.clone() {
+            let Some(part) = self.parts.get_mut(index) else { continue };
+            let Some(name) = part.name.clone() else { continue };
+            let (Some(&p), Some(&r)) = (posed.get(&name), rest.get(&name)) else { continue };
+            part.geometry.transform(convert * (p * r.inverse()) * inverse);
+        }
+    }
+
+    fn eval_args(&mut self, call: &Call) -> Result<CallArgs, EvalError> {
+        let mut pos = Vec::new();
+        let mut named = HashMap::new();
+        for arg in &call.args {
+            match arg {
+                Arg::Positional(expr) => pos.push(self.eval_expr(expr)?),
+                Arg::Named { name, value, .. } => {
+                    named.insert(name.clone(), self.eval_expr(value)?);
+                }
+            }
+        }
+        Ok(CallArgs { pos, named })
+    }
+
+    /// Bob's math builtins, resolved before shapes but after user `def`s.
+    fn math(&mut self, call: &Call) -> Result<Option<Value>, EvalError> {
+        const NAMES: &[&str] = &[
+            "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "floor",
+            "ceil", "round", "radians", "rad", "degrees", "deg", "exp", "log", "pow", "rand",
+            "int", "float", "lerp", "ease", "clamp", "min", "max", "len", "sum", "range",
+            "linspace", "resample", "spline", "str", "zip",
+        ];
+        if !NAMES.contains(&call.name.as_str()) {
+            return Ok(None);
+        }
+        let span = call.span;
+        let args = self.eval_args(call)?;
+        let value = match call.name.as_str() {
+            "sqrt" => {
+                let x = args.num(0, "x", span)?;
+                if x < 0.0 {
+                    return Err(EvalError::new("sqrt of a negative number", span));
+                }
+                Value::Num(x.sqrt())
+            }
+            "sin" => Value::Num(args.num(0, "x", span)?.sin()),
+            "cos" => Value::Num(args.num(0, "x", span)?.cos()),
+            "tan" => Value::Num(args.num(0, "x", span)?.tan()),
+            "asin" => Value::Num(unit_arg("asin", args.num(0, "x", span)?, span)?.asin()),
+            "acos" => Value::Num(unit_arg("acos", args.num(0, "x", span)?, span)?.acos()),
+            "atan" => Value::Num(args.num(0, "x", span)?.atan()),
+            "atan2" => Value::Num(args.num(0, "y", span)?.atan2(args.num(1, "x", span)?)),
+            "abs" => Value::Num(args.num(0, "x", span)?.abs()),
+            "floor" => Value::Num(args.num(0, "x", span)?.floor()),
+            "ceil" => Value::Num(args.num(0, "x", span)?.ceil()),
+            "round" => Value::Num(args.num(0, "x", span)?.round()),
+            "radians" | "rad" => Value::Num(args.num(0, "x", span)?.to_radians()),
+            "degrees" | "deg" => Value::Num(args.num(0, "x", span)?.to_degrees()),
+            "exp" => Value::Num(args.num(0, "x", span)?.exp()),
+            "log" => Value::Num(args.num(0, "x", span)?.ln()),
+            "pow" => Value::Num(args.num(0, "x", span)?.powf(args.num(1, "y", span)?)),
+            "rand" => {
+                let i = args.num(0, "i", span)?;
+                let seed = args.opt_num(1, "seed", span)?.unwrap_or(0.0);
+                if i != i.floor() || seed != seed.floor() || i.abs().max(seed.abs()) > 4294967296.0 {
+                    return Err(EvalError::new(
+                        "rand: i and seed must be whole numbers from -2^32 to 2^32",
+                        span,
+                    ));
+                }
+                let mixed = splitmix64((i + 0.0).to_bits() ^ splitmix64((seed + 0.0).to_bits()));
+                Value::Num(((mixed >> 11) as f64) * (1.0 / 9007199254740992.0))
+            }
+            "int" => Value::Num(args.num(0, "x", span)?.trunc()),
+            "float" => Value::Num(args.num(0, "x", span)?),
+            "lerp" => {
+                let a = args.num(0, "a", span)?;
+                Value::Num(a + (args.num(1, "b", span)? - a) * args.num(2, "x", span)?)
+            }
+            "ease" => {
+                let x = args.num(0, "x", span)?.clamp(0.0, 1.0);
+                Value::Num(x * x * (3.0 - x * 2.0))
+            }
+            "clamp" => Value::Num(
+                args.num(0, "x", span)?
+                    .clamp(args.num(1, "lo", span)?, args.num(2, "hi", span)?),
+            ),
+            "min" | "max" => {
+                let items: Vec<Value> = if args.pos.len() == 1 {
+                    match &args.pos[0] {
+                        Value::List(items) => items.clone(),
+                        other => vec![other.clone()],
+                    }
+                } else {
+                    args.pos.clone()
+                };
+                let mut best: Option<f64> = None;
+                for item in items {
+                    let n = as_num(&item).ok_or_else(|| {
+                        EvalError::new(format!("{} needs numbers", call.name), span)
+                    })?;
+                    best = Some(match best {
+                        None => n,
+                        Some(b) if call.name == "min" => b.min(n),
+                        Some(b) => b.max(n),
+                    });
+                }
+                Value::Num(best.ok_or_else(|| {
+                    EvalError::new(format!("{} of nothing", call.name), span)
+                })?)
+            }
+            "len" => match args.get(0, "x") {
+                Some(Value::List(items) | Value::Tuple(items)) => Value::Num(items.len() as f64),
+                Some(Value::Str(text)) => Value::Num(text.len() as f64),
+                _ => return Err(EvalError::new("len needs a list or a string", span)),
+            },
+            "sum" => match args.get(0, "x") {
+                Some(Value::List(items)) => {
+                    let mut total = 0.0;
+                    for item in items {
+                        let Some(n) = as_num(item) else {
+                            return Err(EvalError::new("sum needs numbers", span));
+                        };
+                        total += n;
+                    }
+                    Value::Num(total)
+                }
+                _ => return Err(EvalError::new("sum needs a list", span)),
+            },
+            "range" => {
+                let (lo, hi, step) = if args.pos.len() >= 2 {
+                    (
+                        args.num(0, "start", span)?,
+                        args.num(1, "stop", span)?,
+                        args.opt_num(2, "step", span)?.unwrap_or(1.0),
+                    )
+                } else {
+                    (0.0, args.num(0, "stop", span)?, 1.0)
+                };
+                if step == 0.0 {
+                    return Err(EvalError::new("range step is zero", span));
+                }
+                let mut out = Vec::new();
+                let mut x = lo;
+                while (step > 0.0 && x < hi - step * 1e-9) || (step < 0.0 && x > hi - step * 1e-9) {
+                    out.push(Value::Num(x));
+                    x += step;
+                    if out.len() > 1_000_000 {
+                        return Err(EvalError::new("range too long", span));
+                    }
+                }
+                return Ok(Some(Value::List(out)));
+            }
+            "linspace" => {
+                let lo = args.num(0, "start", span)?;
+                let hi = args.num(1, "stop", span)?;
+                let n = args.opt_num(2, "n", span)?.unwrap_or(10.0).max(0.0) as usize;
+                let mut out = Vec::new();
+                for i in 0..n {
+                    let t = if n > 1 { i as f64 / (n - 1) as f64 } else { 0.0 };
+                    out.push(Value::Num(lo + (hi - lo) * t));
+                }
+                return Ok(Some(Value::List(out)));
+            }
+            "resample" => {
+                let Some(points) = args.get(0, "pts").and_then(to_pts3) else {
+                    return Err(EvalError::new("resample: needs 2 or more points", span));
+                };
+                if points.len() < 2 {
+                    return Err(EvalError::new("resample: needs 2 or more points", span));
+                }
+                let n = count_of(
+                    args.opt_num(1, "segs", span)?.unwrap_or(24.0),
+                    1.0,
+                    65536.0,
+                    span,
+                )?;
+                let smooth = args.opt_num(99, "smooth", span)?.unwrap_or(0.0);
+                if !smooth.is_finite() || !(0.0..=1.0).contains(&smooth) {
+                    return Err(EvalError::new("resample: smooth must be between 0 and 1", span));
+                }
+                let path = if smooth > 0.0 { smooth_path(&points, smooth as f32) } else { points };
+                let cubic = args.named.get("cubic").is_none_or(truthy);
+                let out = sample_path(&path, n, cubic);
+                return Ok(Some(Value::List(out.iter().map(|p| point_value(*p)).collect())));
+            }
+            "spline" => {
+                let Some(points) = args.get(0, "pts").and_then(to_pts3) else {
+                    return Err(EvalError::new(
+                        "spline: points must be [(x,y), ...] or [(x,y,z), ...]",
+                        span,
+                    ));
+                };
+                let n = count_of(args.opt_num(1, "n", span)?.unwrap_or(8.0), 1.0, 256.0, span)?;
+                let closed = args.named.get("closed").is_some_and(truthy);
+                let out = spline_path(&points, n, closed);
+                return Ok(Some(Value::List(out.iter().map(|p| point_value(*p)).collect())));
+            }
+            "str" => Value::Str(args.pos.first().map(show).unwrap_or_else(|| "none".into())),
+            "zip" => match (args.pos.first(), args.pos.get(1)) {
+                (Some(Value::List(x)), Some(Value::List(y))) => {
+                    Value::List(x.iter().zip(y).map(|(a, b)| Value::List(vec![a.clone(), b.clone()])).collect())
+                }
+                _ => return Err(EvalError::new("zip needs two lists", span)),
+            },
+            other => unreachable!("`{other}` is listed in NAMES but not handled"),
+        };
+        Ok(Some(value))
+    }
+}
+
+/// Bare words that resolve to selector values, as Bob's fixed word list does.
+const SELECTOR_WORDS: &[&str] = &[
+    "x", "y", "z", "X", "Y", "Z", "min", "center", "max", "left", "right", "front", "back",
+    "top", "bottom", "up", "down", "vertical", "horizontal", "top_rim", "bottom_rim",
+    "outer_rim", "rim", "rims", "sharp", "convex", "concave", "all",
+];
+
+/// Unit names `units(...)` accepts, in any case (Bob's `UNITS` list).
+const UNIT_NAMES: &[&str] = &[
+    "m", "meter", "meters", "metre", "metres",
+    "mm", "millimeter", "millimeters", "millimetre", "millimetres",
+    "cm", "centimeter", "centimeters", "centimetre", "centimetres",
+    "um", "micron", "microns", "micrometer", "micrometers", "micrometre", "micrometres",
+    "in", "inch", "inches", "ft", "foot", "feet",
+];
+
+/// Euler XYZ in degrees (X applied first), as Bob's `Mat::euler_deg`.
+fn euler_matrix(degrees: Vec3) -> Mat4 {
+    Mat4::from_rotation_z(degrees.z.to_radians())
+        * Mat4::from_rotation_y(degrees.y.to_radians())
+        * Mat4::from_rotation_x(degrees.x.to_radians())
+}
+
+fn axis_index(word: &str) -> usize {
+    match word {
+        "x" | "X" => 0,
+        "y" | "Y" => 1,
+        _ => 2,
+    }
+}
+
+fn translated(geometry: &Geometry, offset: Vec3) -> Geometry {
+    let mut copy = geometry.clone();
+    copy.transform(Mat4::from_translation(offset));
+    copy
+}
+
+/// One point from a list/tuple of 2 to 4 numbers (missing z is 0), as Bob's `to_v3`.
+fn point_of(value: &Value) -> Option<Vec3> {
+    let (Value::List(items) | Value::Tuple(items)) = value else {
+        return None;
+    };
+    if items.len() < 2 || items.len() > 4 {
+        return None;
+    }
+    let mut coords = [0.0f32; 3];
+    for (slot, item) in coords.iter_mut().zip(items) {
+        let Value::Num(n) = item else {
+            return None;
+        };
+        *slot = *n as f32;
+    }
+    Some(Vec3::from(coords))
+}
+
+/// Bob's `placements`: one (x, y, z) or a list of them.
+fn placements_of(value: &Value) -> Option<Vec<Vec3>> {
+    match value {
+        Value::Tuple(items) => point_of(value)
+            .map(|point| vec![point])
+            .or_else(|| items.iter().map(point_of).collect()),
+        Value::List(items) => {
+            if items.iter().all(|item| matches!(item, Value::Num(_))) {
+                point_of(value).map(|point| vec![point])
+            } else {
+                items.iter().map(point_of).collect()
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A list or tuple of (x, y[, z]) points.
+fn to_pts3(value: &Value) -> Option<Vec<Vec3>> {
+    match value {
+        Value::List(items) | Value::Tuple(items) => items.iter().map(point_of).collect(),
+        _ => None,
+    }
+}
+
+fn point_value(point: Vec3) -> Value {
+    Value::Tuple(vec![
+        Value::Num(point.x as f64),
+        Value::Num(point.y as f64),
+        Value::Num(point.z as f64),
+    ])
+}
+
+/// Append every mesh in `value` (lists included) to `out`, as Bob's `gather`.
+fn gather_meshes(value: &Value, out: &mut Option<MeshValue>) {
+    match value {
+        Value::Mesh(mesh) => match out {
+            Some(joined) => joined.geometry.append(&mesh.geometry),
+            None => *out = Some(mesh.clone()),
+        },
+        Value::List(items) | Value::Tuple(items) => {
+            for item in items {
+                gather_meshes(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Bob's SplitMix64 mix, used by `rand(i, seed=)`.
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn unit_arg(name: &str, x: f64, span: Span) -> Result<f64, EvalError> {
+    if !(-1.0..=1.0).contains(&x) {
+        return Err(EvalError::new(format!("{name}: argument must be between -1 and 1"), span));
+    }
+    Ok(x.clamp(-1.0, 1.0))
+}
+
+/// A whole-number count: clamped into `lo..=hi`, as Bob's `count_of`.
+fn count_of(value: f64, lo: f64, hi: f64, span: Span) -> Result<usize, EvalError> {
+    if !value.is_finite() {
+        return Err(EvalError::new("count must be a finite number", span));
+    }
+    Ok(value.clamp(lo, hi) as usize)
+}
+
+/// The point a fraction `j / n` along the span p1..p2 of a centripetal
+/// Catmull-Rom curve (Bob's `span_at`, Barry and Goldman's pyramid).
+fn span_at(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, j: f32, n: f32) -> Vec3 {
+    let t1 = p1.distance(p0).sqrt().max(1e-9);
+    let t2 = t1 + p2.distance(p1).sqrt().max(1e-9);
+    let t3 = t2 + p3.distance(p2).sqrt().max(1e-9);
+    let t = t1 + (t2 - t1) * j / n;
+    let a1 = p0.lerp(p1, t / t1);
+    let a2 = p1.lerp(p2, (t - t1) / (t2 - t1));
+    let a3 = p2.lerp(p3, (t - t2) / (t3 - t2));
+    let b1 = a1.lerp(a2, t / t2);
+    let b2 = a2.lerp(a3, (t - t1) / (t3 - t1));
+    b1.lerp(b2, (t - t1) / (t2 - t1))
+}
+
+/// A smooth curve through the points (centripetal Catmull-Rom), `n` points
+/// per span; `closed` runs back to the first point. Bob's `spline`.
+fn spline_path(points: &[Vec3], n: usize, closed: bool) -> Vec<Vec3> {
+    let m = points.len();
+    if m < 3 || n < 2 {
+        return points.to_vec();
+    }
+    let spans = if closed { m } else { m - 1 };
+    let mut out = Vec::with_capacity(spans * n + 1);
+    for i in 0..spans {
+        let p1 = points[i];
+        let p2 = points[(i + 1) % m];
+        // Past an open end, mirror the neighbour so the curve runs straight out.
+        let p0 = if closed || i > 0 { points[(i + m - 1) % m] } else { p1 * 2.0 - p2 };
+        let p3 = if closed || i + 2 < m { points[(i + 2) % m] } else { p2 * 2.0 - p1 };
+        for j in 0..n {
+            out.push(span_at(p0, p1, p2, p3, j as f32, n as f32));
+        }
+    }
+    if !closed {
+        out.push(points[m - 1]);
+    }
+    out
+}
+
+/// One smoothing pass with fixed endpoints, reading the original neighbours.
+fn smooth_path(path: &[Vec3], amount: f32) -> Vec<Vec3> {
+    let mut out = Vec::with_capacity(path.len());
+    for (i, p) in path.iter().enumerate() {
+        if i == 0 || i + 1 == path.len() {
+            out.push(*p);
+        } else {
+            let q = *p * 0.48 + path[i - 1] * 0.26 + path[i + 1] * 0.26;
+            out.push(if amount >= 1.0 { q } else { p.lerp(q, amount) });
+        }
+    }
+    out
+}
+
+/// Open path with a fixed number of intervals, evenly spaced in the point
+/// index; `cubic` follows the spline curve, otherwise straight segments.
+fn sample_path(path: &[Vec3], intervals: usize, cubic: bool) -> Vec<Vec3> {
+    let mut out = Vec::with_capacity(intervals + 1);
+    if path.len() < 2 || intervals == 0 {
+        return out;
+    }
+    let last = path.len() - 1;
+    for j in 0..=intervals {
+        let u = (j as f32 / intervals as f32) * last as f32;
+        let i = (u.floor() as usize).min(last - 1);
+        let s = u - i as f32;
+        let a = path[i];
+        let b = path[i + 1];
+        if cubic {
+            // Past an open end, mirror the neighbour, as spline does.
+            let before = if i == 0 { a * 2.0 - b } else { path[i - 1] };
+            let after = if i + 1 == last { b * 2.0 - a } else { path[i + 2] };
+            out.push(span_at(before, a, b, after, s, 1.0));
+        } else {
+            out.push(a.lerp(b, s));
+        }
+    }
+    out
+}
+
+/// Bob's named material presets, mapped onto bobeRS's colour/metallic/roughness.
+fn material_preset(name: &str) -> Option<Material> {
+    let n = name.to_ascii_lowercase();
+    let has = |word: &str| n.contains(word);
+    let mut material = Material::default();
+    if has("steel") || has("chrome") || has("aluminum") || has("aluminium") || has("metal") {
+        let aluminium = has("aluminum") || has("aluminium");
+        material.metallic = 1.0;
+        material.roughness = if has("brushed") {
+            0.35
+        } else if has("chrome") {
+            0.05
+        } else {
+            0.2
+        };
+        material.color = if aluminium { [0.91, 0.92, 0.92] } else { [0.75, 0.76, 0.78] };
+    } else if has("gold") || has("brass") {
+        material.metallic = 1.0;
+        material.roughness = 0.2;
+        material.color = if has("brass") { [0.89, 0.72, 0.42] } else { [1.0, 0.78, 0.34] };
+    } else if has("copper") {
+        material.metallic = 1.0;
+        material.roughness = 0.25;
+        material.color = [0.95, 0.64, 0.54];
+    } else if has("glass") {
+        material.roughness = 0.0;
+        material.color = [0.98, 0.99, 1.0];
+    } else if has("water") {
+        material.roughness = 0.0;
+        material.color = [0.45, 0.8, 0.85];
+    } else if has("plastic") {
+        material.roughness = 0.35;
+    } else if has("rubber") {
+        material.roughness = 0.9;
+        material.color = [0.05, 0.05, 0.05];
+    } else if has("ceramic") || has("porcelain") {
+        material.roughness = 0.15;
+        material.color = [0.92, 0.91, 0.88];
+    } else if has("wood") || has("oak") || has("walnut") {
+        material.roughness = 0.55;
+        material.color =
+            if has("walnut") { [0.33, 0.2, 0.12] } else { [0.62, 0.43, 0.25] };
+    } else if has("marble") {
+        material.roughness = 0.12;
+        material.color = [0.93, 0.92, 0.9];
+    } else if has("concrete") || has("stone") {
+        material.roughness = 0.85;
+        material.color = [0.55, 0.54, 0.52];
+    } else if has("fabric") || has("velvet") || has("cloth") {
+        material.roughness = 0.95;
+    } else if has("neon") || has("emit") || has("lamp") {
+        material.roughness = 0.4;
+    } else {
+        return None;
+    }
+    Some(material)
+}
+
+/// Bob's keyword aliases, resolved against what a call actually accepts.
+fn resolve_alias(name: &str, allowed: &[&str]) -> String {
+    if allowed.contains(&name) {
+        return name.to_string();
+    }
+    let target = match name {
+        "radius" => "r",
+        "segments" | "sides" => "segs",
+        "width" => "w",
+        "depth" => "d",
+        "height" => "h",
+        "thickness" | "wall" => "t",
+        "rotate" => "rot",
+        "center" => "at",
+        "count" => "n",
+        "subdivisions" | "level" => "levels",
+        "outer" | "r_out" => "ro",
+        "inner" | "r_in" => "ri",
+        "major" => "R",
+        "points" | "pts" => "path",
+        _ => return name.to_string(),
+    };
+    if allowed.contains(&target) { target.to_string() } else { name.to_string() }
+}
+
+/// Evaluated arguments of a math or scene call.
+struct CallArgs {
+    pos: Vec<Value>,
+    named: HashMap<String, Value>,
+}
+
+impl CallArgs {
+    fn get(&self, index: usize, name: &str) -> Option<&Value> {
+        self.pos.get(index).or_else(|| self.named.get(name))
+    }
+
+    fn num(&self, index: usize, name: &str, span: Span) -> Result<f64, EvalError> {
+        let Some(value) = self.get(index, name) else {
+            return Err(EvalError::new(format!("missing argument `{name}`"), span));
+        };
+        as_num(value).ok_or_else(|| {
+            EvalError::new(format!("`{name}` must be a number, found {}", value.type_name()), span)
+        })
+    }
+
+    fn opt_num(&self, index: usize, name: &str, span: Span) -> Result<Option<f64>, EvalError> {
+        match self.get(index, name) {
+            None => Ok(None),
+            Some(value) => as_num(value).map(Some).ok_or_else(|| {
+                EvalError::new(
+                    format!("`{name}` must be a number, found {}", value.type_name()),
+                    span,
+                )
+            }),
+        }
+    }
+
+    /// A word or string argument (`axis=z`, `kind="area"`).
+    fn word(&self, index: usize, name: &str) -> Option<String> {
+        match self.get(index, name) {
+            Some(Value::Str(text)) | Some(Value::Sym(text)) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
+    /// A point: a tuple/list of 2 to 4 numbers.
+    fn point(&self, index: usize, name: &str) -> Option<Vec3> {
+        self.get(index, name).and_then(point_of)
+    }
+
+    /// A colour: a hex/name string or (r, g, b).
+    fn color(
+        &self,
+        index: usize,
+        name: &str,
+        span: Span,
+    ) -> Result<Option<[f32; 3]>, EvalError> {
+        match self.get(index, name) {
+            None => Ok(None),
+            Some(value) => parse_color(value, span).map(Some),
+        }
+    }
+
+    /// A boolean flag; numbers count as Bob's 1/0.
+    fn flag(&self, index: usize, name: &str) -> Option<bool> {
+        match self.get(index, name) {
+            Some(Value::Bool(flag)) => Some(*flag),
+            Some(value) => as_num(value).map(|n| n != 0.0),
+            None => None,
+        }
+    }
+}
+
+/// Bob's `binop`: one function per operator pair, with overloading.
+fn binop(op: BinOp, a: Value, b: Value, span: Span) -> Result<Value, EvalError> {
+    if let (Some(x), Some(y)) = (as_num(&a), as_num(&b)) {
+        let value = match op {
+            BinOp::Add => x + y,
+            BinOp::Sub => x - y,
+            BinOp::Mul => x * y,
+            BinOp::Div => {
+                if y == 0.0 {
+                    return Err(EvalError::new("division by zero", span));
+                }
+                x / y
+            }
+            BinOp::FloorDiv => {
+                if y == 0.0 {
+                    return Err(EvalError::new("division by zero", span));
+                }
+                (x / y).floor()
+            }
+            BinOp::Mod => {
+                if y == 0.0 {
+                    return Err(EvalError::new("modulo by zero", span));
+                }
+                x - y * (x / y).floor()
+            }
+            BinOp::Pow => x.powf(y),
+            BinOp::Eq => return Ok(Value::Bool(x == y)),
+            BinOp::Ne => return Ok(Value::Bool(x != y)),
+            BinOp::Lt => return Ok(Value::Bool(x < y)),
+            BinOp::Le => return Ok(Value::Bool(x <= y)),
+            BinOp::Gt => return Ok(Value::Bool(x > y)),
+            BinOp::Ge => return Ok(Value::Bool(x >= y)),
+            BinOp::And | BinOp::Or => unreachable!("short-circuited before binop"),
+        };
+        return Ok(Value::Num(value));
+    }
+    match (a, b) {
+        (Value::Str(x), y) if op == BinOp::Add => Ok(Value::Str(format!("{x}{}", show(&y)))),
+        (x, Value::Str(y)) if op == BinOp::Add => Ok(Value::Str(format!("{}{y}", show(&x)))),
+        (Value::Str(x), Value::Str(y)) if op == BinOp::Eq => Ok(Value::Bool(x == y)),
+        (Value::List(mut x), Value::List(y)) if op == BinOp::Add => {
+            x.extend(y);
+            Ok(Value::List(x))
+        }
+        (Value::Tuple(x), Value::Tuple(y)) if op == BinOp::Add => {
+            let mut out = x;
+            out.extend(y);
+            Ok(Value::List(out))
+        }
+        (Value::List(x) | Value::Tuple(x), Value::Num(s)) if op == BinOp::Mul || op == BinOp::Div => {
+            let mut out = Vec::with_capacity(x.len());
+            for v in x {
+                match v {
+                    Value::Num(n) => out.push(Value::Num(if op == BinOp::Mul { n * s } else { n / s })),
+                    _ => return Err(EvalError::new("vector arithmetic needs numbers", span)),
+                }
+            }
+            Ok(Value::List(out))
+        }
+        (Value::Mesh(x), Value::Mesh(y)) => {
+            let bool_op = match op {
+                BinOp::Add => BoolOp::Union,
+                BinOp::Sub => BoolOp::Cut,
+                BinOp::Mul => BoolOp::Intersect,
+                _ => {
+                    return Err(EvalError::new(
+                        format!("cannot apply {} to meshes", op.name()),
+                        span,
+                    ));
+                }
+            };
+            let MeshValue { geometry, material, smooth } = x;
+            let geometry = boolean::boolean(&geometry, &y.geometry, bool_op)
+                .map_err(|error| EvalError::new(format!("`{}` failed: {error}", op.name()), span))?;
+            Ok(Value::Mesh(MeshValue { geometry, material, smooth }))
+        }
+        (a, b) => Err(EvalError::new(
+            format!("cannot apply '{}' to a {} and a {}", op.name(), a.type_name(), b.type_name()),
+            span,
+        )),
+    }
+}
+
+/// `a[i]`: lists and tuples index with wrapping for negative numbers.
+fn index_value(base: Value, index: Value, span: Span) -> Result<Value, EvalError> {
+    match (&base, &index) {
+        (Value::List(items) | Value::Tuple(items), Value::Num(n)) => {
+            let mut k = *n as i64;
+            if k < 0 {
+                k += items.len() as i64;
+            }
+            if k < 0 || k as usize >= items.len() {
+                return Err(EvalError::new(
+                    format!("index {} out of range (length {})", fmt_num(*n), items.len()),
+                    span,
+                ));
+            }
+            Ok(items[k as usize].clone())
+        }
+        (base, _) => Err(EvalError::new(format!("cannot index a {}", base.type_name()), span)),
+    }
+}
+
+/// Map positional and named arguments onto parameter names.
+fn bind<'a>(
+    call: &'a Call,
+    order: &[&str],
+    allowed: &[&str],
+) -> Result<HashMap<String, (&'a Expr, Span)>, EvalError> {
+    let mut map: HashMap<String, (&Expr, Span)> = HashMap::new();
+    let mut next = 0;
+    for arg in &call.args {
+        match arg {
+            Arg::Positional(expr) => {
+                if next >= order.len() {
+                    return Err(EvalError::new(
+                        format!("too many arguments to `{}` (at most {})", call.name, order.len()),
+                        call.span,
+                    ));
+                }
+                let name = order[next].to_string();
+                next += 1;
+                if map.insert(name.clone(), (expr, call.span)).is_some() {
+                    return Err(EvalError::new(format!("argument `{name}` given twice"), call.span));
+                }
+            }
+            Arg::Named { name, value, span } => {
+                let name = resolve_alias(name, allowed);
+                if !allowed.contains(&name.as_str()) {
+                    return Err(EvalError::new(
+                        format!(
+                            "unknown option `{name}` for `{}`{}",
+                            call.name,
+                            closest(&name, allowed)
+                        ),
+                        *span,
+                    ));
+                }
+                if map.insert(name.clone(), (value, *span)).is_some() {
+                    return Err(EvalError::new(format!("argument `{name}` given twice"), *span));
+                }
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn positive(value: f64, name: &str, span: Span) -> Result<(), EvalError> {
+    if value.is_finite() && value > 0.0 {
+        Ok(())
+    } else {
+        Err(EvalError::new(format!("`{name}` must be a positive number, got {value}"), span))
+    }
+}
+
+fn segment_count(value: f64, span: Span) -> Result<usize, EvalError> {
+    if !value.is_finite() || value < 3.0 {
+        return Err(EvalError::new("`segs` must be at least 3", span));
+    }
+    if value > 4096.0 {
+        return Err(EvalError::new("`segs` is too large (max 4096)", span));
+    }
+    Ok(value.round() as usize)
+}
+
+const NAMED_COLORS: &[(&str, [f32; 3])] = &[
+    ("white", [1.0, 1.0, 1.0]),
+    ("black", [0.0, 0.0, 0.0]),
+    ("gray", [0.5, 0.5, 0.5]),
+    ("grey", [0.5, 0.5, 0.5]),
+    ("red", [0.8, 0.1, 0.1]),
+    ("green", [0.2, 0.6, 0.2]),
+    ("blue", [0.2, 0.3, 0.8]),
+    ("yellow", [0.9, 0.8, 0.2]),
+    ("orange", [0.9, 0.5, 0.15]),
+    ("purple", [0.5, 0.2, 0.6]),
+    ("brown", [0.45, 0.28, 0.16]),
+    ("pink", [0.9, 0.5, 0.6]),
+    ("teal", [0.1, 0.5, 0.5]),
+    ("steel", [0.6, 0.62, 0.65]),
+    ("ceramic", [0.93, 0.91, 0.86]),
+    ("wood", [0.55, 0.38, 0.22]),
+];
+
+fn parse_color(value: &Value, span: Span) -> Result<[f32; 3], EvalError> {
+    match value {
+        Value::Str(text) => parse_color_str(text).map_err(|message| EvalError::new(message, span)),
+        Value::Tuple(items) | Value::List(items) => {
+            if items.len() != 3 {
+                return Err(EvalError::new("a colour needs three numbers (r, g, b)", span));
+            }
+            let mut color = [0.0f32; 3];
+            for (slot, item) in color.iter_mut().zip(items) {
+                let Value::Num(n) = item else {
+                    return Err(EvalError::new("colour components must be numbers", span));
+                };
+                *slot = (*n as f32).clamp(0.0, 1.0);
+            }
+            Ok(color)
+        }
+        other => Err(EvalError::new(
+            format!("colour must be a string or (r, g, b), found {}", other.type_name()),
+            span,
+        )),
+    }
+}
+
+fn parse_color_str(text: &str) -> Result<[f32; 3], String> {
+    if let Some(hex) = text.strip_prefix('#') {
+        let digits: Vec<u8> = hex
+            .chars()
+            .map(|c| c.to_digit(16).map(|d| d as u8).ok_or_else(|| format!("`{c}` is not a hex digit")))
+            .collect::<Result<_, _>>()
+            .map_err(|message| format!("invalid colour `{text}`: {message}"))?;
+        return match digits.len() {
+            3 => Ok([
+                (digits[0] * 17) as f32 / 255.0,
+                (digits[1] * 17) as f32 / 255.0,
+                (digits[2] * 17) as f32 / 255.0,
+            ]),
+            6 => Ok([
+                (digits[0] * 16 + digits[1]) as f32 / 255.0,
+                (digits[2] * 16 + digits[3]) as f32 / 255.0,
+                (digits[4] * 16 + digits[5]) as f32 / 255.0,
+            ]),
+            _ => Err(format!("hex colour `{text}` must be #rgb or #rrggbb")),
+        };
+    }
+    let lower = text.to_ascii_lowercase();
+    NAMED_COLORS
+        .iter()
+        .find(|(name, _)| *name == lower)
+        .map(|(_, color)| *color)
+        .ok_or_else(|| format!("unknown colour `{text}`"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::tokenize;
+    use crate::parser::parse_program;
+
+    fn eval_src(source: &str) -> Result<EvalOutput, EvalError> {
+        let tokens = tokenize(source).unwrap();
+        let program = parse_program(&tokens).unwrap();
+        eval(&program)
+    }
+
+    fn num(source: &str) -> f64 {
+        match eval_src(&format!("v = {source}")).unwrap().vars.get("v") {
+            Some(Value::Num(n)) => *n,
+            other => panic!("{source}: expected a number, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn builds_shapes_with_positional_and_named_args() {
+        let out = eval_src("box(2, 1, 1, z0=0)\ncylinder(0.2, 1, segs=8)").unwrap();
+        assert_eq!(out.parts.len(), 2);
+        assert!((out.parts[0].geometry.bounds().unwrap().0.z - 0.0).abs() < 1e-6);
+        assert_eq!(out.parts[1].geometry.triangle_count(), 4 * 8);
+    }
+
+    #[test]
+    fn resolves_variables_and_arithmetic() {
+        let out = eval_src("w = 1 + 2 * 3\nbox(w, 1, 1)").unwrap();
+        let (min, max) = out.parts[0].geometry.bounds().unwrap();
+        assert!((max.x - min.x - 7.0).abs() < 1e-5);
+        assert!(matches!(out.vars.get("w"), Some(Value::Num(7.0))));
+    }
+
+    #[test]
+    fn add_concatenates_meshes() {
+        let out = eval_src("box(1,1,1) | add(box(1,1,1) | move(0,0,2))").unwrap();
+        assert_eq!(out.parts[0].geometry.triangle_count(), 24);
+        assert_eq!(out.parts[0].geometry.stats().shells, 2);
+    }
+
+    #[test]
+    fn boolean_operations_cut_union_and_intersect() {
+        let out = eval_src("box(2,2,2) | cut(box(1,1,1) | move(0.5,0.5,0.5))").unwrap();
+        let stats = out.parts[0].geometry.stats();
+        assert!(stats.watertight(), "{stats:?}");
+        assert!((stats.volume - 7.0).abs() < 1e-4, "cut volume {}", stats.volume);
+
+        let out = eval_src("box(2,2,2) | union(box(1,1,1) | move(1,0,0))").unwrap();
+        let stats = out.parts[0].geometry.stats();
+        assert!(stats.watertight(), "{stats:?}");
+        assert_eq!(stats.shells, 1);
+        assert!((stats.volume - 8.5).abs() < 1e-4, "union volume {}", stats.volume);
+
+        // join is a plain concatenation, not a boolean: overlapping shells stay.
+        let out = eval_src("box(2,2,2) | join(box(1,1,1) | move(1,0,0))").unwrap();
+        let stats = out.parts[0].geometry.stats();
+        assert!(stats.watertight(), "{stats:?}");
+        assert_eq!(stats.shells, 2);
+        assert!((stats.volume - 9.0).abs() < 1e-4, "join volume {}", stats.volume);
+
+        let out = eval_src("box(2,2,2) | intersect(box(1,1,1) | move(1,0,0))").unwrap();
+        let stats = out.parts[0].geometry.stats();
+        assert!(stats.watertight(), "{stats:?}");
+        assert!((stats.volume - 0.5).abs() < 1e-4, "intersect volume {}", stats.volume);
+    }
+
+    #[test]
+    fn booleans_keep_the_left_material() {
+        let out = eval_src("box(2,2,2) | mat(color=\"red\") | cut(box(1,1,1))").unwrap();
+        assert_eq!(out.parts[0].material.color, [0.8, 0.1, 0.1]);
+    }
+
+    #[test]
+    fn mat_sets_colour_positional_and_named() {
+        let out = eval_src("box(1,1,1) | mat(\"#ff0000\")\nbox(1,1,1) | mat(color=(0, 0.5, 1), roughness=0.2)").unwrap();
+        assert_eq!(out.parts[0].material.color, [1.0, 0.0, 0.0]);
+        assert_eq!(out.parts[1].material.color, [0.0, 0.5, 1.0]);
+        assert!((out.parts[1].material.roughness - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn transforms_apply_in_pipe_order() {
+        let out = eval_src("box(1,1,1) | rot(0,0,90) | move(1,0,0)").unwrap();
+        let (min, max) = out.parts[0].geometry.bounds().unwrap();
+        // A unit box rotated 90 deg about Z then moved +X by 1.
+        assert!((min.x - 0.5).abs() < 1e-5, "min {min:?}");
+        assert!((max.x - 1.5).abs() < 1e-5, "max {max:?}");
+        assert!((min.y + 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn revolve_accepts_a_variable_profile() {
+        let out = eval_src("p = [(0,0), (0.5,0), (0.5,1), (0,1)]\nm = revolve(p, segs=32)").unwrap();
+        let stats = out.parts[0].geometry.stats();
+        assert!(stats.watertight());
+        assert_eq!(stats.shells, 1);
+    }
+
+    #[test]
+    fn each_mesh_statement_is_a_part_in_order() {
+        let out = eval_src("a = box(1,1,1)\nb = a | move(0,0,1)\nb").unwrap();
+        assert_eq!(out.parts.len(), 3);
+        assert_eq!(out.parts[0].name.as_deref(), Some("a"));
+        assert_eq!(out.parts[1].name.as_deref(), Some("b"));
+        assert_eq!(out.parts[2].name, None);
+    }
+
+    #[test]
+    fn reports_undefined_variable_with_position() {
+        let err = eval_src("box(w, 1, 1)").unwrap_err();
+        assert_eq!((err.span.unwrap().line, err.span.unwrap().col), (1, 5));
+        assert!(err.to_string().contains("undefined variable `w`"), "{err}");
+    }
+
+    #[test]
+    fn reports_unknown_function_and_option() {
+        let err = eval_src("dodecahedron(1)").unwrap_err();
+        assert!(err.to_string().contains("unknown function `dodecahedron`"), "{err}");
+
+        let err = eval_src("box(1, 1, 1, weird=2)").unwrap_err();
+        assert!(err.to_string().contains("unknown option `weird`"), "{err}");
+    }
+
+    #[test]
+    fn reports_missing_and_duplicate_arguments() {
+        let err = eval_src("revolve()").unwrap_err();
+        assert!(err.to_string().contains("missing argument `profile`"), "{err}");
+
+        let err = eval_src("box(1, 2, 3, w=4)").unwrap_err();
+        assert!(err.to_string().contains("argument `w` given twice"), "{err}");
+    }
+
+    #[test]
+    fn reports_type_errors() {
+        let err = eval_src("w = \"wide\"\nbox(w, 1, 1)").unwrap_err();
+        assert!(err.to_string().contains("`w` must be a number, found string"), "{err}");
+
+        let err = eval_src("box(1,1,1) | add(2)").unwrap_err();
+        assert!(err.to_string().contains("`mesh` must be a mesh"), "{err}");
+    }
+
+    #[test]
+    fn reports_bad_geometry_values() {
+        let err = eval_src("box(-1, 1, 1)").unwrap_err();
+        assert!(err.to_string().contains("`w` must be a positive number"), "{err}");
+
+        let err = eval_src("cylinder(1, 1, segs=2)").unwrap_err();
+        assert!(err.to_string().contains("`segs` must be at least 3"), "{err}");
+    }
+
+    #[test]
+    fn reports_operation_without_mesh() {
+        let err = eval_src("move(1, 2, 3)").unwrap_err();
+        assert!(err.to_string().contains("is an operation"), "{err}");
+
+        let err = eval_src("w = 1 | move(1,2,3)").unwrap_err();
+        assert!(err.to_string().contains("needs a mesh before it"), "{err}");
+    }
+
+    #[test]
+    fn reports_division_by_zero() {
+        let err = eval_src("w = 1 / 0").unwrap_err();
+        assert!(err.to_string().contains("division by zero"), "{err}");
+    }
+
+    #[test]
+    fn reports_bad_colours() {
+        let err = eval_src("box(1,1,1) | mat(\"#zzz\")").unwrap_err();
+        assert!(err.to_string().contains("not a hex digit"), "{err}");
+
+        let err = eval_src("box(1,1,1) | mat(color=\"mauve\")").unwrap_err();
+        assert!(err.to_string().contains("unknown colour `mauve`"), "{err}");
+    }
+
+    // ------------------------------------------------------------ T1 tests
+
+    #[test]
+    fn arithmetic_follows_bob() {
+        assert_eq!(num("2 + 3 * 4"), 14.0);
+        assert_eq!(num("7 // 2"), 3.0);
+        assert_eq!(num("7 % 3"), 1.0);
+        // Bob's modulo is floored, so it keeps the divisor's sign.
+        assert_eq!(num("-7 % 3"), 2.0);
+        assert_eq!(num("2 ** 10"), 1024.0);
+        assert_eq!(num("2 ** 3 ** 2"), 512.0);
+        // ** binds tighter than unary minus: -2**2 = -4.
+        assert_eq!(num("-2 ** 2"), -4.0);
+        assert_eq!(num("2 ** -1"), 0.5);
+        assert_eq!(num("(1 + 2) * 3"), 9.0);
+    }
+
+    #[test]
+    fn comparisons_return_booleans_and_do_not_chain() {
+        assert!(matches!(eval_src("v = 1 < 2").unwrap().vars.get("v"), Some(Value::Bool(true))));
+        assert!(matches!(eval_src("v = 2 <= 1").unwrap().vars.get("v"), Some(Value::Bool(false))));
+        assert!(matches!(eval_src("v = 1 == 1").unwrap().vars.get("v"), Some(Value::Bool(true))));
+        assert!(matches!(eval_src("v = 1 != 1").unwrap().vars.get("v"), Some(Value::Bool(false))));
+    }
+
+    #[test]
+    fn and_or_short_circuit_and_return_an_operand() {
+        assert_eq!(num("1 and 2"), 2.0);
+        assert_eq!(num("0 and 2"), 0.0);
+        assert_eq!(num("1 or 2"), 1.0);
+        assert_eq!(num("0 or 2"), 2.0);
+        // The right side is not evaluated when short-circuited.
+        assert_eq!(num("0 and nope"), 0.0);
+        assert_eq!(num("1 or nope"), 1.0);
+        // not returns a boolean, and binds looser than comparisons.
+        assert!(matches!(eval_src("v = not 1 == 2").unwrap().vars.get("v"), Some(Value::Bool(true))));
+    }
+
+    #[test]
+    fn ternary_picks_a_branch() {
+        assert_eq!(num("10 if 1 else 20"), 10.0);
+        assert_eq!(num("10 if 0 else 20"), 20.0);
+        assert_eq!(num("1 if 0 else 2 if 1 else 3"), 2.0);
+    }
+
+    #[test]
+    fn index_reads_lists_and_wraps_negatives() {
+        assert_eq!(num("[10, 20, 30][1]"), 20.0);
+        assert_eq!(num("[10, 20, 30][-1]"), 30.0);
+        let err = eval_src("a = [1]\na[2]").unwrap_err();
+        assert!(err.to_string().contains("index 2 out of range (length 1)"), "{err}");
+        let err = eval_src("a = 1\na[0]").unwrap_err();
+        assert!(err.to_string().contains("cannot index a number"), "{err}");
+    }
+
+    #[test]
+    fn strings_lists_and_tuples_have_bob_operators() {
+        assert!(matches!(eval_src("v = \"a\" + 2").unwrap().vars.get("v"), Some(Value::Str(s)) if s == "a2"));
+        assert!(matches!(eval_src("v = 2 + \"a\"").unwrap().vars.get("v"), Some(Value::Str(s)) if s == "2a"));
+        assert!(matches!(eval_src("v = \"a\" == \"a\"").unwrap().vars.get("v"), Some(Value::Bool(true))));
+        assert!(matches!(
+            eval_src("v = [1] + [2, 3]").unwrap().vars.get("v"),
+            Some(Value::List(items)) if items.len() == 3
+        ));
+        assert!(matches!(
+            eval_src("v = [1, 2] * 2").unwrap().vars.get("v"),
+            Some(Value::List(items)) if matches!(&items[1], Value::Num(n) if *n == 4.0)
+        ));
+        // A list of non-numbers cannot be scaled.
+        let err = eval_src("v = [\"a\"] * 2").unwrap_err();
+        assert!(err.to_string().contains("vector arithmetic needs numbers"), "{err}");
+    }
+
+    #[test]
+    fn mesh_addition_is_a_boolean_union() {
+        let out = eval_src("a = box(2,2,2)\nb = box(1,1,1) | move(1,0,0)\nm = a + b").unwrap();
+        let stats = out.parts.last().unwrap().geometry.stats();
+        assert!(stats.watertight(), "{stats:?}");
+        assert_eq!(stats.shells, 1);
+        assert!((stats.volume - 8.5).abs() < 1e-4, "union volume {}", stats.volume);
+
+        let out = eval_src("a = box(2,2,2)\nb = box(1,1,1)\nm = a - b").unwrap();
+        let stats = out.parts.last().unwrap().geometry.stats();
+        assert!((stats.volume - 7.0).abs() < 1e-4, "cut volume {}", stats.volume);
+    }
+
+    #[test]
+    fn def_makes_a_function_with_defaults_and_recursion() {
+        let source = "def double(x) = x * 2\ndef add(a, b=10) = a + b\nv = double(3) + add(1)\nw = add(1, b=2)";
+        let out = eval_src(source).unwrap();
+        assert!(matches!(out.vars.get("v"), Some(Value::Num(n)) if *n == 17.0));
+        assert!(matches!(out.vars.get("w"), Some(Value::Num(n)) if *n == 3.0));
+
+        let source = "def fact(n) = 1 if n <= 1 else n * fact(n - 1)\nv = fact(5)";
+        let out = eval_src(source).unwrap();
+        assert!(matches!(out.vars.get("v"), Some(Value::Num(n)) if *n == 120.0));
+    }
+
+    #[test]
+    fn def_defaults_see_earlier_params() {
+        let out = eval_src("def post(r, h=r * 4) = r * h\nv = post(2)").unwrap();
+        assert!(matches!(out.vars.get("v"), Some(Value::Num(n)) if *n == 16.0));
+        // And an explicit value overrides the default.
+        let out = eval_src("def post(r, h=r * 4) = r * h\nv = post(2, 3)").unwrap();
+        assert!(matches!(out.vars.get("v"), Some(Value::Num(n)) if *n == 6.0));
+    }
+
+    #[test]
+    fn user_functions_shadow_builtins() {
+        let out = eval_src("def box(x) = x + 1\nv = box(2)").unwrap();
+        assert!(matches!(out.vars.get("v"), Some(Value::Num(n)) if *n == 3.0));
+    }
+
+    #[test]
+    fn a_function_can_be_piped_into() {
+        let out = eval_src("def double(x) = x * 2\nv = 4 | double").unwrap();
+        assert!(matches!(out.vars.get("v"), Some(Value::Num(n)) if *n == 8.0));
+    }
+
+    #[test]
+    fn def_checks_its_arguments() {
+        let err = eval_src("def f(a) = a\nv = f()").unwrap_err();
+        assert!(err.to_string().contains("missing argument `a`"), "{err}");
+        let err = eval_src("def f(a) = a\nv = f(1, 2)").unwrap_err();
+        assert!(err.to_string().contains("takes 1 positional arguments, got 2"), "{err}");
+        let err = eval_src("def f(a) = a\nv = f(b=1)").unwrap_err();
+        assert!(err.to_string().contains("unknown keyword `b`"), "{err}");
+        let err = eval_src("def f(a) = a\nv = f(1, a=2)").unwrap_err();
+        assert!(err.to_string().contains("both by position and by keyword"), "{err}");
+    }
+
+    #[test]
+    fn recursion_depth_is_guarded() {
+        let err = eval_src("def f(n) = f(n)\nv = f(0)").unwrap_err();
+        assert!(err.to_string().contains("recursion too deep"), "{err}");
+    }
+
+    #[test]
+    fn comprehension_builds_lists() {
+        assert!(matches!(
+            eval_src("v = [x * x for x in [1, 2, 3]]").unwrap().vars.get("v"),
+            Some(Value::List(items)) if items.len() == 3 && matches!(&items[2], Value::Num(n) if *n == 9.0)
+        ));
+        // Multi-for nests like Python.
+        assert!(matches!(
+            eval_src("v = [x * 10 + y for x in [1, 2] for y in [3, 4]]").unwrap().vars.get("v"),
+            Some(Value::List(items)) if items.len() == 4 && matches!(&items[3], Value::Num(n) if *n == 24.0)
+        ));
+        // Filters.
+        assert!(matches!(
+            eval_src("v = [x for x in [1, 2, 3, 4] if x % 2 == 0]").unwrap().vars.get("v"),
+            Some(Value::List(items)) if items.len() == 2
+        ));
+        // Tuple variables unpack.
+        assert!(matches!(
+            eval_src("v = [a + b for a, b in [(1, 2), (3, 4)]]").unwrap().vars.get("v"),
+            Some(Value::List(items)) if items.len() == 2 && matches!(&items[1], Value::Num(n) if *n == 7.0)
+        ));
+        // The loop variable does not leak (a bare `x` would be a selector word).
+        let err = eval_src("v = [item for item in [1]]\nw = item").unwrap_err();
+        assert!(err.to_string().contains("undefined variable `item`"), "{err}");
+    }
+
+    #[test]
+    fn comprehension_rejects_non_lists() {
+        let err = eval_src("v = [x for x in 3]").unwrap_err();
+        assert!(err.to_string().contains("cannot iterate over a number"), "{err}");
+        let err = eval_src("v = [a + b for a, b in [1]]").unwrap_err();
+        assert!(err.to_string().contains("cannot unpack a non-list"), "{err}");
+    }
+
+    #[test]
+    fn undefined_names_get_a_hint() {
+        let err = eval_src("wall = 1\nbox(wal, 1, 1)").unwrap_err();
+        assert!(err.to_string().contains("did you mean `wall`"), "{err}");
+    }
+
+    #[test]
+    fn eval_depth_is_guarded() {
+        let source = format!("v = {}", vec!["1"; 1200].join(" + "));
+        let err = eval_src(&source).unwrap_err();
+        assert!(err.to_string().contains("recursion too deep"), "{err}");
+    }
+
+    // ------------------------------------------------------------ step 4 builtins
+
+    #[test]
+    fn primitives_take_bobs_defaults() {
+        // box(sx, sy=sx, sz=sy)
+        let out = eval_src("m = box(2, 3)").unwrap();
+        let (min, max) = out.parts[0].geometry.bounds().unwrap();
+        assert!((max - min - Vec3::new(2.0, 3.0, 3.0)).length() < 1e-5, "{min:?}..{max:?}");
+        // cyl(r, h) defaults to r=0.5, h=1.
+        let out = eval_src("m = cyl()").unwrap();
+        let (min, max) = out.parts[0].geometry.bounds().unwrap();
+        assert!((max - min - Vec3::new(1.0, 1.0, 1.0)).length() < 1e-5, "{min:?}..{max:?}");
+        // sphere(r) defaults to r=0.5.
+        let out = eval_src("m = sphere()").unwrap();
+        let (min, max) = out.parts[0].geometry.bounds().unwrap();
+        assert!((max - min - Vec3::splat(1.0)).length() < 1e-5, "{min:?}..{max:?}");
+    }
+
+    #[test]
+    fn keyword_aliases_map_to_bob_names() {
+        let a = eval_src("m = box(width=1, depth=2, height=3)").unwrap();
+        let b = eval_src("m = box(1, 2, 3)").unwrap();
+        assert_eq!(a.parts[0].geometry.bounds(), b.parts[0].geometry.bounds());
+        let a = eval_src("m = sphere(radius=0.5, segments=6)").unwrap();
+        let b = eval_src("m = sphere(0.5, 6)").unwrap();
+        assert_eq!(a.parts[0].geometry.triangle_count(), b.parts[0].geometry.triangle_count());
+    }
+
+    #[test]
+    fn cylinder_axis_orients_and_z0_stacks() {
+        let out = eval_src("m = cyl(0.5, 2, axis=x)").unwrap();
+        let (min, max) = out.parts[0].geometry.bounds().unwrap();
+        assert!((max.x - 1.0).abs() < 1e-5 && (min.x + 1.0).abs() < 1e-5, "{min:?}..{max:?}");
+        assert!((max.z - 0.5).abs() < 1e-5, "{min:?}..{max:?}");
+        // z0 is applied after the axis turn: the bottom sits at 0.
+        let out = eval_src("m = cyl(0.5, 2, axis=x, z0=0)").unwrap();
+        let (min, _) = out.parts[0].geometry.bounds().unwrap();
+        assert!(min.z.abs() < 1e-5, "min {min:?}");
+        // axis as a string works too.
+        let out = eval_src("m = cyl(0.5, 2, axis=\"y\")").unwrap();
+        let (_, max) = out.parts[0].geometry.bounds().unwrap();
+        assert!((max.y - 1.0).abs() < 1e-5, "max {max:?}");
+    }
+
+    #[test]
+    fn cone_torus_and_icosphere_build() {
+        for source in ["m = cone(0.5, 0, 1)", "m = torus(1, 0.25)", "m = icosphere(0.5, 1)"] {
+            let out = eval_src(source).unwrap();
+            let s = out.parts[0].geometry.stats();
+            assert!(s.watertight(), "{source}: {s:?}");
+            assert_eq!(s.shells, 1, "{source}");
+        }
+        // cone's segs is positional 4th: a tip and a base ring make 2 fans.
+        let out = eval_src("m = cone(0.5, 0, 1, 6)").unwrap();
+        assert_eq!(out.parts[0].geometry.triangle_count(), 2 * 6);
+        // torus's segs is positional 3rd and rings defaults to segs/2 (at least 12).
+        let out = eval_src("m = torus(1, 0.25, 8)").unwrap();
+        assert_eq!(out.parts[0].geometry.triangle_count(), 8 * 12 * 2);
+    }
+
+    #[test]
+    fn at_places_primitives_and_operations() {
+        // A primitive at= translates it.
+        let out = eval_src("m = box(1, 1, 1, at=(5, 0, 0))").unwrap();
+        let (min, _) = out.parts[0].geometry.bounds().unwrap();
+        assert!((min.x - 4.5).abs() < 1e-5, "min {min:?}");
+        // add(at=) appends one copy per point.
+        let out = eval_src(
+            "m = box(0.2, 0.2, 0.2) | add(box(0.2, 0.2, 0.2), at=[(1, 0, 0), (0, 1, 0)])",
+        )
+        .unwrap();
+        assert_eq!(out.parts[0].geometry.stats().shells, 3);
+        // cut(at=) subtracts a copy at each point.
+        let out = eval_src(
+            "m = box(3, 1, 1) | cut(box(0.5, 2, 2), at=[(-0.8, 0, 0), (0.8, 0, 0)])",
+        )
+        .unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert!((s.volume - 2.0).abs() < 1e-4, "volume {}", s.volume);
+    }
+
+    #[test]
+    fn smooth_and_flat_shade_parts() {
+        // flat() splits every triangle: 12 triangles x 3 corners.
+        let out = eval_src("m = box(1, 1, 1) | flat()").unwrap();
+        assert_eq!(out.parts[0].geometry.vertex_count(), 36);
+        // smooth() keeps the vertices and only averages normals.
+        let out = eval_src("m = box(1, 1, 1) | smooth()").unwrap();
+        assert_eq!(out.parts[0].geometry.vertex_count(), 24);
+        // Without a mesh they set the global default and make no part.
+        let out = eval_src("smooth(20)\nm = box(1, 1, 1)").unwrap();
+        assert_eq!(out.parts.len(), 1);
+        let out = eval_src("flat()\nm = box(1, 1, 1)").unwrap();
+        assert_eq!(out.parts[0].geometry.vertex_count(), 36);
+    }
+
+    #[test]
+    fn math_functions_follow_bob() {
+        assert_eq!(num("sqrt(9)"), 3.0);
+        assert_eq!(num("abs(-2.5)"), 2.5);
+        assert_eq!(num("min(3, 1, 2)"), 1.0);
+        assert_eq!(num("max(3, 1, 2)"), 3.0);
+        assert_eq!(num("max([1, 5, 2])"), 5.0);
+        assert!((num("radians(180)") - std::f64::consts::PI).abs() < 1e-12);
+        assert!((num("degrees(pi)") - 180.0).abs() < 1e-12);
+        assert!((num("cos(0)") - 1.0).abs() < 1e-12);
+        assert!((num("sin(pi / 2)") - 1.0).abs() < 1e-12);
+        assert_eq!(num("pow(2, 10)"), 1024.0);
+        assert_eq!(num("clamp(5, 0, 3)"), 3.0);
+        assert_eq!(num("lerp(0, 10, 0.25)"), 2.5);
+        assert_eq!(num("sum([1, 2, 3])"), 6.0);
+        assert_eq!(num("len([1, 2, 3])"), 3.0);
+        let err = eval_src("sqrt(-1)").unwrap_err();
+        assert!(err.to_string().contains("sqrt of a negative number"), "{err}");
+    }
+
+    #[test]
+    fn range_builds_bob_lists() {
+        let values = |source: &str| match eval_src(source).unwrap().vars.get("v") {
+            Some(Value::List(items)) => items
+                .iter()
+                .map(|item| match item {
+                    Value::Num(n) => *n,
+                    other => panic!("expected numbers, got {other:?}"),
+                })
+                .collect::<Vec<f64>>(),
+            other => panic!("expected a list, got {other:?}"),
+        };
+        assert_eq!(values("v = range(3)"), vec![0.0, 1.0, 2.0]);
+        assert_eq!(values("v = range(1, 6, 2)"), vec![1.0, 3.0, 5.0]);
+        assert_eq!(values("v = range(3, 0, -1)"), vec![3.0, 2.0, 1.0]);
+        let err = eval_src("v = range(1, 2, 0)").unwrap_err();
+        assert!(err.to_string().contains("range step is zero"), "{err}");
+    }
+
+    #[test]
+    fn rand_is_deterministic_and_seeded() {
+        let a = num("rand(7)");
+        assert_eq!(a, num("rand(7)"), "rand must be deterministic");
+        assert!((0.0..1.0).contains(&a), "rand out of range: {a}");
+        assert_ne!(a, num("rand(8)"));
+        assert_ne!(num("rand(7)"), num("rand(7, seed=2)"));
+        // Pinned from an independent SplitMix64 implementation of Bob's formula.
+        assert!((num("rand(7)") - 0.09572391418766635).abs() < 1e-15);
+        assert!((num("rand(7, seed=2)") - 0.7155223586832773).abs() < 1e-15);
+        assert!((num("rand(0)") - 0.6524484863740322).abs() < 1e-15);
+        for i in 0..32 {
+            let value = num(&format!("rand({i})"));
+            assert!((0.0..1.0).contains(&value), "rand({i}) = {value}");
+        }
+        let err = eval_src("rand(1.5)").unwrap_err();
+        assert!(err.to_string().contains("whole numbers"), "{err}");
+    }
+
+    #[test]
+    fn spline_and_resample_follow_bob() {
+        let points = |source: &str| match eval_src(source).unwrap().vars.get("v") {
+            Some(Value::List(items)) => items.clone(),
+            other => panic!("expected a list, got {other:?}"),
+        };
+        let curve = points("v = spline([(0, 0, 0), (1, 1, 0), (2, 0, 0)], 4)");
+        // 2 spans x 4 points, plus the final point.
+        assert_eq!(curve.len(), 9);
+        assert!(matches!(&curve[0], Value::Tuple(p) if matches!(&p[0], Value::Num(n) if *n == 0.0)));
+        assert!(matches!(curve.last(), Some(Value::Tuple(p)) if matches!(&p[0], Value::Num(n) if *n == 2.0)));
+        // A curve passes through the middle control point.
+        assert!(
+            curve.iter().any(|p| matches!(p, Value::Tuple(p)
+                if matches!((&p[0], &p[1]), (Value::Num(x), Value::Num(y)) if (*x - 1.0).abs() < 1e-6 && (*y - 1.0).abs() < 1e-6))),
+            "spline missed (1, 1): {curve:?}"
+        );
+        let line = points("v = resample([(0, 0, 0), (0, 0, 3)], 6)");
+        assert_eq!(line.len(), 7);
+        assert!(matches!(line.last(), Some(Value::Tuple(p)) if matches!(&p[2], Value::Num(z) if (*z - 3.0).abs() < 1e-6)));
+    }
+
+    #[test]
+    fn join_concatenates_without_a_boolean() {
+        let out = eval_src("m = join(box(1, 1, 1), box(1, 1, 1) | move(0.5, 0, 0))").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.shells, 2, "join must not boolean");
+        // Lists of meshes are gathered too.
+        let out = eval_src("m = join([box(1, 1, 1), box(1, 1, 1) | move(0, 2, 0)])").unwrap();
+        assert_eq!(out.parts[0].geometry.stats().shells, 2);
+    }
+
+    #[test]
+    fn material_presets_set_colour_metallic_roughness() {
+        let out = eval_src("box(1, 1, 1) | mat(\"gold\")").unwrap();
+        let material = &out.parts[0].material;
+        assert_eq!(material.metallic, 1.0);
+        assert!((material.roughness - 0.2).abs() < 1e-6);
+        assert_eq!(material.color, [1.0, 0.78, 0.34]);
+        // A metal preset really is metallic, not just grey.
+        let out = eval_src("box(1, 1, 1) | mat(\"steel\")").unwrap();
+        assert_eq!(out.parts[0].material.metallic, 1.0);
+        // A name that is no preset is kept as a plain name, then explicit args apply.
+        let out = eval_src("box(1, 1, 1) | mat(\"leaves\", color=(0.5, 0.6, 0.3), roughness=0.8)").unwrap();
+        let material = &out.parts[0].material;
+        assert_eq!(material.metallic, 0.0);
+        assert_eq!(material.color, [0.5, 0.6, 0.3]);
+        assert!((material.roughness - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn selector_words_resolve_as_words() {
+        let out = eval_src("m = cyl(0.5, 1, axis=x)").unwrap();
+        assert!(out.parts[0].geometry.stats().watertight());
+        // A word outside the selector list is still an undefined variable.
+        let err = eval_src("m = cyl(0.5, 1, axis=q)").unwrap_err();
+        assert!(err.to_string().contains("undefined variable `q`"), "{err}");
+    }
+
+    #[test]
+    fn scene_commands_configure_the_renderer() {
+        let source = "light(\"point\", at=(1, 2, 3), power=10)\nsun((0, 0, -1), strength=2)\ncamera((1, 2, 3), (0, 0, 0))\nworld(physical=2)\nrender(size=(64, 64), spp=1)\np = box(1, 1, 1)\ngroup(\"a/b\", [\"p\"], pivot=(0, 0, 0))\nm = box(1, 1, 1)";
+        let out = eval_src(source).unwrap();
+        assert_eq!(out.parts.len(), 2);
+        let scene = &out.scene;
+        assert!(scene.camera.set);
+        assert_eq!(scene.camera.eye, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(scene.camera.look, Vec3::ZERO);
+        assert_eq!(scene.lights.len(), 2, "the point light and the sun");
+        assert_eq!(scene.lights[0].kind, render::LightKind::Point);
+        assert_eq!(scene.lights[0].at, Vec3::new(1.0, 2.0, 3.0));
+        assert!((scene.lights[0].power - 10.0).abs() < 1e-5);
+        assert_eq!(scene.lights[1].kind, render::LightKind::Sun);
+        assert_eq!(scene.lights[1].dir, Vec3::Z);
+        assert!((scene.lights[1].power - 2.0).abs() < 1e-5);
+        assert_eq!((scene.settings.width, scene.settings.height), (64, 64));
+        assert_eq!(scene.settings.spp, 1);
+    }
+
+    #[test]
+    fn scene_commands_take_bobs_shapes() {
+        let out = eval_src(
+            "light(\"area\", at=[(1, 2, 3), (-1, 0, 2)], look=(0, 0, 1), power=50, size=(2, 1), color=\"#ffaa00\")\n\
+             world(sun=(0, -1, 0.5), sky=(0.1, 0.2, 0.3), ground=\"#334455\")\n\
+             render(size=120, spp=4, bounces=2, clamp=0, tonemap=\"none\", ground=false)",
+        )
+        .unwrap();
+        let scene = &out.scene;
+        assert_eq!(scene.lights.len(), 2, "at=[...] is one light per point");
+        assert_eq!(scene.lights[0].kind, render::LightKind::Area);
+        assert_eq!(scene.lights[0].size, (2.0, 1.0));
+        assert_eq!(scene.lights[0].color, [1.0, 170.0 / 255.0, 0.0]);
+        // sun= points toward the sun and switches the world sun on.
+        assert!(scene.world.sun_dir.z > 0.0);
+        assert_eq!(scene.world.sun_strength, 3.0);
+        // sky= is an extension: a colour sets every gradient band.
+        assert_eq!(scene.world.top, [0.1, 0.2, 0.3]);
+        assert_eq!(scene.world.horizon, [0.1, 0.2, 0.3]);
+        assert!(scene.ground.enabled);
+        assert_eq!(scene.ground.color, [0x33 as f32 / 255.0, 0x44 as f32 / 255.0, 0x55 as f32 / 255.0]);
+        // render(size=120) is square; ground=false turns the plane off.
+        assert_eq!((scene.settings.width, scene.settings.height), (120, 120));
+        assert_eq!(scene.settings.spp, 4);
+        assert_eq!(scene.settings.bounces, 2);
+        assert_eq!(scene.settings.clamp, 0.0);
+        assert_eq!(scene.settings.tonemap, render::Tonemap::None);
+        assert!(!scene.settings.ground);
+    }
+
+    #[test]
+    fn inst_places_copies_as_named_parts() {
+        let source = "_leaf = box(1, 1, 1)\nn = inst(_leaf, at=[(0, 0, 0), (2, 0, 0)], name=\"leaf\", rot=(0, 0, 90), scale=0.5)";
+        let out = eval_src(source).unwrap();
+        assert!(matches!(out.vars.get("n"), Some(Value::Num(n)) if *n == 2.0));
+        let names: Vec<&str> = out.parts.iter().filter_map(|p| p.name.as_deref()).collect();
+        assert!(names.contains(&"leaf_0") && names.contains(&"leaf_1"), "{names:?}");
+        let leaf_0 = out.parts.iter().find(|p| p.name.as_deref() == Some("leaf_0")).unwrap();
+        let (min, max) = leaf_0.geometry.bounds().unwrap();
+        assert!((max - min - Vec3::splat(0.5)).length() < 1e-5, "{min:?}..{max:?}");
+    }
+
+    #[test]
+    fn tube_sweeps_a_path() {
+        let out = eval_src("m = tube([(0, 0, 0), (0, 0, 1), (1, 0, 1)], [0.1, 0.05], segs=8)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.shells, 1);
+    }
+
+    #[test]
+    fn bevel_chamfers_and_rounds_selected_edges() {
+        let out = eval_src("m = box(1, 1, 1, z0=0) | bevel(top_rim, 0.1)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.genus, Some(0));
+        assert!((s.bbox_min.z - 0.0).abs() < 1e-6);
+
+        let out = eval_src("m = box(1, 1, 1) | bevel(all, 0.1, segs=2)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert!(s.volume < 1.0, "volume {}", s.volume);
+
+        // fillet is the same cut with a rounded default.
+        let out = eval_src("m = box(1, 1, 1) | fillet(all, 0.1)").unwrap();
+        assert!(out.parts[0].geometry.stats().watertight());
+
+        // A selector with no sharp edge leaves the mesh alone.
+        let out = eval_src("m = sphere(0.5) | bevel(all, 0.1)").unwrap();
+        assert!(out.parts[0].geometry.stats().watertight());
+
+        // Non-convex solids are refused rather than silently left alone.
+        let err = eval_src("m = box(1, 1, 1) | add(box(1, 1, 1) | move(0.5, 0, 0)) | bevel(all, 0.1)")
+            .unwrap_err();
+        assert!(err.to_string().contains("only convex solids"), "{err}");
+    }
+
+    #[test]
+    fn time_names_are_a_still_frame() {
+        let out = eval_src("a = t\nb = frame\nc = frames\nd = fps").unwrap();
+        for (name, expected) in [("a", 0.0), ("b", 0.0), ("c", 1.0), ("d", 30.0)] {
+            match out.vars.get(name) {
+                Some(Value::Num(n)) => assert_eq!(*n, expected, "{name}"),
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+        // A script's own variable of the same name wins.
+        let out = eval_src("t = 5\nv = t").unwrap();
+        assert!(matches!(out.vars.get("v"), Some(Value::Num(n)) if *n == 5.0));
+    }
+
+    #[test]
+    fn units_is_recorded_and_del_drops_a_part_and_its_name() {
+        let source = "units(\"mm\")\na = box(1, 1, 1)\nb = box(2, 2, 2)\ndel(\"a\")";
+        let out = eval_src(source).unwrap();
+        assert_eq!(out.units, "mm");
+        assert_eq!(out.parts.len(), 1);
+        assert_eq!(out.parts[0].name.as_deref(), Some("b"));
+        assert!(out.vars.get("a").is_none());
+        assert!(out.vars.get("b").is_some());
+        // The geometry is not rescaled: the unit is a scene name, as in Bob.
+        let (min, max) = out.parts[0].geometry.bounds().unwrap();
+        assert!((max - min - Vec3::splat(2.0)).length() < 1e-5);
+
+        let err = eval_src("units(\"furlong\")").unwrap_err();
+        assert!(err.to_string().contains("unknown unit"), "{err}");
+    }
+
+    // ------------------------------------------------------- step 6: mesh ops
+
+    #[test]
+    fn sculta_aliases_and_the_new_primitives() {
+        // Shape aliases: cube, uvsphere, lathe.
+        let a = eval_src("m = cube(2, 3, 4)").unwrap();
+        let b = eval_src("m = box(2, 3, 4)").unwrap();
+        assert_eq!(a.parts[0].geometry.bounds(), b.parts[0].geometry.bounds());
+        let a = eval_src("m = uvsphere(0.5, segs=8)").unwrap();
+        let b = eval_src("m = sphere(0.5, segs=8)").unwrap();
+        assert_eq!(a.parts[0].geometry.triangle_count(), b.parts[0].geometry.triangle_count());
+        let out = eval_src("m = lathe([(0,0),(0.5,0),(0.5,1),(0,1)])").unwrap();
+        assert!(out.parts[0].geometry.stats().watertight());
+
+        // ngon is polygon, tube_cyl is pipe.
+        let out = eval_src("m = ngon(6, 0.5, 1)").unwrap();
+        assert!(out.parts[0].geometry.stats().watertight());
+        let out = eval_src("m = tube_cyl(0.5, 0.4, 1)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight() && s.genus == Some(1), "{s:?}");
+
+        // prism/extrude2d and plane.
+        let out = eval_src("m = prism([(0,0),(1,0),(1,1),(0,1)], 0, 1)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert!((s.volume - 1.0).abs() < 1e-4, "volume {}", s.volume);
+        let out = eval_src("m = plane(2, 3)").unwrap();
+        assert!(out.parts[0].geometry.stats().watertight());
+        let err = eval_src("m = prism([(0,0),(1,0),(1,1)], holes=[[(0.2,0.2)]])").unwrap_err();
+        assert!(err.to_string().contains("holes"), "{err}");
+
+        // Operation aliases: chamfer, translate, rotate, material, subtract, instance.
+        let out = eval_src("m = box(1, 1, 1) | chamfer(all, 0.05)").unwrap();
+        assert!(out.parts[0].geometry.stats().watertight());
+        let out = eval_src(
+            "m = box(1, 1, 1) | translate(1, 0, 0) | rotate(0, 0, 90) | material(\"gold\")",
+        )
+        .unwrap();
+        assert_eq!(out.parts[0].material.metallic, 1.0);
+        let out = eval_src("a = box(1,1,1)\nb = box(0.5,0.5,0.5) | move(1, 0, 0)\nm = a | subtract(b)")
+            .unwrap();
+        assert!(out.parts.last().unwrap().geometry.stats().watertight());
+        let out = eval_src("_p = box(1,1,1)\ninstance(_p, at=[(0,0,0), (2,0,0)])").unwrap();
+        assert!(out.parts.iter().any(|p| p.name.as_deref() == Some("inst_1")));
+
+        // Keyword aliases: radius=/segments= and count=.
+        let a = eval_src("m = sphere(radius=0.5, segments=8)").unwrap();
+        let b = eval_src("m = sphere(0.5, 8)").unwrap();
+        assert_eq!(a.parts[0].geometry.triangle_count(), b.parts[0].geometry.triangle_count());
+        let out = eval_src("m = box(0.1,0.1,0.1) | array(count=3, step=(1,0,0))").unwrap();
+        assert_eq!(out.parts[0].geometry.stats().shells, 3);
+    }
+
+    #[test]
+    fn shell_solidify_and_subsurf_run_through_the_evaluator() {
+        // shell: an open cup is watertight and lighter than the solid.
+        let out = eval_src("m = box(1, 1, 1) | shell(0.1)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert!(s.volume < 1.0, "volume {}", s.volume);
+        // open_top=false closes the top: a different (bigger) solid.
+        let out = eval_src("m = box(1, 1, 1) | shell(0.1, open_top=false)").unwrap();
+        assert!(out.parts[0].geometry.stats().watertight());
+
+        // solidify: a closed solid hollows; an open sheet (an open revolve) thickens.
+        let out = eval_src("m = box(1, 1, 1) | solidify(0.1)").unwrap();
+        assert!(out.parts[0].geometry.stats().watertight());
+        let out = eval_src("m = revolve([(0.5, 0), (1, 0), (1, 1)], segs=16) | solidify(0.1)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.shells, 1, "{s:?}");
+
+        // subsurf keeps the mesh closed and shrinks it.
+        let out = eval_src("m = box(1, 1, 1) | subsurf(2)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert!(s.volume < 1.0, "volume {}", s.volume);
+
+        // Errors surface with the script position.
+        let err = eval_src("m = box(1, 1, 1) | shell(0)").unwrap_err();
+        assert!(err.to_string().contains("positive"), "{err}");
+    }
+
+    #[test]
+    fn mirror_array_radial_align_and_on_run_through_the_evaluator() {
+        // mirror(x): the box moves off the plane, so the union doubles it.
+        let out = eval_src("m = box(0.2, 0.2, 0.2) | move(0.3, 0, 0) | mirror(x)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert_eq!(s.shells, 2, "{s:?}");
+        assert!((s.volume - 2.0 * 0.008).abs() / s.volume < 1e-3, "volume {}", s.volume);
+
+        // array: three copies along the step.
+        let out = eval_src("m = box(0.1, 0.1, 0.1) | array(3, step=(0.2, 0, 0))").unwrap();
+        assert_eq!(out.parts[0].geometry.stats().shells, 3);
+        // at= places them at explicit offsets.
+        let out = eval_src("m = box(0.1, 0.1, 0.1) | array(at=[(0, 0, 0), (0, 0.5, 0)])").unwrap();
+        assert_eq!(out.parts[0].geometry.stats().shells, 2);
+
+        // radial: four copies around z.
+        let out = eval_src("m = box(0.1, 0.1, 0.1) | radial(4, r=0.5)").unwrap();
+        assert_eq!(out.parts[0].geometry.stats().shells, 4);
+
+        // align: the bottom to z=0, then the x centre to 2.
+        let out = eval_src("m = box(1, 1, 1) | align(z, min, 0) | align(x, center, 2)").unwrap();
+        let (lo, hi) = out.parts[0].geometry.bounds().unwrap();
+        assert!(lo.z.abs() < 1e-5, "{lo:?}");
+        assert!(((lo.x + hi.x) * 0.5 - 2.0).abs() < 1e-5, "{lo:?}..{hi:?}");
+        // on(base): stacked on the base's top.
+        let out = eval_src("a = box(1, 1, 1)\nb = box(0.5, 0.5, 0.5) | on(a)").unwrap();
+        let (lo, _) = out.parts[1].geometry.bounds().unwrap();
+        assert!((lo.z - 0.5).abs() < 1e-5, "{lo:?}");
+        // align_z0 is align(z, min, z).
+        let out = eval_src("m = box(1, 1, 1) | align_z0(2)").unwrap();
+        assert!((out.parts[0].geometry.bounds().unwrap().0.z - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn group_tags_parts_and_records_pivots() {
+        let source = "arm = box(0.2, 0.2, 1)\nhand = box(0.1, 0.1, 0.1)\ngroup(\"arm/hand\", [\"hand\"], pivot=(0, 0, 1))";
+        let out = eval_src(source).unwrap();
+        assert_eq!(out.parts.len(), 2);
+        assert_eq!(out.parts[0].group, None);
+        assert_eq!(out.parts[1].group.as_deref(), Some("arm/hand"));
+        assert_eq!(out.group_pivots.len(), 1);
+        assert_eq!(out.group_pivots[0].0, "arm/hand");
+        assert_eq!(out.group_pivots[0].1, Vec3::new(0.0, 0.0, 1.0));
+
+        // A name takes inst's copies too (name_0, name_1, ...), as in Bob.
+        let source = "_b = box(1, 1, 1)\ninst(_b, at=[(0, 0, 0), (2, 0, 0)], name=\"leaf\")\ngroup(\"row\", [\"leaf\"])";
+        let out = eval_src(source).unwrap();
+        let tagged: Vec<&str> =
+            out.parts.iter().filter_map(|p| p.group.as_deref()).collect();
+        assert_eq!(tagged, ["row", "row"], "{:?}", out.parts);
+
+        // No matching part is an error, and a pivot is only recorded with a match.
+        assert!(eval_src("group(\"a\", [\"nope\"])").is_err());
+        let out = eval_src("p = box(1, 1, 1)\ngroup(\"a\", [\"p\"])").unwrap();
+        assert!(out.group_pivots.is_empty());
+    }
+
+    #[test]
+    fn inst_copies_carry_a_shared_mesh_id() {
+        let out = eval_src("_b = box(1, 1, 1)\ninst(_b, at=[(0, 0, 0), (2, 0, 0)])").unwrap();
+        let copies: Vec<&Part> = out
+            .parts
+            .iter()
+            .filter(|p| p.name.as_deref().is_some_and(|n| n.starts_with("inst_")))
+            .collect();
+        assert_eq!(copies.len(), 2);
+        let a = copies[0].shared.as_ref().unwrap();
+        let b = copies[1].shared.as_ref().unwrap();
+        assert_eq!(a.id, b.id, "copies share one mesh");
+        assert_eq!(a.transform, Mat4::IDENTITY);
+        assert_eq!(b.transform.w_axis.truncate(), Vec3::new(2.0, 0.0, 0.0));
+        // One point is one copy: nothing to share.
+        let out = eval_src("_b = box(1, 1, 1)\ninst(_b, at=(0, 0, 0))").unwrap();
+        let copy = out.parts.iter().find(|p| p.name.as_deref() == Some("inst_0")).unwrap();
+        assert!(copy.shared.is_none());
+    }
+
+    // ------------------------------------------------------- step 8: animation
+
+    fn eval_at_src(source: &str, frame: Frame) -> Result<EvalOutput, EvalError> {
+        let tokens = tokenize(source).unwrap();
+        let program = parse_program(&tokens).unwrap();
+        eval_at(&program, frame)
+    }
+
+    fn var_num(out: &EvalOutput, name: &str) -> f64 {
+        match out.vars.get(name) {
+            Some(Value::Num(n)) => *n,
+            other => panic!("{name}: expected a number, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rig_builds_the_blocky_character_with_joint_groups() {
+        let out = eval_src("r = rig(\"r6\")").unwrap();
+        assert_eq!(out.parts.len(), 6);
+        let names: Vec<&str> = out.parts.iter().filter_map(|p| p.name.as_deref()).collect();
+        assert_eq!(names, ["Torso", "Head", "Left Arm", "Right Arm", "Left Leg", "Right Leg"]);
+        assert_eq!(out.parts[0].group.as_deref(), Some("R6/HumanoidRootPart/Torso"));
+        assert_eq!(out.parts[1].group.as_deref(), Some("R6/HumanoidRootPart/Torso/Head"));
+        let pivot = |path: &str| {
+            out.group_pivots.iter().find(|(p, _)| p == path).map(|(_, v)| *v).unwrap()
+        };
+        assert_eq!(pivot("R6/HumanoidRootPart"), Vec3::ZERO);
+        assert!(
+            (pivot("R6/HumanoidRootPart/Torso/Head") - Vec3::new(0.0, 0.0, 0.5)).length() < 1e-6
+        );
+        assert!(
+            (pivot("R6/HumanoidRootPart/Torso/Left Arm") - Vec3::new(-0.5, 0.0, 0.25)).length()
+                < 1e-6
+        );
+        // The rig is a real value, and joints() reads it.
+        let out = eval_src("r = rig(\"r6\")\nn = joints(r)\ncount = len(n)").unwrap();
+        assert_eq!(var_num(&out, "count"), 6.0);
+        // R15 is the other rig.
+        let out = eval_src("r = rig(\"r15\")").unwrap();
+        assert_eq!(out.parts.len(), 15);
+        // Unknown names are refused with a hint.
+        let err = eval_src("r = rig(\"r2\")").unwrap_err();
+        assert!(err.to_string().contains("unknown rig"), "{err}");
+    }
+
+    #[test]
+    fn pose_keys_become_a_clip() {
+        let source = "r = rig(\"r6\")\n\
+                      clip(length=1, fps=24, loop=true, name=\"Wave\", priority=\"Movement\")\n\
+                      pose(0, \"Right Shoulder\", (0, 0, 0))\n\
+                      pose(1, \"RightShoulder\", (0, 0, 30), style=\"Quad\", dir=\"Out\")";
+        let out = eval_src(source).unwrap();
+        let clip = out.clip.expect("a clip");
+        assert_eq!(clip.name, "Wave");
+        assert_eq!(clip.fps, 24.0);
+        assert_eq!(clip.length, 1.0);
+        assert!(clip.looped);
+        assert_eq!(clip.priority, "Movement");
+        assert_eq!(clip.rig.as_deref(), Some("R6"));
+        assert_eq!(clip.keys.len(), 2);
+        // Every key carries the whole rig tree; only the arm moved.
+        let arm = clip.keys[1].pose("Right Arm").unwrap();
+        assert_eq!(arm.euler, [0.0, 0.0, 30.0]);
+        assert_eq!(arm.easing.style, EasingStyle::Quad);
+        assert_eq!(arm.easing.direction, EasingDirection::Out);
+        assert_eq!(clip.keys[1].pose("Head").unwrap().euler, [0.0; 3]);
+        // The exported JSON parses back to the same clip.
+        let back = Clip::from_json(&clip.to_json()).unwrap();
+        assert!(clip.compare(&back).unwrap() <= 1e-6);
+
+        // Without a rig, a pose still records a key named as given.
+        let out = eval_src("pose(0, \"Head\", (5, 0, 0))").unwrap();
+        let clip = out.clip.expect("a clip");
+        assert_eq!(clip.keys[0].pose("Head").unwrap().euler, [5.0, 0.0, 0.0]);
+
+        // A later key is a snapshot: keying one joint keeps the others.
+        let out = eval_src(
+            "r = rig(\"r6\")\npose(0, \"Neck\", (10, 0, 0))\npose(1, \"Right Shoulder\", (0, 0, 30))",
+        )
+        .unwrap();
+        let clip = out.clip.unwrap();
+        assert_eq!(clip.keys[1].pose("Head").unwrap().euler, [10.0, 0.0, 0.0]);
+        assert_eq!(clip.keys[1].pose("Right Arm").unwrap().euler, [0.0, 0.0, 30.0]);
+
+        // Errors: unknown joint, unknown easing, a bad euler.
+        let err = eval_src("r = rig(\"r6\")\npose(0, \"Tail\", (0, 0, 0))").unwrap_err();
+        assert!(err.to_string().contains("no joint `Tail`"), "{err}");
+        let err = eval_src("pose(0, \"Head\", (0, 0, 0), style=\"Wobble\")").unwrap_err();
+        assert!(err.to_string().contains("unknown easing style"), "{err}");
+        let err = eval_src("pose(0, \"Head\", 5)").unwrap_err();
+        assert!(err.to_string().contains("euler"), "{err}");
+    }
+
+    #[test]
+    fn easing_names_parse_in_every_spelling() {
+        for source in [
+            "pose(0, \"Head\", (0, 0, 0), easing=\"sine_in_out\")",
+            "pose(0, \"Head\", (0, 0, 0), easing=\"SineInOut\")",
+            "pose(0, \"Head\", (0, 0, 0), style=\"Sine\", dir=\"InOut\")",
+            "pose(0, \"Head\", (0, 0, 0), style=\"sine\", direction=\"inout\")",
+        ] {
+            let out = eval_src(source).unwrap();
+            let easing = out.clip.unwrap().keys[0].pose("Head").unwrap().easing;
+            assert_eq!(easing.style, EasingStyle::Sine, "{source}");
+            assert_eq!(easing.direction, EasingDirection::InOut, "{source}");
+        }
+        // A bare style is In.
+        let out = eval_src("pose(0, \"Head\", (0, 0, 0), easing=\"Bounce\")").unwrap();
+        let easing = out.clip.unwrap().keys[0].pose("Head").unwrap().easing;
+        assert_eq!(easing.style, EasingStyle::Bounce);
+        assert_eq!(easing.direction, EasingDirection::In);
+        // A direction with no style is refused.
+        let err = eval_src("pose(0, \"Head\", (0, 0, 0), easing=\"WobbleIn\")").unwrap_err();
+        assert!(err.to_string().contains("unknown easing"), "{err}");
+    }
+
+    #[test]
+    fn time_names_are_live_during_a_frame_render() {
+        let frame = Frame { time: Some(0.3), fps: Some(10.0), frames: Some(5) };
+        let out = eval_at_src("a = t\nb = frame\nc = frames\nd = fps", frame).unwrap();
+        assert_eq!(var_num(&out, "a"), 0.3);
+        assert_eq!(var_num(&out, "b"), 3.0);
+        assert_eq!(var_num(&out, "c"), 5.0);
+        assert_eq!(var_num(&out, "d"), 10.0);
+        // The script's own render settings are read too.
+        let out = eval_src("render(frames=4, fps=8)\na = frames\nb = fps").unwrap();
+        assert_eq!(var_num(&out, "a"), 4.0);
+        assert_eq!(var_num(&out, "b"), 8.0);
+        // A still keeps the old constants.
+        let out = eval_src("a = t\nb = frame\nc = frames\nd = fps").unwrap();
+        assert_eq!(
+            (var_num(&out, "a"), var_num(&out, "b"), var_num(&out, "c"), var_num(&out, "d")),
+            (0.0, 0.0, 1.0, 30.0)
+        );
+    }
+
+    #[test]
+    fn the_rig_poses_with_the_clip_at_the_current_time() {
+        let source = "r = rig(\"r6\")\n\
+                      clip(length=1, fps=10)\n\
+                      pose(0, \"Right Shoulder\", (0, 0, 0))\n\
+                      pose(1, \"Right Shoulder\", (0, 0, 90))";
+        let rest = eval_at_src(source, Frame::default()).unwrap();
+        let half = eval_at_src(
+            source,
+            Frame { time: Some(0.5), fps: Some(10.0), frames: Some(2) },
+        )
+        .unwrap();
+        let arm = |out: &EvalOutput| {
+            out.parts
+                .iter()
+                .find(|p| p.name.as_deref() == Some("Right Arm"))
+                .unwrap()
+                .geometry
+                .bounds()
+                .unwrap()
+        };
+        let (rest_min, rest_max) = arm(&rest);
+        let (half_min, half_max) = arm(&half);
+        assert_ne!((rest_min, rest_max), (half_min, half_max), "the arm should move");
+        // The head is unkeyed: it stays where the rest pose put it.
+        let head = |out: &EvalOutput| {
+            out.parts
+                .iter()
+                .find(|p| p.name.as_deref() == Some("Head"))
+                .unwrap()
+                .geometry
+                .bounds()
+                .unwrap()
+        };
+        assert_eq!(head(&rest), head(&half));
+        // The posed part is still a watertight box.
+        let out = eval_at_src(
+            source,
+            Frame { time: Some(0.5), fps: Some(10.0), frames: Some(2) },
+        )
+        .unwrap();
+        assert!(out.parts[0].geometry.stats().watertight());
+
+        // A keyed joint's clip samples at its own time even without a render sweep.
+        let out = eval_src(
+            "r = rig(\"r6\")\npose(0, \"Head\", (0, 0, 0))\npose(2, \"Head\", (0, 0, 40))",
+        )
+        .unwrap();
+        assert_eq!(out.clip.unwrap().keys.len(), 2);
+    }
+}

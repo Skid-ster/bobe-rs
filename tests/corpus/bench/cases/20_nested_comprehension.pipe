@@ -1,0 +1,4 @@
+# handmade case: nested_comprehension; [e for x in A for y in B] must parse, 7 components
+# check: crash p
+p = box(0.2,0.2,0.2) | add(box(0.2,0.2,0.2), at=[(x, y, 0) for x in [1, 2] for y in [1, 2, 3]])
+q = box(0.1,0.1,0.1) | add(box(0.1,0.1,0.1), at=[(a, b, 1) for a in range(3) if a > 0 for b in range(a)])

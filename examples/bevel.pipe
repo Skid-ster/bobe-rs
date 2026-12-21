@@ -1,0 +1,9 @@
+# Bevel proof: the three cut styles on simple solids.
+#   plinth  - only the top rim, rounded (segs=2)
+#   chamfer - every edge, a single chamfer segment (segs=1)
+#   rounded - every edge, three segments (segs=3)
+# Bob's `bevel(edges, w, segs=1)`; `fillet` is the same with segs=4.
+
+plinth = box(2.0, 2.0, 0.25, z0=0) | bevel(top_rim, 0.08, segs=2) | mat("marble")
+chamfer = box(0.8, 0.8, 0.5, z0=0.25) | move(-0.55, -0.55, 0) | bevel(all, 0.08, segs=1) | mat("gold")
+rounded = box(0.8, 0.8, 0.5, z0=0.25) | move(0.55, 0.55, 0) | bevel(all, 0.12, segs=3) | mat("steel")

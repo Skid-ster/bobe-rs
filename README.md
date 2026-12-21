@@ -1,0 +1,710 @@
+# bobeRS
+
+A native Rust reimplementation of the **base** of [Bob](https://github.com/Bndrwe/bob) - a 3D
+modelling engine with a tiny scripting language - built for Windows with MSVC.
+
+This is an early milestone, not the full engine: it covers the language front end, Bob's core
+primitives (box, cylinder, cone, sphere, icosphere, torus, tube, revolve), mesh
+transforms/concatenation/materials, boolean operations (union, cut, intersect), edge bevels on
+convex solids, the sheet operations (shell, solidify, Catmull-Clark subsurf), mirror/array/radial
+patterns, align/on placement, the math builtins, splines and shading controls, the runtime names
+(`units`, `del`, `t`/`frame`/`frames`/`fps`), `--set`/`--variant` splicing, OBJ + GLB export
+(with `group()` producing a real glTF node hierarchy), a CPU path tracer with a BVH, lights,
+camera, world and PNG output, plus a Roblox animation surface: R6/R15 rigs, joint posing with
+Roblox easing, KeyframeSequence JSON export and multi-frame rendering (numbered PNGs, GIF,
+y4m), with the geometry checks Bob-style tools report.
+
+## What the base supports
+
+- `.pipe` scripts: comments, numeric/string/list/boolean values, top-level variables,
+  arithmetic (`+ - * / // % **`), comparisons, `and`/`or`/`not`, the `a if c else b` ternary,
+  indexing, comprehensions, user `def` functions with defaults and recursion, shape calls
+  with positional and named arguments, and `|` pipe chains.
+- Shapes: `box`, `cylinder` (alias `cyl`), `cone`, `sphere`, `icosphere`, `torus`, `tube`,
+  `revolve`, `pipe` (hollow cylinder), `polygon` (regular prism), `extrude2d` (an outline
+  extruded between two z values) and `plane`, with Bob's defaults, `axis=x|y|z`, `z0=`,
+  `at=` and `rot=`. Sculta's shape names work too: `cube`, `uvsphere`, `lathe`, `ngon`,
+  `tube_cyl`, `prism`.
+- Operations: `move`, `rot`, `scale`, `add` (mesh concatenation), `union`, `cut`,
+  `intersect` (true booleans, all taking `at=`), `join` (plain merge), `bevel` (and `fillet`,
+  the same cut with a rounded default), `shell`/`solidify`, `subsurf`, `mirror`, `array`,
+  `radial`, `align`/`on`/`align_z0`, `smooth`/`flat` shading, `mat` with Bob's named
+  presets, `inst` copies and `group` (a GLB node hierarchy).
+- Runtime names: `units("mm")` records the scene's unit (geometry stays metres, as in Bob),
+  `del("name")` drops a part and its variable, and `t`, `frame`, `frames`, `fps` are the
+  animation time (a still is frame 0 of 1 at 30 fps; during `render(frames=N)` they are live).
+- Animation: `rig("r6")`/`rig("r15")` build a blocky character with named joints,
+  `pose(t, joint, (rx, ry, rz), style=, dir=)` keys joint eulers with Roblox easing,
+  `clip(...)` sets length/fps/loop/name/priority, and `--out anim.json` writes a
+  KeyframeSequence JSON the Studio R6 bridge reads; `render(frames=N)` renders numbered
+  PNG frames or a GIF/y4m.
+- Math: `sqrt sin cos tan asin acos atan atan2 abs floor ceil round radians degrees exp log
+  pow int float min max len sum range linspace clamp lerp ease rand spline resample str zip`.
+- Scene commands configure the built-in path tracer: `light` (point, area, sun),
+  `sun`, `camera`, `world`/`sky`, `ground` and `render` (size, samples, bounces,
+  clamp, exposure, seed, threads, tonemap). `group(...)` tags the parts
+  it names and builds a real glTF node hierarchy in the GLB.
+- Export: OBJ with normals, binary glTF 2.0 (GLB) with metallic-roughness materials,
+  group nodes and shared instance meshes, Roblox `KeyframeSequence` JSON for a pose clip,
+  and PNG/GIF/y4m renders of the scene.
+- Per-part checks printed on every build: welded vertex/triangle counts, watertightness,
+  boundary and non-manifold edges, shell count, bounding box, volume and genus. Edges are
+  paired by direction, so a closed but inconsistently wound mesh is not watertight.
+
+Coordinates: metres, Z up, degrees - as in Bob. Shapes are centred on the origin; `z0=` sets
+their bottom. The GLB exporter rotates to glTF's Y-up convention, so Blender imports it upright.
+OBJ is written in Bob coordinates (Z up): set Blender's OBJ importer Up Axis to Z if you use it.
+
+## Grammar
+
+A port of Bob's own recursive descent parser (`src/lang.rt`), so the precedence ladder and the
+newline rules are Bob's:
+
+```
+program    := stmt*
+stmt       := def | IDENT '=' expr | expr
+def        := 'def' IDENT '(' params ')' ('=' | ':') expr
+params     := (param (','? param)* ','?)?
+param      := IDENT ('=' expr)?
+expr       := cond ('|' IDENT args?)*
+cond       := or ('if' or 'else' cond)?
+or         := and ('or' and)*
+and        := not ('and' not)*
+not        := 'not' not | cmp
+cmp        := sum (('=='|'!='|'<'|'>'|'<='|'>=') sum)?      at most one
+sum        := term (('+'|'-') term)*
+term       := unary (('*'|'/'|'//'|'%') unary)*
+unary      := ('-'|'+') unary | power
+power      := postfix ('**' unary)?                           right assoc
+postfix    := atom ('[' expr ']')*
+atom       := NUMBER | STRING | IDENT args?
+            | '(' ')' | '(' expr ')' | '(' expr ',' [expr (',' expr)* ','] ')'
+            | '[' ']' | '[' expr (',' expr)* ','? ']'
+            | '[' expr comp_clause+ ']'
+comp_clause := 'for' vars 'in' or ('if' or)?
+vars       := IDENT (',' IDENT)* | '(' IDENT (',' IDENT)* ','? ')'
+args       := '(' (arg (',' arg)* ','?)? ')'
+arg        := IDENT '=' expr | expr
+```
+
+- Pipe is the lowest-precedence operator and desugars to a call with the left side as
+  argument 0: `a + b | f(x)` is `f(a + b, x)`. Nothing may follow a pipe at a tighter
+  precedence (`a | f() + 1` is an error), and `| op` may omit the parentheses.
+- `not` binds looser than comparisons (`not a == b` is `not (a == b)`); `**` binds tighter
+  than unary minus on its left (`-2**2` is -4) and is right associative.
+- Comparisons do not chain: `1 < 2 < 3` is an error on the second `<`.
+- Parentheses are overloaded as in Bob: `()` is an empty list, `(a)` is grouping, `(a,)` and
+  `(a, b)` are lists. There is one list type in Bob; bobeRS keeps tuples as a distinct value.
+- `and`/`or` short-circuit and return an operand (not a boolean), and the ternary is
+  `then if cond else other`, right associative.
+- Comprehensions: one or more `for` clauses, each with an optional `if` filter; later
+  clauses nest inside earlier ones, exactly like Python's nested `for`. The iterable and the
+  filter stop at `or_expr`, so a ternary there needs parentheses.
+- Newlines end statements (`;` too), but are ignored inside `()`, `[]`, `{}`, and are joined
+  away when the next token is `|` or the previous one is `| + - * / =`. So
+  `x =\n 5` and a line starting with `|` continue, while `a and\n b` does not.
+- The parser refuses nesting deeper than 200 (`recursion too deep`), and `def` params do not
+  require commas (`def f(a b)` is two params), both as in Bob.
+
+`bobers spec` prints the same subset with the shape and operation signatures:
+
+```
+shapes      box(w, d=w, h=d, z0=, at=, rot=)   centred in X/Y; z0= sets the bottom
+            cylinder(r=0.5, h=1, segs=, axis=z)   also spelled cyl
+            cone(r0=0.5, r1=0, h=1, segs=, axis=)
+            sphere(r=0.5, segs=, rings=)   UV sphere
+            icosphere(r=0.5, subdiv=1)
+            torus(R=1, r=0.25, segs=, rings=, axis=)   in XY
+            tube(path, r=0.08|[r,...], segs=, closed=)  path = [(x, y, z), ...]
+            revolve(profile, segs=)       profile = [(r, z), ...] counter-clockwise; also lathe
+            pipe(ro=0.5, ri=0.4, h=1, segs=, axis=)   hollow cylinder, also tube_cyl
+            polygon(n=6, r=0.5, h=1)       regular prism, also spelled ngon
+            extrude2d(pts, z0=0, z1=1)     extrude a 2D outline, also spelled prism
+            plane(sx=1, sy=sx, t=0.001)    thin slab
+            every shape takes z0=, at=(x,y,z)|[points] and rot=(rx,ry,rz)
+
+operations  move(x, y, z)
+            rot(x, y, z, deg=true)         rotate about X, then Y, then Z
+            scale(s) | scale(x, y, z)
+            add(mesh)                     concatenate (not a boolean union)
+            union(mesh)                   boolean union
+            cut(mesh)                     boolean difference: this shape minus mesh
+            intersect(mesh)               boolean intersection with mesh
+            join(...)                     concatenate meshes and lists of meshes
+            add/cut/intersect/union also take at=[points]: a copy at each point
+            bevel(edges, w=0.1, segs=1)    chamfer; segs>1 rounds; edges is a selector:
+                                          vertical horizontal top_rim bottom_rim outer_rim
+                                          rim sharp convex concave all
+            fillet(edges, w=0.1, segs=4)   bevel with a rounded default
+            mirror(axis=x|y|z)            boolean union with the mirrored copy
+            array(n=2, step=(1,0,0))       n copies, unioned; at=[points] places them
+            radial(n=6, r=0, axis=z)       n copies turned around the axis, unioned
+            shell(t=0.1, open_top=true)    hollow a solid, walls t thick, open top
+            solidify(t=0.1, open_top=false)  hollow a solid closed, or thicken a sheet
+            subsurf(levels=1, crease=0)    Catmull-Clark; crease= keeps edges sharper
+            align(axis, min|center|max, val)   move that side of the part to val
+            on(base) / align_z0(z)         stack on another part / set the bottom
+            group("a/b", [names], pivot=)  GLB node hierarchy over the named parts
+            smooth(angle=35) / flat()      shading; with no mesh they set the default
+            mat(name|color=, metallic=, roughness=, emissive=, emission=)
+            inst(part, at=, rot=, scale=, name=)   copies as name_0, name_1, ... (a count)
+            units("m"|"cm"|"mm"|"um"|"in"|"ft")   the scene's unit name (geometry stays metres)
+            del("name")                   drop a part and its variable
+
+scene       light("point"|"area"|"sun", at=, look=|dir=, color=, power=, size=, radius=)
+            sun(dir, strength=3, color=, angle=)   camera(at, look, fov=40)
+            world(top=, horizon=, bottom=, color=, strength=, sun=, sun_strength=,
+                  sun_color=, sky=, ground=)
+            ground(color=, roughness=, metallic=)
+            render(size=(w,h), spp=64, bounces=4, clamp=10, exposure=, seed=,
+                   tonemap=aces|none, ground=true, threads=, frames=, fps=)
+
+time        t  frame  frames  fps      live during render(frames=N); a still is frame 0 of 1 at 30 fps
+
+animation   rig("r6") rig("r15")     a blocky character rig; joints(r) lists the motors
+            R6 joints:  RootJoint(HRP->Torso) Neck(Torso->Head) Left Shoulder
+                        Right Shoulder Left Hip Right Hip
+            R15 joints: Root Waist Neck LeftShoulder LeftElbow LeftWrist
+                        RightShoulder RightElbow RightWrist LeftHip LeftKnee
+                        LeftAnkle RightHip RightKnee RightAnkle
+            pose(t, "LeftShoulder", (rx, ry, rz), style=, dir=)
+                                          key a joint euler (degrees) at t seconds
+            clip(length=2, fps=30, loop=false, name=, priority=, part_scale=)
+            easing: Linear Sine Back Quad Quart Quint Bounce Elastic Cubic Expo Circ
+                    with dir=In|Out|InOut, or easing="QuadInOut"
+
+math        sqrt sin cos tan asin acos atan atan2 abs floor ceil round radians degrees
+            exp log pow int float min max len sum range linspace clamp lerp ease
+            rand(i, seed=0) spline(pts, n=8) resample(pts, segs=24)
+```
+
+For `revolve`, run the profile counter-clockwise in the `(r, z)` plane (solid on the left) to get
+outward-facing surfaces. Profile corners sharper than ~60 degrees get split normals, so rims stay
+crisp while curved walls are smooth.
+
+Booleans need closed, oriented solids (every primitive here is one). They are computed by the
+`manifold-rust` kernel and the result is always watertight and manifold; `add` remains a plain
+concatenation for when you want overlapping shells.
+
+`shell(t, open_top=true)` erodes the solid inward by `t` along the intersection of each
+vertex's face planes, then cuts the inner solid away - Bob's own approach (`ops.rt`). With the
+top open the inner surface is lifted through the top first, so the result is a cup with a
+watertight rim; with `open_top=false` the cavity stays closed (two nested surfaces). A wall
+thicker than the solid has room for is refused. `solidify(t)` is `shell` with the top closed on
+a solid, and thickens an open sheet (front copy, back copy, stitched rims) since a sheet has no
+inside to hollow. `subsurf(levels, crease=0)` is Bob's Catmull-Clark: each triangle becomes
+three quads, so the triangle count grows sixfold per level, and `crease=` keeps edges sharper
+than that angle.
+
+## Build, test, run
+
+```sh
+cargo build
+cargo test
+cargo run -- eval examples\base.pipe
+cargo run -- eval examples\base.pipe --out examples\base.obj
+cargo run -- eval examples\base.pipe --out examples\base.glb --scene
+cargo run -- eval examples\boolean.pipe --out examples\boolean.glb --scene
+cargo run -- eval examples\bevel.pipe --out examples\bevel.glb --scene
+cargo run -- eval examples\ops.pipe --out examples\ops.glb --scene
+cargo run -- eval examples\character.pipe --render proof\character_render.png
+cargo run -- eval examples\materials.pipe --render proof\materials_render.png
+cargo run -- eval examples\character.pipe --render preview.png --preview
+cargo run -- eval examples\character.pipe --render proof\character_render.png --size 720x1280 --spp 64
+cargo run -- eval examples\r6_anim.pipe
+cargo run -- eval examples\r6_anim.pipe --out proof\r6_wave_walk_idle.json
+cargo run -- eval examples\r6_anim.pipe --render proof\r6_anim_bob\frame.png
+cargo run -- eval examples\r6_anim.pipe --render proof\r6_anim_bob.gif
+cargo run -- eval examples\r6_rig.pipe --out proof\r6_rig.glb --scene
+cargo run -- eval examples\base.pipe --set outer=0.3
+cargo run -- eval examples\base.pipe --variant "outer=0.3" --variant "outer=0.5"
+cargo run -- spec
+```
+
+`--out` writes the last part (as `bob --out` does); `--scene` writes every part, and
+`--out anim.json` writes the animation clip. `--json` prints
+the checks as JSON. `--set name=value` replaces the expression of the script's first top-level
+`name = ...` and `--variant "a=1;b=2"` is one more run on top of `--set` (with `--out`,
+variant k goes to `<stem>_<k>.<ext>`, as in Bob's batch mode). Parts are every top-level
+statement that produces a mesh, so helper assignments count too - keep knobs as numbers and
+build the final shapes in few statements.
+
+`--render out.png` path traces the scene the script described (camera, lights, world, render
+settings) and writes a PNG; `--preview` shrinks it to 400 px on the long side at 8 samples, and
+`--size WxH` / `--spp N` override the script's settings. With `render(frames=N)` (or
+`--frames N`) the script is evaluated once per frame with `t`/`frame` live, and `--render`
+writes numbered PNGs (`out_0000.png`, ...) or, for a `.gif` / `.y4m` path, one animated file.
+A script without a `camera(...)` is
+framed automatically around its parts, and one without lights gets a default sun, so every
+scene renders something.
+
+`examples/base.pipe` is a mug on a saucer exercising `box` (handle), `cylinder` (saucer) and
+`revolve` (cup):
+
+```
+saucer: V=130 F=256 WT=ok B=0 NM=0 s=1 bbox=[-0.550,-0.550,-0.030]..[0.550,0.550,0.000] vol=0.0285 g=0
+mug: V=538 F=1060 WT=ok B=0 NM=0 s=4 bbox=[-0.420,-0.420,0.004]..[0.560,0.420,0.624] vol=0.0568
+```
+
+(`WT` watertight, `B` boundary edges, `NM` non-manifold edges, `s` shells, `g` genus. The mug has
+4 shells because `add` concatenates; use `union` for a real boolean union.)
+
+`examples/boolean.pipe` is the boolean milestone - a mug whose handle is attached with `union`
+and a block with a drilled hole made by `cut`:
+
+```
+mug: V=226 F=452 WT=ok B=0 NM=0 s=1 bbox=[-0.400,-0.400,0.000]..[0.439,0.400,0.550] vol=0.1013 g=1
+block: V=72 F=144 WT=ok B=0 NM=0 s=1 bbox=[0.700,-0.300,0.000]..[1.300,0.300,0.400] vol=0.1159 g=1
+```
+
+Both come out as one watertight shell of genus 1: the handle loop is a single through-hole on the
+mug, and the drilled cylinder is a single through-hole in the block.
+
+`examples/ops.pipe` is the mesh-operator milestone - a shelled cup, a subdivided blob, a mirrored
+wing, an array of studs, a radial ring, `inst` pegs, a grouped arm and hand, a solidified sheet
+and a cup stacked with `on`:
+
+```
+cup: V=16 F=28 WT=ok B=0 NM=0 s=1 bbox=[-0.300,-0.300,0.000]..[0.300,0.300,0.500] vol=0.0786 g=0
+blob: V=218 F=432 WT=ok B=0 NM=0 s=1 bbox=[0.760,-0.240,0.010]..[1.240,0.240,0.490] vol=0.0717 g=0
+wing: V=16 F=24 WT=ok B=0 NM=0 s=2 bbox=[-0.950,0.800,0.000]..[0.950,1.000,0.100] vol=0.0120
+studs: V=104 F=192 WT=ok B=0 NM=0 s=4 bbox=[-1.050,-0.850,0.000]..[-0.350,-0.750,0.100] vol=0.0030
+ring: V=64 F=96 WT=ok B=0 NM=0 s=8 bbox=[-0.450,0.750,0.000]..[0.450,1.650,0.100] vol=0.0040
+peg_0: V=22 F=40 WT=ok B=0 NM=0 s=1 bbox=[-0.030,-0.529,-0.075]..[0.030,-0.471,0.075] vol=0.0004 g=0
+peg_1: V=22 F=40 WT=ok B=0 NM=0 s=1 bbox=[0.220,-0.529,-0.075]..[0.280,-0.471,0.075] vol=0.0004 g=0
+peg_2: V=22 F=40 WT=ok B=0 NM=0 s=1 bbox=[0.470,-0.529,-0.075]..[0.530,-0.471,0.075] vol=0.0004 g=0
+arm: V=8 F=12 WT=ok B=0 NM=0 s=1 bbox=[-1.260,0.740,0.000]..[-1.140,0.860,0.600] vol=0.0086 g=0
+hand: V=8 F=12 WT=ok B=0 NM=0 s=1 bbox=[-1.300,0.760,0.600]..[-1.100,0.840,0.700] vol=0.0016 g=0
+sheet: V=144 F=288 WT=ok B=0 NM=0 s=1 bbox=[-0.500,-1.700,0.000]..[0.500,-0.700,0.300] vol=0.0449 g=1
+part11: V=16 F=28 WT=ok B=0 NM=0 s=1 bbox=[-0.300,-0.300,0.490]..[0.300,0.300,0.990] vol=0.0786 g=0
+```
+
+The cup is the 0.6x0.6x0.5 solid minus its 0.06-thick walls' cavity (0.0786 = 0.18 - 0.48 * 0.48 *
+0.44, exactly the hand number). The subdivided blob is lighter than its 0.125 box, the mirrored
+wing and the array/radial patterns kept every copy as its own shell, and the solidified sheet is
+a genus-1 ring. In the GLB the three pegs share one mesh (10 meshes for 12 parts) and `group()`
+built a node hierarchy: `arm` is a child of the scene, `hand` a child of `arm`, and each part a
+child of its group node.
+
+## Test output
+
+```
+running 203 tests
+...
+test result: ok. 203 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+Running tests\corpus.rs
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+Running tests\e2e.rs
+running 14 tests
+test base_example_builds_a_saucer_and_a_mug ... ok
+test base_example_exports_obj_and_glb ... ok
+test bevel_example_builds_watertight_parts ... ok
+test boolean_example_builds_a_genus_1_mug_and_block ... ok
+test boolean_example_exports_glb ... ok
+test cli_evaluates_and_writes_both_formats ... ok
+test cli_exports_animation_json ... ok
+test cli_renders_a_png_preview ... ok
+test cli_renders_numbered_animation_frames ... ok
+test cli_set_and_variant_splice_top_level_values ... ok
+test cli_spec_prints_the_subset ... ok
+test ops_example_builds_and_exports_a_group_hierarchy ... ok
+test path_traced_scene_writes_a_png ... ok
+test rig_glb_exports_the_joint_hierarchy ... ok
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+The unit tests cover the lexer (spans, escapes, errors, line joining, `;`, bracket-depth newlines),
+the parser (every production of the ladder above, precedence pairs, non-chaining comparisons,
+the depth guard, comprehension variables, def forms, error positions), every primitive
+(vertex/triangle counts, closedness, volume, crease normals), transforms and appends,evaluation (variables, arithmetic and Bob's list/string operators, short-circuiting,
+ternaries, indexing, `def` defaults/recursion/shadowing, comprehensions, both recursion
+guards, materials, all error classes), both exporters (OBJ face offsets; GLB header/chunks,
+Y-up conversion, material dedupe, sRGB-to-linear), booleans: a `Geometry` <-> `MeshGL`
+round trip, hand-checked cut/union/intersect volumes, a drilled box and a mug with a unioned
+handle (both genus 1), a cut that splits into two shells, disjoint union/intersection, unit
+normals after a boolean, and a deterministic property test over random box pairs asserting
+watertightness, `vol(A cut B) <= vol(A)`,
+`max(vol A, vol B) <= vol(A union B) <= vol A + vol B` and
+`vol(A intersect B) + vol(A cut B) ~= vol(A)`;
+and the step-4 builtins: cone/torus/icosphere/tube primitives, axis and placement
+(`z0=`, `at=`, `rot=`), keyword aliases, Bob's defaults, `smooth`/`flat` shading, math
+functions (with `rand` pinned to independently computed SplitMix64 values), `range`,
+spline/resample, `join` as a merge, material presets and `inst` copies. The Sculta aliases and
+the added primitives have their own tests: `cube`/`uvsphere`/`lathe`/`ngon`/`tube_cyl`/`prism`/
+`plane`, `chamfer`/`translate`/`rotate`/`material`/`subtract`/`instance`, and keyword aliases
+(`radius=`, `segments=`, `count=`), with `pipe`, `polygon` and `prism` also checked directly in
+`geom` (watertight, genus, volume; `prism` includes a concave L outline through ear clipping).
+Bevel has its own
+tests: chamfered and rounded boxes (watertight, genus 0, volume shrinks), a top-rim-only cut
+that leaves the bottom footprint, per-selector differences, a chamfered cylinder rim, a width
+clamped instead of emptying the solid, unchanged output when no edge is sharp, a refusal on a
+non-convex solid and the argument errors. The mesh operators have their own tests: a welded box
+topology, open and closed shells (watertight, exact hand volumes, the cavity as a second
+surface, a thickness that does not fit refused), a sheet thickened to its exact volume and a
+solid hollowed, Catmull-Clark counts (six triangles per triangle per level), watertightness,
+volume convergence and creases, mirror doubling a solid off the plane but merging one that
+straddles it, array/radial copy counts and summed volumes, and align min/center/max. The
+evaluator adds `shell`/`solidify`/`subsurf`, `mirror`/`array`/`radial`/`align`/`on`, `group`
+(part tagging by name and inst copies, pivots recorded, no match is an error) and `inst`'s
+shared mesh ids. The GLB exporter tests group node names, parents, translations and
+pivot-relative mesh data, plus one mesh serving several inst nodes. The runtime surface adds
+tests for `units` (recorded, not rescaled), `del` (drops a part and its name), the time names
+(and a script variable shadowing them), `bevel`/`fillet` through the evaluator, and the CLI's
+`--set`/`--variant` splicing. The path tracer has its own tests: the BVH against brute force on
+random triangles and rays (plus hits, misses, back faces and shadow rays), the sampling
+statistics (the cosine hemisphere's mean cosine and a pi estimate from uniform hemisphere
+samples, stratification cells, GGX/VNDF half vectors above the surface, sRGB round trips), and
+whole renders (a sphere on a plane is finite, non-black, not firefly-blown and deterministic;
+an empty scene shows the sky; the PNG header and size). The animation surface has its own
+tests: the R6 and R15 rigs (joint counts and names, the Studio part tree, name resolution with
+and without spaces, the rest pose landing every part on its table centre), every easing style
+and direction at both endpoints and monotonic where it should be (with Back/Elastic overshoot
+and Bounce's return checked), pose key interpolation and clamping, easing reshaping the
+interpolation, the Studio clip parse -> export round trip (delta 0), the export schema fields,
+and the evaluator's `rig`/`pose`/`clip`/`joints` with live time names and a posed rig. The
+end-to-end tests evaluate the
+example scripts and also drive the built CLI binary, including a traced scene written to
+`proof/trace_test.png`, a `--preview` PNG, numbered animation frames, an animation JSON
+export and the rig GLB's joint hierarchy through the CLI.
+
+## Corpus
+
+Eight real scripts from the upstream repository are checked in under `tests/corpus/` (their
+upstream paths, URLs, sizes and sha256 sums are in `tests/corpus/MANIFEST.md`) and asserted by
+`tests/corpus.rs`:
+
+| File | Parse | Eval |
+|---|---|---|
+| `bench/tasks/pipe_tee.pipe` | ok | ok (axis= and z0= on cylinders, booleans) |
+| `bench/cases/76_positional_segs.pipe` | ok | ok (cone, torus, at=, aliases) |
+| `examples/threejs_scene.pipe` | ok | ok (bevel on boxes, material keywords, lights/camera/world/render) |
+| `bench/cases/20_nested_comprehension.pipe` | ok | ok (add(at=), range) |
+| `bench/cases/83_default_uses_param.pipe` | ok | ok (1 part: `def post(r, h=r * 4)`) |
+| `examples/tree.pipe` | ok | ok (spline/resample/tube, join, inst, smooth/flat) |
+| `bench/cases/54_expr_deep_parens.pipe` | error: `recursion too deep` | - |
+| `bench/cases/55_expr_deep_chain.pipe` | ok | error: `recursion too deep` (eval guard) |
+
+A recorded skip is asserted to fail with the same reason, so it cannot silently turn into a
+pass: when a builtin lands, the table must move to "ok".
+
+## Blender proof
+
+`examples/base.glb` was imported headless into Blender 5.3.1 and rendered with EEVEE:
+
+```
+IMPORT_OK objects=2 vertices=972 polygons=1316
+  object='saucer' verts=258 materials=['material_0']
+  object='mug' verts=714 materials=['material_1']
+BOUNDS min=(-0.55, -0.55, -0.03) max=(0.56, 0.55, 0.624) size=1.694
+RENDER_OK proof/base_render.png
+```
+
+The render is saved at `proof/base_render.png` (720x720): the mug stands upright on its saucer
+with correct material colours, which proves the GLB loads, is oriented correctly and carries its
+meshes and materials. Reproduce with:
+
+```powershell
+& "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" -b --python-exit-code 1 `
+  --python proof\render_proof.py -- examples\base.glb proof\base_render.png
+```
+
+`examples/boolean.glb` gets the same treatment:
+
+```
+IMPORT_OK objects=2 vertices=623 polygons=596
+  object='mug' verts=470 materials=['material_0']
+  object='block' verts=153 materials=['material_1']
+BOUNDS min=(-0.4, -0.4, 0.0) max=(1.3, 0.4, 0.55) size=1.958
+RENDER_OK proof/boolean_render.png
+```
+
+The render at `proof/boolean_render.png` (720x720) shows the mug with the handle fused to the
+wall - the loop's through-hole is visible - and the block with the drilled hole, each with its
+material colour. That proves the boolean output is a closed solid that survives GLB export and
+import. Reproduce with:
+
+```powershell
+& "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" -b --python-exit-code 1 `
+  --python proof\render_proof.py -- examples\boolean.glb proof\boolean_render.png
+```
+
+`examples/bevel.glb` (from `examples/bevel.pipe`: top-rim `segs=2`, all-edge `segs=1` and
+all-edge `segs=3`) gets the same treatment:
+
+```
+IMPORT_OK objects=3 vertices=520 polygons=420
+  object='plinth' verts=96 materials=['material_0']
+  object='chamfer' verts=156 materials=['material_1']
+  object='rounded' verts=268 materials=['material_2']
+BOUNDS min=(-1.0, -1.0, 0.0) max=(1.0, 1.0, 0.75) size=2.926
+RENDER_OK proof/bevel_render.png
+```
+
+The render at `proof/bevel_render.png` (720x720) shows the slab with its rounded top rim, the
+gold block with single-segment chamfers and the steel block with three-segment rounded edges -
+bevel output that is closed, correctly shaded and survives GLB export/import. Reproduce with:
+
+```powershell
+& "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" -b --python-exit-code 1 `
+  --python proof\render_proof.py -- examples\bevel.glb proof\bevel_render.png
+```
+
+`examples/ops.glb` (from `examples/ops.pipe`) goes through `proof/ops_proof.py`, which also
+checks the imported hierarchy and the shared mesh data:
+
+```
+IMPORT_OK meshes=12 empties=2
+  object='arm' type=EMPTY parent=None
+  object='arm.001' type=MESH parent='arm'
+  object='hand' type=EMPTY parent='arm'
+  object='hand.001' type=MESH parent='hand'
+  ...
+HIERARCHY_OK arm='arm' -> hand='hand'
+SHARED_MESH_OK pegs=['peg_0', 'peg_1', 'peg_2'] data=peg_0
+BOUNDS min=(-1.3, -1.7, -0.075) max=(1.24, 1.65, 0.99) size=4.337
+RENDER_OK proof/ops_render.png
+```
+
+The render at `proof/ops_render.png` shows the shelled cup (its rim and cavity visible), the
+subdivided blob, the mirrored plate, the gold studs, the copper ring, the solidified tube sheet
+and the stacked cup - and the arm/hand group nodes really are a parent chain with the pegs
+sharing one mesh datablock. Reproduce with:
+
+```powershell
+& "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" -b --python-exit-code 1 `
+  --python proof\ops_proof.py -- examples\ops.glb proof\ops_render.png
+```
+
+## Roblox animation
+
+`rig("r6")` / `rig("r15")` build the classic blocky character with Roblox's own joint names,
+`pose(t, joint, (rx, ry, rz), style=, dir=)` keys a joint euler at a time in seconds, and
+`clip(length=, fps=, loop=, name=, priority=)` describes the clip. `--out anim.json` writes a
+Roblox-style `KeyframeSequence` JSON - the same schema a real Studio export uses (`name`,
+`fps`, `lengthSeconds`, `priority`, `partScale`, and per keyframe a `time`/`name` and a pose
+tree of `position`/`eulerDeg`/`cframe` per joint) - and `--render frames.png` (or `.gif` /
+`.y4m`) renders the frames with `t` live.
+
+`examples/r6_anim.pipe` is the R6 wave + walk + idle proof, its keys mirroring the real Studio
+clip:
+
+```
+r = rig("r6")
+clip(length=3.2, fps=30, loop=false, name="R6WaveWalkIdle", priority="Action")
+pose(0.5, "Right Shoulder", (-90, 0, 0))
+...
+```
+
+The JSON round trip is checked exactly: `tests/fixtures/clip_wave_walk_idle.json` is the real
+Studio export, parsed and re-exported by `Clip::from_json` -> `Clip::to_json`, and every
+keyframe, pose name, weight, position, euler, cframe and child order compares equal (worst
+delta 0, well under the 1e-6 bound).
+
+### Rig GLB proof
+
+`examples/r6_rig.pipe` exported with `--out proof\r6_rig.glb --scene` and imported headless:
+
+```
+IMPORT_OK meshes=6 empties=8
+  joint='HumanoidRootPart' parent='R6'
+  joint='Torso' parent='HumanoidRootPart'
+  joint='Head' parent='Torso'
+  ...
+PIVOTS_OK
+HIERARCHY_OK
+BOUNDS min=(-1.0, -0.25, -1.5) max=(1.0, 0.25, 1.0) size=3.240
+RENDER_OK proof/r6_rig_render.png
+```
+
+Each joint is a group node at its pivot (Head 0.5 m above Torso, shoulders +/-0.5 m at 0.25 m,
+hips at -0.5 m), each body part is a child of its joint, and the pivots are checked numerically.
+The render at `proof/r6_rig_render.png` is the blocky R6 character.
+
+### R6 animation proof
+
+`proof/r6_wave_walk_idle.json` is `examples/r6_anim.pipe` exported by bobeRS; the Studio R6
+bridge (`episode/roblox_bridge/blender/r6_import/convert_r6_to_blender.py`) reads it into a
+97-frame armature plan, and `proof/r6_anim_proof.py` bakes it, runs its numeric pose test and
+renders frames:
+
+```
+PLAN_OK name=R6WaveWalkIdle bones=7 frames=97 fps=30 end=96 partScale=0.5
+numeric test: worst euler delta 0.000000 deg | worst mesh rot delta 0.000400 deg | worst mesh centre delta 0.000000 m
+rendered proof/r6_anim/f021.png
+...
+DONE
+```
+
+`proof/r6_anim/f000.png` (idle), `f021.png` (arm raised in the wave), `f060.png` and
+`f072.png` (the two walk phases) were viewed: the right arm rises sideways to shoulder height
+and rocks, and the legs scissor in opposite directions even though both hips carry the same
+euler values (the mirrored joint frames).
+
+The same clip through bobeRS's own path tracer, 16 frames at 320x400:
+
+```
+cargo run -- eval examples\r6_anim.pipe --render proof\r6_anim_bob\frame.png
+cargo run -- eval examples\r6_anim.pipe --render proof\r6_anim_bob.gif
+```
+
+`proof/r6_anim_bob/frame_0000.png` (idle), `frame_0003.png` (wave) and `frame_0010.png`
+(walk) were viewed, and `proof/r6_anim_bob.gif` is the assembled 16-frame GIF.
+
+Reproduce the Blender side with:
+
+```powershell
+& "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" -b --python-exit-code 1 `
+  --python proof\r6_anim_proof.py -- proof\r6_wave_walk_idle.json proof\r6_anim
+```
+
+## Path tracer proof
+
+The built-in CPU path tracer rendered two scenes at 720x1280 with 64 samples per pixel
+(16 threads on an i5-13400): `examples/character.pipe` in 13.3 s and `examples/materials.pipe`
+in 21.4 s.
+
+`proof/character_render.png`: an explorer stands on a grassy hill - blue shirt, navy trousers,
+black boots with a soft sheen, a skin-toned head with a brown hair cap, two black eyes and a
+small mouth. The warm key light from the left models the shirt and face, the cool fill lifts the
+right arm, and the character casts a soft shadow to the right across the green hill. The grain is
+visible at 100% (no denoiser), and the blue backdrop beyond the hill is the floor lit only by the
+sky, the noisiest part of the frame.
+
+`proof/materials_render.png`: twelve spheres on a grey gallery wall, one per material - rubber,
+concrete, an emissive "glow" ball, brushed steel, wood, marble, chrome, red plastic, ceramic,
+gold, steel and copper. The metals mirror the wall, the floor and each other (the chrome ball
+shows the room's blue and a red patch), the matte rows read flat, and every sphere has a soft
+contact shadow down-right. The emissive ball is bright but does not light the wall: emissive
+materials are visible to camera rays only (no emitter sampling yet).
+
+`proof/trace_test.png` (160x120, 8 spp) is written by the `path_traced_scene_writes_a_png`
+end-to-end test: a red ball and a gold cube on a grey floor. The test checks the PNG exists with
+its requested size, that every pixel is finite and non-negative, that the frame is neither black
+nor blown out, and that it has real variation.
+
+## Layout
+
+```
+bobe-rs/
+  src/lexer.rs        tokens with line:column spans
+  src/parser.rs       recursive-descent parser -> AST
+  src/ast.rs          AST types
+  src/geom.rs         mesh type, primitives, transforms, mesh checks
+  src/ops.rs          shell/solidify, Catmull-Clark subsurf, mirror/array/radial, align
+  src/boolean.rs      union/cut/intersect via manifold-rust (MeshGL conversion)
+  src/bevel.rs        edge selection and the convex chamfer/round cut
+  src/eval.rs         evaluator, argument binding, materials, scene commands
+  src/export/obj.rs   OBJ writer
+  src/export/glb.rs   GLB (binary glTF 2.0) writer
+  src/export/gif.rs   GIF89a writer for rendered frames
+  src/export/y4m.rs   YUV4MPEG2 writer for rendered frames
+  src/anim.rs         R6/R15 rigs, easing, pose keys, KeyframeSequence JSON
+  src/render/mod.rs   path tracer: scene, camera, lights, shading, PNG output
+  src/render/bvh.rs   bounding volume hierarchy over the scene triangles
+  src/render/sampling.rs  RNG, stratification, hemisphere/GGX sampling, colour
+  src/main.rs         CLI (eval, spec)
+  examples/base.pipe     mug + saucer sample
+  examples/boolean.pipe  mug with a unioned handle + drilled block
+  examples/bevel.pipe    top-rim, chamfer and rounded bevels
+  examples/ops.pipe      shell/subdivide/mirror/array/radial/group/solidify
+  examples/character.pipe  the character proof scene (camera, lights, world)
+  examples/materials.pipe the material-grid proof scene
+  examples/r6_anim.pipe  the R6 wave + walk + idle proof
+  examples/r6_rig.pipe   the R6 rig alone (GLB joint hierarchy)
+  proof/render_proof.py  Blender import/render proof
+  proof/ops_proof.py     Blender import/render proof with hierarchy checks
+  proof/r6_rig_proof.py   Blender proof of the rig's joint hierarchy and pivots
+  proof/r6_anim_proof.py  Blender proof of the exported clip through the R6 bridge
+  tests/corpus.rs     upstream corpus parse/eval tests
+  tests/corpus/       real Bob .pipe files (MANIFEST.md has URLs + sha256)
+  tests/fixtures/clip_wave_walk_idle.json  the real Studio R6 export (round trip)
+  tests/e2e.rs        end-to-end tests
+```
+
+Dependencies: `glam` for vector math, `serde_json` for the GLB JSON, `manifold-rust`
+0.19.10 for boolean geometry, and `rayon` + `png` for the renderer (all MIT/Apache-2.0).
+`manifold-rust` is a pure-Rust port of Manifold 3.5.4 (Apache-2.0): no C++ toolchain, cmake or
+submodule clone, so the Windows build stays native. The project itself is MIT licensed.
+
+## Known limits (honest)
+
+- `add` is still concatenation, not a boolean union (Bob's `add` is a boolean): overlapping
+  shells stay separate, and the reported volume sums shells (so overlaps count twice). Use
+  `union` for a real union. `join` is a plain merge, as Bob's is.
+- One material per part: `add` and the booleans keep the left side's material, and the right
+  side's is dropped (a cut's new inner surface is not given the cutter's material).
+- `mat` presets map onto colour/metallic/roughness/emission: transmission, ior, clearcoat,
+  sheen and textures are parsed and dropped (glass is just white and smooth).
+- The path tracer is a subset of Bob's renderer. It has no textures or HDRI, no denoiser, no
+  glass/transmission/refraction, no depth of field (`aperture=`/`focus=` are ignored), no bloom,
+  lens effects or transparent RGBA output, and no spot lights (a spot is a point light). Direct
+  light comes from next-event estimation without MIS, so very smooth metals show small bright
+  highlights; emissive materials are visible but do not light the scene (no emitter sampling);
+  the sky is a three-band gradient, not Bob's physical sky model (`physical=` is accepted and
+  ignored); `view=`, `studio=` and `denoise=` are accepted and ignored. Point lights
+  are sampled as spheres of their `radius=`, area lights as rectangles. ACES and none are the
+  tone curves: agx/filmic/standard fall back to ACES. Renders are deterministic per seed.
+- Boolean normals ride through the kernel as interpolated vertex properties. Flat and curved
+  shading survive, but a heavily cut curved surface can show slightly smeared normals; only
+  normals that interpolate to zero are rebuilt from the adjacent faces.
+- The fallback for dirty input is Manifold's robust engine, which is correct but can be slow on
+  large self-intersecting meshes.
+- Bevel is the documented subset: watertight **convex** solids. The edge selection, profile
+  (chamfer for `segs=1`, circular arc otherwise) and width limits follow Bob, but his
+  boolean-cutter path for non-convex meshes, z-prism rebuilds and concave fills are not
+  implemented, so a non-convex part is refused with an error rather than left un-beveled.
+- `units(...)` only records the scene's unit name, as in Bob: the geometry stays in metres.
+  `t`, `frame`, `frames`, `fps` are live during a frame sweep (`render(frames=N)`) and the
+  still-frame values otherwise.
+- Animation is the R6/R15 slice: no IK, physics, face tracks, `CurveAnimation` (quaternion
+  curves) or marker events, no per-key translation on the pose tree (positions export and
+  round-trip but `pose()` keys rotations), and no armature in the GLB (joint group nodes and
+  pivots only - the Blender bridge builds its own bones). R15 proportions are an
+  approximation; its joint names and part tree are the real ones. The `partScale` default is
+  0.5 m/stud, the scale the Studio R6 export uses. Easing is stored per pose (Roblox's
+  `Pose.EasingStyle`/`EasingDirection`) and sampled by bobeRS; the Blender bridge bakes linear
+  interpolation and ignores it.
+- Shell is Bob's offset approach (least-squares vertex offset + boolean), so a solid with a face
+  narrower than the wall is refused rather than folded. `solidify` hollows a closed solid
+  (Bob's closed shell) but thickens an open sheet, which Bob's own solidify (a shell) cannot do.
+  `subsurf` follows Bob's Catmull-Clark rules including `crease=`, but the shading of the result
+  is angle-based rather than Bob's exact per-face fan clustering.
+- `group(...)` tags parts by name (`name`, `name_0`, ...) and builds the GLB hierarchy; OBJ has
+  no node tree, so groups only show in GLB. Group tags apply to the parts that exist at the
+  call, and a later part that reuses the name is not tagged.
+- `inst` copies share one GLB mesh through a node matrix; each copy is still a separate part
+  in the checks and in OBJ (one object each).
+- No deform, offset, sweep, loft, sheet, gear, thread or text3d. `extrude2d`/`prism` takes a
+  simple outline without holes.
+- `smooth()`/`flat()` are applied to vertex normals: `flat()` splits vertices per face (so
+  counts grow), and `smooth(angle)` averages normals at shared positions within the angle.
+- Error positions use Bob's 1-based line and byte column, but render as `line:column:` rather
+  than Bob's `line L col C:` (kept for the existing tests); the message text follows Bob.
+- Double-quoted strings keep C-style escapes (bobeRS extension); single-quoted strings are raw,
+  as Bob reads both. Strings may span lines.
+- Booleans and tuples are bobeRS values; Bob has only numbers and lists. Comparisons and
+  `not` return booleans here (Bob returns 1/0), and truthiness treats them the same.
+- A comprehension's iterable, `and`/`or` operands, and `def` bodies follow Bob, but bobeRS
+  does not yet merge a list of meshes assigned to a name into one part (Bob does); use
+  `join(...)` or `add(...)` for that.
+- GLB uses unsigned-int indices and one primitive per part; no texture coordinates. Group
+  nodes and inst sharing are GLB-only (OBJ writes flat objects).
+
+## Next steps
+
+1. **Bevel, generalised**: the boolean-cutter path for non-convex solids (edges swept as
+   cutters, fills for concave edges), z-prism rebuilds, and chained edge runs.
+2. **Deform / offset**: Bob's bend, twist, taper, lattice and curve deform, and `offset(t)`.
+3. **Materials**: full PBR options (transmission, ior, clearcoat, sheen, textures),
+   per-part material warnings on `add`, and sRGB tuple/hex parity everywhere.
+4. **More modelling**: sweep, loft, sheet, gear, thread, text3d, and `extrude2d` holes.
+5. **Renderer depth**: MIS and emissive-mesh light sampling, textures and HDRI, a denoiser,
+   depth of field, glass, bloom and lens effects, and Bob's physical sky.
+6. **Animation, deeper**: R15 joint data from real avatar descriptions, IK, physics,
+   `CurveAnimation`, face tracks, an MCP server so agents can drive Studio directly, and
+   armature/skin export in the GLB.
+7. **CLI parity**: batch `--out-dir`, `--ext`, `--json` field-for-field parity with Bob.

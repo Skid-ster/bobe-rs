@@ -1,0 +1,23 @@
+# Two trees. Branching: limbs() recurses, each limb a tapered tube on a bent, resampled spline,
+# joined without booleans; leaf clouds are inst copies on the outer branch ends.
+def tip(p, az, el, l) = (p[0] + l * cos(radians(el)) * cos(radians(az)), p[1] + l * cos(radians(el)) * sin(radians(az)), p[2] + l * sin(radians(el)))
+def bend(p, q, k) = resample(spline([p, ((p[0] + q[0]) / 2 + k * 0.2, (p[1] + q[1]) / 2 - k * 0.15, (p[2] + q[2]) / 2 + 0.06), q], 4), 6)
+def kids(p, az, el, l, d) = [(tip(p, az, el, l), az + i * 137 + rand(d * 7 + i) * 50, max(el - 10 - rand(d + i, seed=3) * 25, 32), l * (0.66 + rand(i + d, seed=4) * 0.14)) for i in range(3 if d > 2 else 2)]
+def limbs(p, az, el, l, r, d) = [tube(bend(p, tip(p, az, el, l), rand(d, seed=9) - 0.5), [r, r * 0.7], segs=8)] + [m for c in kids(p, az, el, l, d) for m in limbs(c[0], c[1], c[2], c[3], r * 0.68, d - 1)] if d > 0 else []
+def tips(p, az, el, l, d) = ([tip(p, az, el, l)] if d < 3 else []) + ([t for c in kids(p, az, el, l, d) for t in tips(c[0], c[1], c[2], c[3], d - 1)] if d > 1 else [])
+_root = [(0, 0, -0.05), 20, 86, 1.8]
+trunk = join(limbs(_root[0], _root[1], _root[2], _root[3], 0.17, 5)) | smooth() | mat(color=(0.506, 0.424, 0.349), roughness=0.95)
+_ends = tips(_root[0], _root[1], _root[2], _root[3], 5)
+_leaf = icosphere(0.36, 1) | scale(1, 1, 0.7) | mat("leaves", color=(0.485, 0.68, 0.381), roughness=0.85)
+_leaf2 = _leaf | mat("leaves", color=(0.584, 0.735, 0.41), roughness=0.85)
+inst(_leaf, at=[_ends[i] for i in range(0, len(_ends), 2)], rot=(0, 0, 30), scale=0.9)
+inst(_leaf2, at=[_ends[i] for i in range(1, len(_ends), 2)], rot=(0, 0, 75), scale=1.1)
+# Stylised pine: stacked cones on a short trunk, flat shaded.
+pine_trunk = cyl(0.12, 0.8, z0=0, segs=8) | move(3, 1, 0) | mat(color=(0.506, 0.424, 0.349), roughness=0.95)
+pine = add([cone(1.1 - k * 0.25, 0.05, 1.3, segs=8, z0=0.6 + k * 0.7) for k in range(4)]) | rot(0, 0, 10) | move(3, 1, 0) | flat() | mat(color=(0.381, 0.61, 0.461), roughness=0.9)
+group("oak", ["trunk", "leaf", "leaf2"])
+group("pine", ["pine", "pine_trunk"], pivot=(3, 1, 0))
+camera((8, -9.5, 3.8), (1.2, 0, 2.1), fov=38)
+world(physical=2, sun=(-0.5, -1, 0.6))
+render(size=(1000, 700), spp=32)
+# colours: sRGB (tools/srgb_convert.py)

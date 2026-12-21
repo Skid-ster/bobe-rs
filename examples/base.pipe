@@ -1,0 +1,17 @@
+# Base milestone sample: a mug on a saucer.
+# Metres, Z up, degrees. Shapes are centred on the origin; z0= sets the bottom.
+
+segs = 64
+wall = 0.02
+outer = 0.40
+
+saucer = cylinder(0.55, 0.03, segs=segs, z0=-0.03) | mat(color="ceramic")
+
+mug = revolve([(0, 0), (outer - 0.04, 0), (outer - 0.02, 0.02), (outer, 0.55), (outer + wall, 0.60),
+               (outer, 0.62), (outer - wall, 0.60), (outer - 0.04, 0.10), (outer - 0.10, 0.04), (0, 0.04)],
+              segs=segs)
+    | move(0, 0, 0.004)
+    | add(box(0.20, 0.07, 0.07, z0=0.40) | move(0.46, 0, 0))
+    | add(box(0.20, 0.07, 0.07, z0=0.14) | move(0.46, 0, 0))
+    | add(box(0.07, 0.07, 0.26, z0=0.17) | move(0.525, 0, 0))
+    | mat(color="#c96f4a")

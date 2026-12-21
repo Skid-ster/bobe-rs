@@ -1,0 +1,30 @@
+# Mesh operations and the group hierarchy: shell, solidify, subsurf,
+# mirror, array, radial, align/on and group() with pivots.
+
+# A cup: a box hollowed with the top open (the default, as in Bob).
+cup = box(0.6, 0.6, 0.5, z0=0) | shell(0.06) | mat("ceramic")
+
+# A subdivided cube: Catmull-Clark rounds it toward a sphere.
+blob = box(0.5, 0.5, 0.5) | subsurf(2) | move(1.0, 0, 0.25) | mat("plastic")
+
+# Mirrored across x: the half sits off the plane, so the union doubles it.
+wing = box(0.3, 0.2, 0.1) | move(0.8, 0.9, 0.05) | mirror(x) | mat("steel")
+
+# An array of studs, and a radial ring around the z axis.
+studs = cylinder(0.05, 0.1, segs=12) | array(4, step=(0.2, 0, 0)) | move(-1.0, -0.8, 0.05) | mat("gold")
+ring = box(0.1, 0.05, 0.1) | radial(8, r=0.4) | move(0, 1.2, 0.05) | mat("copper")
+
+# inst copies share one mesh in the GLB.
+inst(cylinder(0.03, 0.15, segs=10), at=[(0, -0.5, 0), (0.25, -0.5, 0), (0.5, -0.5, 0)], name="peg")
+
+# Grouped parts: an arm with a hand, pivoted at the shoulder and the wrist.
+arm = box(0.12, 0.12, 0.6, z0=0) | move(-1.2, 0.8, 0) | mat("steel")
+hand = box(0.2, 0.08, 0.1, z0=0.6) | move(-1.2, 0.8, 0) | mat("gold")
+group("arm", ["arm"], pivot=(-1.2, 0.8, 0))
+group("arm/hand", ["hand"], pivot=(-1.2, 0.8, 0.6))
+
+# A thickened sheet: an open revolve surface solidified into a closed wall.
+sheet = revolve([(0.3, 0), (0.5, 0), (0.5, 0.3)], segs=24) | solidify(0.04) | move(0, -1.2, 0) | mat("glass")
+
+# Stack the cup on the blob's top with on().
+cup | on(blob)

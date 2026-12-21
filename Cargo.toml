@@ -1,0 +1,19 @@
+[package]
+name = "bobe-rs"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bobe_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bobers"
+path = "src/main.rs"
+
+[dependencies]
+glam = "0.34.3"
+manifold-rust = "0.19.10"
+png = "0.18.1"
+rayon = "1.12.0"
+serde_json = "1.0.157"

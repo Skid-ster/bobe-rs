@@ -1,0 +1,104 @@
+# Fork notes
+
+## What this is
+
+bobeRS is an independent Rust reimplementation of the **base** of Bob, a 3D modelling engine
+with a small scripting language: the language front end, core primitives, mesh operations,
+booleans, OBJ + GLB export, a CPU path tracer with PNG output, and a Roblox animation surface
+(R6/R15 rigs, joint posing, KeyframeSequence JSON, frame rendering). It is built for Windows
+with MSVC.
+
+Bob itself is MIT-licensed and lives at https://github.com/Bndrwe/bob. Upstream was forked
+with the GitHub CLI on 2026-12-20 to https://github.com/Skid-ster/bob (a fork of Bndrwe/bob).
+That fork is a reference copy of Bob's sources only: bobeRS does not import, vendor or link
+any of its code. Bob's sources were read as the specification for this project (for example
+`src/mesh.rt`, `src/lang.rt` and `src/ops.rt`), as the README notes.
+
+## How it was made
+
+bobeRS was built in milestones, each one checked against Bob's behaviour and sources:
+
+1. Language front end: lexer with line:column spans, recursive-descent parser and AST
+   (the grammar is a port of Bob's own parser, so precedence and newline rules match).
+2. Primitives and checks: box, cylinder, cone, sphere, icosphere, torus, tube, revolve,
+   transforms, concatenation, materials, and per-part checks (watertightness, boundary and
+   non-manifold edges, shells, bbox, volume, genus).
+3. Booleans: union, cut and intersect via the `manifold-rust` kernel, with a
+   `Geometry` <-> `MeshGL` conversion.
+4. Bevel (and `fillet`) on convex solids.
+5. Runtime builtins: math functions, splines, shading, `units`, `del`, the time names.
+6. Mesh operators: shell/solidify, Catmull-Clark subsurf, mirror, array, radial and align/on.
+7. Export details: `group()` building a real GLB node hierarchy and `inst` copies sharing
+   one mesh.
+8. Path tracer: the scene commands (`camera`, `light`, `sun`, `world`, `ground`,
+   `render`) feed a CPU path tracer - a SAH BVH, cosine diffuse and GGX metal shading,
+   point/area/sun lights, a gradient sky, stratified samples, firefly clamping, Russian
+   roulette and rayon threads - with PNG output and the CLI's `--render`/`--preview`.
+9. Animation: R6/R15 rigs with Roblox's joint names and Motor6D frames, joint posing with
+   per-key Roblox easing, a `KeyframeSequence` JSON reader/writer in the Studio export
+   schema, live `t`/`frame`/`frames`/`fps` during a frame sweep, numbered PNG frames plus
+   GIF and y4m output, and a joint-hierarchy GLB export for Blender.
+
+The code was written by an AI agent in OpenCode sessions. Tests were the gate: the suite
+grew with each milestone, and the corpus and Blender proofs were checked separately.
+
+## How to build it
+
+Windows + MSVC is what it is developed on.
+
+```sh
+cargo build
+cargo test
+cargo run -- eval examples\base.pipe
+cargo run -- spec
+```
+
+Dependencies are `glam` (vector math), `manifold-rust` (boolean geometry), `serde_json`
+(GLB JSON), and `rayon` + `png` (the renderer), all permissive (MIT/Apache-2.0) and pure Rust.
+There is no C++ toolchain or cmake involved. The project itself is MIT licensed.
+
+## How it is checked
+
+- Unit and property tests plus end-to-end tests: 219 total at the time of writing
+  (203 lib, 2 corpus, 14 e2e), run by `cargo test`.
+- Corpus tests over real Bob scripts: eight upstream `.pipe` files checked in under
+  `tests/corpus/` with their upstream paths, URLs and sha256 sums in `MANIFEST.md`. Two of
+  them are recorded expected failures (a parser depth guard and an eval depth guard), so a
+  skip cannot silently become a pass.
+- Blender proofs: the exported GLBs are imported headless into Blender and rendered with
+  EEVEE (`proof/render_proof.py`, `proof/ops_proof.py`). The renders are saved as
+  `proof/*_render.png`; the ops proof also asserts the group hierarchy and shared inst meshes.
+  The R6 rig GLB is checked the same way (`proof/r6_rig_proof.py`: joint hierarchy and pivot
+  positions), and the exported R6 clip is driven through the Studio R6 bridge
+  (`proof/r6_anim_proof.py`): its armature plan, numeric pose test (0 deg euler delta) and
+  rendered frames are in `proof/r6_anim/`.
+- Path tracer proofs: `proof/character_render.png` and `proof/materials_render.png` are
+  720x1280 renders at 64 spp of `examples/character.pipe` and `examples/materials.pipe`, and
+  `proof/trace_test.png` is written and checked by the e2e render test.
+
+## What is honestly not done or unchecked
+
+**Bob feature parity is not complete.** The README's "Known limits (honest)" and "Next
+steps" sections are the full list; the biggest items are:
+
+- The path tracer is a subset of Bob's renderer: no textures or HDRI, no denoiser, no
+  glass/transmission, no depth of field, bloom, lens effects or spot lights, no MIS, and
+  emissive materials do not light the scene. The sky is a gradient, not Bob's physical sky.
+  Animation is the R6/R15 slice: no IK, physics, face tracks or `CurveAnimation`, no
+  armature in the GLB (joint group nodes and pivots only), approximate R15 proportions, and
+  the Blender bridge ignores bobeRS easing when it bakes frames. There is no MCP server.
+- Bevel only handles convex solids; Bob's boolean-cutter path for non-convex meshes is not
+  implemented, so such parts are refused with an error.
+- One material per part: booleans and `add` keep the left side's material, and `mat` presets
+  only cover colour/metallic/roughness/emission.
+- No deform, offset, sweep, loft, sheet, gear, thread or text3d; `extrude2d` takes a simple
+  outline (no holes).
+- `group()` only shows in GLB; OBJ has no node tree.
+- `solidify` thickening an open sheet is a bobeRS extension; Bob's solidify is a shell.
+- `subsurf` follows Bob's Catmull-Clark rules, but its shading is angle-based rather than
+  Bob's exact per-face fan clustering.
+
+Also, nobody has compared bobeRS outputs byte-for-byte with Bob's. The corpus checks parse
+and eval success (or a recorded error), the unit tests check hand-computed numbers, and the
+Blender proofs check that the GLBs import and render - none of that is an output diff
+against the original engine.

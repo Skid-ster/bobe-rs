@@ -1,0 +1,4 @@
+# handmade case: default_uses_param; a def default can use the parameters before it (def f(r, h=r*2)), as in Sculta (Bob used to fail with an unknown name)
+# check: all *
+def post(r, h=r * 4) = cyl(r, h)
+P = post(0.25)

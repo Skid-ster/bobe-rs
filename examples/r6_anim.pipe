@@ -1,0 +1,56 @@
+# R6 wave + walk + idle: the animation proof.
+# The keys mirror the real Studio clip (clip_wave_walk_idle.json), so the
+# exported JSON can be re-imported by the Blender R6 bridge unchanged.
+r = rig("r6")
+clip(length=3.2, fps=30, loop=false, name="R6WaveWalkIdle", priority="Action")
+
+# idle
+pose(0.0, "Neck", (2, 0, 0))
+pose(0.0, "Left Shoulder", (0, 0, 2))
+pose(0.0, "Right Shoulder", (0, 0, 2))
+
+# wave: raise the right arm, rock it, lower it
+pose(0.5, "Right Shoulder", (-90, 0, 0))
+pose(0.5, "Neck", (0, 0, -6))
+pose(0.7, "Right Shoulder", (-90, 0, 14))
+pose(0.7, "Neck", (0, 0, -8))
+pose(0.9, "Right Shoulder", (-90, 0, -14))
+pose(1.1, "Right Shoulder", (-90, 0, 14))
+pose(1.35, "Right Shoulder", (0, 0, 2))
+pose(1.35, "Neck", (2, 0, 0))
+
+# idle again
+pose(1.6, "Right Shoulder", (0, 0, 2))
+pose(1.6, "Left Shoulder", (0, 0, 2))
+
+# walk: torso lean, arms and legs counter-swing. The left and right joint
+# frames are mirrored, so equal euler values swing the limbs oppositely.
+pose(2.0, "RootJoint", (4, 0, 0))
+pose(2.0, "Neck", (-2, 0, 0))
+pose(2.0, "Left Shoulder", (0, 0, 25))
+pose(2.0, "Right Shoulder", (0, 0, 25))
+pose(2.0, "Left Hip", (0, 0, -35))
+pose(2.0, "Right Hip", (0, 0, -35))
+pose(2.4, "Left Shoulder", (0, 0, -25))
+pose(2.4, "Right Shoulder", (0, 0, -25))
+pose(2.4, "Left Hip", (0, 0, 35))
+pose(2.4, "Right Hip", (0, 0, 35))
+pose(2.8, "Left Shoulder", (0, 0, 25))
+pose(2.8, "Right Shoulder", (0, 0, 25))
+pose(2.8, "Left Hip", (0, 0, -35))
+pose(2.8, "Right Hip", (0, 0, -35))
+
+# idle end
+pose(3.2, "RootJoint", (0, 0, 0))
+pose(3.2, "Neck", (2, 0, 0))
+pose(3.2, "Left Shoulder", (0, 0, 2))
+pose(3.2, "Right Shoulder", (0, 0, 2))
+pose(3.2, "Left Hip", (0, 0, 0))
+pose(3.2, "Right Hip", (0, 0, 0))
+
+# The character faces +Y in bob space (Roblox -Z), so the camera sits at +Y.
+camera((3.6, 5.2, 2.4), (0, 0, 0.2), fov=38)
+light("area", at=(-2.5, -3, 5), look=(0, 0, 0.5), power=500, size=3)
+sun((0.4, -0.5, 0.75), strength=1.5)
+world(top=(0.35, 0.5, 0.85), horizon=(0.85, 0.88, 0.95))
+render(size=(320, 400), spp=4, frames=16, fps=5)

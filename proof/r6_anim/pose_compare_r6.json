@@ -1,0 +1,644 @@
+{
+ "meta": {
+  "fps": 30,
+  "source_fps": 30,
+  "frames_checked": {
+   "21": 0.7,
+   "60": 2.0,
+   "72": 2.4
+  },
+  "axis_mapping": "v_blender = C @ v_roblox, C = [[1,0,0],[0,0,-1],[0,1,0]]: Roblox X -> Blender X, Roblox Y (up) -> Blender Z (up), Roblox Z -> Blender -Y",
+  "facing": "R6 faces -Z in Roblox -> +Y in Blender (character faces the camera)",
+  "euler_convention": "Roblox CFrame:ToEulerAnglesXYZ = R = Rx @ Ry @ Rz",
+  "partScale": 0.5
+ },
+ "per_time": {
+  "0.7": {
+   "HumanoidRootPart": {
+    "bone": "HumanoidRootPart",
+    "json_euler_deg": [
+     0,
+     0,
+     0
+    ],
+    "blender_euler_deg": [
+     -0.0,
+     0.0,
+     -0.0
+    ],
+    "delta_deg": [
+     -0.0,
+     0.0,
+     -0.0
+    ],
+    "mesh_rot_delta_deg": null,
+    "mesh_center_delta_m": null,
+    "world_limb_dir": null,
+    "expected_limb_dir": [
+     0.0,
+     1.0,
+     0.0
+    ]
+   },
+   "Torso": {
+    "bone": "Torso",
+    "json_euler_deg": [
+     0,
+     0,
+     0
+    ],
+    "blender_euler_deg": [
+     -0.0,
+     0.0,
+     -0.0
+    ],
+    "delta_deg": [
+     -0.0,
+     0.0,
+     -0.0
+    ],
+    "mesh_rot_delta_deg": 0.0001,
+    "mesh_center_delta_m": 0.0,
+    "world_limb_dir": [
+     -0.0,
+     -0.0,
+     1.0
+    ],
+    "expected_limb_dir": [
+     0.0,
+     0.0,
+     1.0
+    ]
+   },
+   "Head": {
+    "bone": "Head",
+    "json_euler_deg": [
+     0,
+     0,
+     -8
+    ],
+    "blender_euler_deg": [
+     0.0,
+     0.0,
+     -8.0
+    ],
+    "delta_deg": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "mesh_rot_delta_deg": 0.0001,
+    "mesh_center_delta_m": 0.0,
+    "world_limb_dir": [
+     -0.0,
+     -0.0,
+     1.0
+    ],
+    "expected_limb_dir": [
+     0.0,
+     0.0,
+     1.0
+    ]
+   },
+   "Left Arm": {
+    "bone": "LeftArm",
+    "json_euler_deg": [
+     0,
+     0,
+     2
+    ],
+    "blender_euler_deg": [
+     -0.0,
+     0.0,
+     2.0
+    ],
+    "delta_deg": [
+     -0.0,
+     0.0,
+     0.0
+    ],
+    "mesh_rot_delta_deg": 0.0,
+    "mesh_center_delta_m": 0.0,
+    "world_limb_dir": [
+     0.0,
+     -0.0349,
+     -0.9994
+    ],
+    "expected_limb_dir": [
+     0.0,
+     -0.0349,
+     -0.9994
+    ]
+   },
+   "Right Arm": {
+    "bone": "RightArm",
+    "json_euler_deg": [
+     -90,
+     0,
+     14
+    ],
+    "blender_euler_deg": [
+     -90.0,
+     0.0,
+     14.0
+    ],
+    "delta_deg": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "mesh_rot_delta_deg": 0.0003,
+    "mesh_center_delta_m": 0.0,
+    "world_limb_dir": [
+     0.9703,
+     0.2419,
+     0.0
+    ],
+    "expected_limb_dir": [
+     0.9703,
+     0.2419,
+     0.0
+    ]
+   },
+   "Left Leg": {
+    "bone": "LeftLeg",
+    "json_euler_deg": [
+     0,
+     0,
+     0
+    ],
+    "blender_euler_deg": [
+     -0.0,
+     0.0,
+     -0.0
+    ],
+    "delta_deg": [
+     -0.0,
+     0.0,
+     -0.0
+    ],
+    "mesh_rot_delta_deg": 0.0001,
+    "mesh_center_delta_m": 0.0,
+    "world_limb_dir": [
+     -0.0,
+     -0.0,
+     -1.0
+    ],
+    "expected_limb_dir": [
+     0.0,
+     0.0,
+     -1.0
+    ]
+   },
+   "Right Leg": {
+    "bone": "RightLeg",
+    "json_euler_deg": [
+     0,
+     0,
+     0
+    ],
+    "blender_euler_deg": [
+     -0.0,
+     0.0,
+     -0.0
+    ],
+    "delta_deg": [
+     -0.0,
+     0.0,
+     -0.0
+    ],
+    "mesh_rot_delta_deg": 0.0001,
+    "mesh_center_delta_m": 0.0,
+    "world_limb_dir": [
+     -0.0,
+     -0.0,
+     -1.0
+    ],
+    "expected_limb_dir": [
+     0.0,
+     0.0,
+     -1.0
+    ]
+   }
+  },
+  "2.0": {
+   "HumanoidRootPart": {
+    "bone": "HumanoidRootPart",
+    "json_euler_deg": [
+     0,
+     0,
+     0
+    ],
+    "blender_euler_deg": [
+     -0.0,
+     0.0,
+     -0.0
+    ],
+    "delta_deg": [
+     -0.0,
+     0.0,
+     -0.0
+    ],
+    "mesh_rot_delta_deg": null,
+    "mesh_center_delta_m": null,
+    "world_limb_dir": null,
+    "expected_limb_dir": [
+     0.0,
+     1.0,
+     0.0
+    ]
+   },
+   "Torso": {
+    "bone": "Torso",
+    "json_euler_deg": [
+     4,
+     0,
+     0
+    ],
+    "blender_euler_deg": [
+     4.0,
+     0.0,
+     -0.0
+    ],
+    "delta_deg": [
+     0.0,
+     0.0,
+     -0.0
+    ],
+    "mesh_rot_delta_deg": 0.0001,
+    "mesh_center_delta_m": 0.0,
+    "world_limb_dir": [
+     -0.0,
+     0.0698,
+     0.9976
+    ],
+    "expected_limb_dir": [
+     0.0,
+     0.0698,
+     0.9976
+    ]
+   },
+   "Head": {
+    "bone": "Head",
+    "json_euler_deg": [
+     -2,
+     0,
+     0
+    ],
+    "blender_euler_deg": [
+     -2.0,
+     0.0,
+     0.0
+    ],
+    "delta_deg": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "mesh_rot_delta_deg": 0.0002,
+    "mesh_center_delta_m": 0.0,
+    "world_limb_dir": [
+     -0.0,
+     0.0349,
+     0.9994
+    ],
+    "expected_limb_dir": [
+     0.0,
+     0.0349,
+     0.9994
+    ]
+   },
+   "Left Arm": {
+    "bone": "LeftArm",
+    "json_euler_deg": [
+     0,
+     0,
+     25
+    ],
+    "blender_euler_deg": [
+     -0.0,
+     0.0,
+     25.0
+    ],
+    "delta_deg": [
+     -0.0,
+     0.0,
+     0.0
+    ],
+    "mesh_rot_delta_deg": 0.0,
+    "mesh_center_delta_m": 0.0,
+    "world_limb_dir": [
+     0.0,
+     -0.4848,
+     -0.8746
+    ],
+    "expected_limb_dir": [
+     0.0,
+     -0.4848,
+     -0.8746
+    ]
+   },
+   "Right Arm": {
+    "bone": "RightArm",
+    "json_euler_deg": [
+     0,
+     0,
+     25
+    ],
+    "blender_euler_deg": [
+     -0.0,
+     0.0,
+     25.0
+    ],
+    "delta_deg": [
+     -0.0,
+     0.0,
+     0.0
+    ],
+    "mesh_rot_delta_deg": 0.0001,
+    "mesh_center_delta_m": 0.0,
+    "world_limb_dir": [
+     -0.0,
+     0.3584,
+     -0.9336
+    ],
+    "expected_limb_dir": [
+     0.0,
+     0.3584,
+     -0.9336
+    ]
+   },
+   "Left Leg": {
+    "bone": "LeftLeg",
+    "json_euler_deg": [
+     0,
+     0,
+     -35
+    ],
+    "blender_euler_deg": [
+     0.0,
+     0.0,
+     -35.0
+    ],
+    "delta_deg": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "mesh_rot_delta_deg": 0.0004,
+    "mesh_center_delta_m": 0.0,
+    "world_limb_dir": [
+     0.0,
+     0.515,
+     -0.8572
+    ],
+    "expected_limb_dir": [
+     0.0,
+     0.515,
+     -0.8572
+    ]
+   },
+   "Right Leg": {
+    "bone": "RightLeg",
+    "json_euler_deg": [
+     0,
+     0,
+     -35
+    ],
+    "blender_euler_deg": [
+     0.0,
+     0.0,
+     -35.0
+    ],
+    "delta_deg": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "mesh_rot_delta_deg": 0.0001,
+    "mesh_center_delta_m": 0.0,
+    "world_limb_dir": [
+     -0.0,
+     -0.6293,
+     -0.7771
+    ],
+    "expected_limb_dir": [
+     0.0,
+     -0.6293,
+     -0.7771
+    ]
+   }
+  },
+  "2.4": {
+   "HumanoidRootPart": {
+    "bone": "HumanoidRootPart",
+    "json_euler_deg": [
+     0,
+     0,
+     0
+    ],
+    "blender_euler_deg": [
+     -0.0,
+     0.0,
+     -0.0
+    ],
+    "delta_deg": [
+     -0.0,
+     0.0,
+     -0.0
+    ],
+    "mesh_rot_delta_deg": null,
+    "mesh_center_delta_m": null,
+    "world_limb_dir": null,
+    "expected_limb_dir": [
+     0.0,
+     1.0,
+     0.0
+    ]
+   },
+   "Torso": {
+    "bone": "Torso",
+    "json_euler_deg": [
+     4,
+     0,
+     0
+    ],
+    "blender_euler_deg": [
+     4.0,
+     0.0,
+     -0.0
+    ],
+    "delta_deg": [
+     0.0,
+     0.0,
+     -0.0
+    ],
+    "mesh_rot_delta_deg": 0.0001,
+    "mesh_center_delta_m": 0.0,
+    "world_limb_dir": [
+     -0.0,
+     0.0698,
+     0.9976
+    ],
+    "expected_limb_dir": [
+     0.0,
+     0.0698,
+     0.9976
+    ]
+   },
+   "Head": {
+    "bone": "Head",
+    "json_euler_deg": [
+     -2,
+     0,
+     0
+    ],
+    "blender_euler_deg": [
+     -2.0,
+     0.0,
+     0.0
+    ],
+    "delta_deg": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "mesh_rot_delta_deg": 0.0002,
+    "mesh_center_delta_m": 0.0,
+    "world_limb_dir": [
+     -0.0,
+     0.0349,
+     0.9994
+    ],
+    "expected_limb_dir": [
+     0.0,
+     0.0349,
+     0.9994
+    ]
+   },
+   "Left Arm": {
+    "bone": "LeftArm",
+    "json_euler_deg": [
+     0,
+     0,
+     -25
+    ],
+    "blender_euler_deg": [
+     0.0,
+     0.0,
+     -25.0
+    ],
+    "delta_deg": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "mesh_rot_delta_deg": 0.0001,
+    "mesh_center_delta_m": 0.0,
+    "world_limb_dir": [
+     0.0,
+     0.3584,
+     -0.9336
+    ],
+    "expected_limb_dir": [
+     0.0,
+     0.3584,
+     -0.9336
+    ]
+   },
+   "Right Arm": {
+    "bone": "RightArm",
+    "json_euler_deg": [
+     0,
+     0,
+     -25
+    ],
+    "blender_euler_deg": [
+     0.0,
+     0.0,
+     -25.0
+    ],
+    "delta_deg": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "mesh_rot_delta_deg": 0.0,
+    "mesh_center_delta_m": 0.0,
+    "world_limb_dir": [
+     -0.0,
+     -0.4848,
+     -0.8746
+    ],
+    "expected_limb_dir": [
+     0.0,
+     -0.4848,
+     -0.8746
+    ]
+   },
+   "Left Leg": {
+    "bone": "LeftLeg",
+    "json_euler_deg": [
+     0,
+     0,
+     35
+    ],
+    "blender_euler_deg": [
+     -0.0,
+     0.0,
+     35.0
+    ],
+    "delta_deg": [
+     -0.0,
+     0.0,
+     0.0
+    ],
+    "mesh_rot_delta_deg": 0.0001,
+    "mesh_center_delta_m": 0.0,
+    "world_limb_dir": [
+     0.0,
+     -0.6293,
+     -0.7771
+    ],
+    "expected_limb_dir": [
+     0.0,
+     -0.6293,
+     -0.7771
+    ]
+   },
+   "Right Leg": {
+    "bone": "RightLeg",
+    "json_euler_deg": [
+     0,
+     0,
+     35
+    ],
+    "blender_euler_deg": [
+     -0.0,
+     0.0,
+     35.0
+    ],
+    "delta_deg": [
+     -0.0,
+     0.0,
+     0.0
+    ],
+    "mesh_rot_delta_deg": 0.0001,
+    "mesh_center_delta_m": 0.0,
+    "world_limb_dir": [
+     -0.0,
+     0.515,
+     -0.8572
+    ],
+    "expected_limb_dir": [
+     0.0,
+     0.515,
+     -0.8572
+    ]
+   }
+  }
+ },
+ "worst_euler_delta_deg": 0.0,
+ "worst_mesh_rot_delta_deg": 0.0004,
+ "worst_mesh_center_delta_m": 0.0
+}

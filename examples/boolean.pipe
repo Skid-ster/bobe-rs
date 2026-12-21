@@ -1,0 +1,20 @@
+# Boolean milestone sample: a mug whose handle is attached with a true
+# union (one through-hole, genus 1), and a block with a drilled hole (a
+# boolean cut, also genus 1).
+# Metres, Z up, degrees.
+
+segs = 48
+outer = 0.40
+inner = 0.34
+
+mug = revolve([(0, 0), (outer, 0), (outer, 0.55), (inner, 0.55), (inner, 0.06), (0, 0.06)], segs=segs)
+    | union(box(0.16, 0.08, 0.08, z0=0.44) | move(0.43, 0, 0)
+        | union(box(0.16, 0.08, 0.08, z0=0.12) | move(0.43, 0, 0))
+        | union(box(0.08, 0.08, 0.32, z0=0.16) | move(0.48, 0, 0)))
+    | rot(0, 0, 37)
+    | mat(color="#c96f4a")
+
+block = box(0.6, 0.6, 0.4, z0=0)
+    | cut(cylinder(0.15, 0.8, segs=32, z0=-0.2))
+    | move(1.0, 0, 0)
+    | mat(color="steel")
