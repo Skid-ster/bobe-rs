@@ -1468,6 +1468,9 @@ impl Prepared {
         // MIS weight is one.
         let mut bsdf_pdf = 0.0f32;
         let mut bsdf_delta = false;
+        // The last surface vertex, for the per-point light selection of MIS
+        // (the ray origin is biased off it).
+        let mut last_p = Vec3::ZERO;
         // Only the indirect tail is clamped: the first vertex's direct light
         // and whatever the camera sees are left exact (Bob's `acc` clamp).
         let clamp = |c: Vec3, depth: usize| {
@@ -1485,7 +1488,7 @@ impl Prepared {
                         if let Some((emission, light_pdf)) =
                             self.light_emission(light, light_hit.point, ray.origin)
                         {
-                            let select = self.light_select(ray.origin, light_hit.light);
+                            let select = self.light_select(last_p, light_hit.light);
                             let weight = if bsdf_delta {
                                 1.0
                             } else {
@@ -1502,7 +1505,7 @@ impl Prepared {
                 // camera ray, which is not part of any MIS pair.
                 let mut weight = 1.0;
                 if depth > 0 && bsdf_pdf > 0.0 && !bsdf_delta && self.sky_weight > 0.0 {
-                    let select = self.sky_weight / self.select_total_at(ray.origin);
+                    let select = self.sky_weight / self.select_total_at(last_p);
                     weight = power_heuristic(bsdf_pdf, select * self.sky_pdf(ray.dir));
                 }
                 radiance += clamp(throughput * self.sky(ray.dir) * weight, depth);
@@ -1517,6 +1520,7 @@ impl Prepared {
             let material = base.shaded(&self.textures, uv);
             let material = &material;
             let p = ray.at(hit.t);
+            last_p = p;
             let n = self.rounded_normal(
                 triangle,
                 &hit,
@@ -1548,7 +1552,7 @@ impl Prepared {
                 if depth > 0 && bsdf_pdf > 0.0 && !bsdf_delta {
                     let area = triangle_area(triangle);
                     let select = (luminance(material.emission) * area).max(0.0)
-                        / self.select_total_at(ray.origin).max(1e-6);
+                        / self.select_total_at(last_p).max(1e-6);
                     let d2 = (p - ray.origin).length_squared().max(1e-12);
                     let cos_light = ray.dir.dot(ng).abs().max(1e-6);
                     let light_pdf = d2 / (cos_light * area.max(1e-6));

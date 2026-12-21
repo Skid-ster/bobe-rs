@@ -1451,6 +1451,15 @@ impl Evaluator {
                     if let Some(strength) = args.opt_num(99, "strength", span)? {
                         world.strength = strength.max(0.0) as f32;
                     }
+                    // physical= first, as in Bob: it can turn the sun on, and
+                    // an explicit sun_strength= afterwards still wins.
+                    // fog= and glow= are accepted with no renderer yet.
+                    if let Some(physical) = args.opt_num(99, "physical", span)? {
+                        world.physical = physical.max(0.0) as f32;
+                    }
+                    if world.physical > 0.0 && world.sun_strength == 0.0 {
+                        world.sun_strength = 3.0;
+                    }
                     if let Some(sun) = args.point(99, "sun") {
                         world.sun_dir = sun.normalize_or(Vec3::Z);
                         if world.sun_strength <= 0.0 {
@@ -1484,15 +1493,6 @@ impl Evaluator {
                             ));
                         }
                         None => {}
-                    }
-                    // physical=, fog= and glow=: physical is the sky model;
-                    // fog and glow have no bobeRS renderer yet.
-                    if let Some(physical) = args.opt_num(99, "physical", span)? {
-                        world.physical = physical.max(0.0) as f32;
-                        // As in Bob: a physical sky needs its sun on.
-                        if world.physical > 0.0 && world.sun_strength == 0.0 {
-                            world.sun_strength = 3.0;
-                        }
                     }
                 }
                 // Extensions: world(sky=colour|false) and world(ground=...).
@@ -4598,9 +4598,11 @@ mod tests {
         assert_eq!(out.scene.world.physical, 4.0);
         // As in Bob: a physical sky with no sun strength gets sun 3.
         assert_eq!(out.scene.world.sun_strength, 3.0);
-        // An explicit sun strength wins.
+        // An explicit sun strength wins, even zero.
         let out = eval_src("world(physical=4, sun_strength=1)").unwrap();
         assert_eq!(out.scene.world.sun_strength, 1.0);
+        let out = eval_src("world(physical=4, sun_strength=0)").unwrap();
+        assert_eq!(out.scene.world.sun_strength, 0.0);
         // Without physical= (or 0) nothing changes.
         let out = eval_src("world(strength=2)").unwrap();
         assert_eq!(out.scene.world.physical, 0.0);

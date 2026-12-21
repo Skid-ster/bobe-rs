@@ -340,9 +340,9 @@ child of its group node.
 ## Test output
 
 ```
-running 261 tests
+running 291 tests
 ...
-test result: ok. 261 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out
+test result: ok. 291 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out
 
 Running unittests src\main.rs
 running 5 tests
@@ -360,7 +360,7 @@ running 2 tests
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
 Running tests\e2e.rs
-running 14 tests
+running 16 tests
 test base_example_builds_a_saucer_and_a_mug ... ok
 test base_example_exports_obj_and_glb ... ok
 test bevel_example_builds_watertight_parts ... ok
@@ -369,13 +369,15 @@ test boolean_example_exports_glb ... ok
 test cli_evaluates_and_writes_both_formats ... ok
 test cli_exports_animation_json ... ok
 test cli_renders_a_png_preview ... ok
+test cli_renders_a_textured_part ... ok
 test cli_renders_numbered_animation_frames ... ok
+test cli_renders_transparent_rgba ... ok
 test cli_set_and_variant_splice_top_level_values ... ok
 test cli_spec_prints_the_subset ... ok
 test ops_example_builds_and_exports_a_group_hierarchy ... ok
 test path_traced_scene_writes_a_png ... ok
 test rig_glb_exports_the_joint_hierarchy ... ok
-test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 ```
 
 The unit tests cover the lexer (spans, escapes, errors, line joining, `;`, bracket-depth newlines),
@@ -692,7 +694,7 @@ Two further changes cut the grain itself:
   on the linear HDR frame before the tone curve. It uses the CUDA device when one is present
   and the CPU otherwise.
 
-Measured with the two ignored measurement tests
+Measured with the sampler and denoise measurement tests
 (`cargo test --release --lib -- --ignored --nocapture`), on a 128x96 sphere-on-plane scene
 with an area light and a sun, 64 spp, seed 1, against a 1024-spp reference (seed 999),
 PSNR on the ACES + sRGB image:
