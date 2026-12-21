@@ -318,9 +318,9 @@ running 217 tests
 test result: ok. 213 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out
 
 Running unittests src\main.rs
-running 4 tests
-....
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+running 5 tests
+.....
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
 Running tests\cli.rs
 running 11 tests

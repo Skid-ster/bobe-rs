@@ -281,9 +281,12 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--frames" => {
                 i += 1;
                 let value = args.get(i).ok_or("`--frames` needs a number")?;
-                o.frames = Some(
-                    value.parse().map_err(|_| format!("`--frames {value}` is not a number"))?,
-                );
+                let frames: usize =
+                    value.parse().map_err(|_| format!("`--frames {value}` is not a number"))?;
+                if frames == 0 {
+                    return Err(format!("`--frames {value}` must be at least 1"));
+                }
+                o.frames = Some(frames);
             }
             "--fps" => {
                 i += 1;
@@ -768,17 +771,18 @@ fn apply_render_overrides(
         scene.settings.spp = 8;
         scene.settings.bounces = scene.settings.bounces.min(2);
     }
-    if let Some((width, height)) = size {
-        scene.settings.width = width.max(1);
-        scene.settings.height = height.max(1);
+    // As in Bob, a zero override is "not set".
+    if let Some((width, height)) = size.filter(|(width, height)| *width > 0 && *height > 0) {
+        scene.settings.width = width;
+        scene.settings.height = height;
     }
-    if let Some(spp) = spp {
-        scene.settings.spp = spp.max(1);
+    if let Some(spp) = spp.filter(|spp| *spp > 0) {
+        scene.settings.spp = spp;
     }
     if let Some(frames) = frames {
         scene.settings.frames = frames.max(1);
     }
-    if let Some(fps) = fps {
+    if let Some(fps) = fps.filter(|fps| *fps > 0.0) {
         scene.settings.fps = fps;
     }
     if denoise {
@@ -1022,6 +1026,27 @@ mod tests {
         assert_eq!(parse_size("64x48").unwrap(), (64, 48));
         assert_eq!(parse_size("64,48").unwrap(), (64, 48));
         assert!(parse_size("64x").is_err());
+    }
+
+    #[test]
+    fn zero_overrides_are_not_set() {
+        let mut scene = render::Scene::default();
+        let before = (
+            scene.settings.width,
+            scene.settings.height,
+            scene.settings.spp,
+            scene.settings.fps,
+        );
+        apply_render_overrides(&mut scene, false, Some((0, 0)), Some(0), None, Some(0.0), false);
+        assert_eq!(
+            (scene.settings.width, scene.settings.height, scene.settings.spp, scene.settings.fps),
+            before
+        );
+        apply_render_overrides(&mut scene, false, Some((32, 24)), Some(2), None, Some(12.0), false);
+        assert_eq!(
+            (scene.settings.width, scene.settings.height, scene.settings.spp, scene.settings.fps),
+            (32, 24, 2, 12.0)
+        );
     }
 
     #[test]
