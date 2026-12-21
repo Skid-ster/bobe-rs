@@ -99,8 +99,11 @@ operations  move(x, y, z)                  translate
             mat(name|color=, metallic=, roughness=, emissive=, emission=,
                 transmission=, ior=, clearcoat=, clearcoat_roughness=, sheen=,
                 sheen_roughness=, sheen_color=, texture=, rough_tex=, bump_tex=,
-                tscale=, bump=, round=)
+                tscale=, bump=, shader=, color2=, scale=, lit=, snow=, round=)
             color(r, g, b, alpha=)          set only the colour (a tuple or "#rrggbb")
+            shader(kind, color2=, scale=, bump=)   a procedural pattern (checker noise
+                                          marble wood gradient brick voronoi wave
+                                          stripes alpine windows ripple)
                                           presets: steel gold copper glass ceramic wood ...
             inst(part, at=, rot=, scale=, name=)   copies as name_0, name_1, ... (a count)
             units("m"|"cm"|"mm"|"um"|"in"|"ft")   the scene's unit name (geometry stays metres)
@@ -908,6 +911,13 @@ fn surface(material: &Material) -> render::Surface {
         bump_texture: material.bump_texture.clone(),
         tscale: material.tscale,
         bump: material.bump,
+        shader: render::shader::Kind::from_name(&material.shader).map(|kind| render::Shader {
+            kind,
+            color2: render::sampling::srgb_to_linear(material.color2),
+            scale: material.shader_scale.max(1e-3),
+            lit: material.lit,
+            snow: material.snow,
+        }),
         round: material.round,
     }
 }

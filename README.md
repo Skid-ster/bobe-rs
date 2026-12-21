@@ -1023,6 +1023,16 @@ The project itself is MIT licensed.
   samples all three triplanar in world space (bobeRS has UVs); as in Bob, a texture's alpha
   channel is ignored - his images are RGB - and only `mat(alpha=)` makes a surface see-through.
   The maps are renderer inputs: GLB still embeds only the colour map.
+- Procedural shaders (`part | shader("checker", color2=, scale=, bump=)` or `mat(shader=)`) are
+  Bob's patterns, ported from his source: checker, noise, marble, wood, gradient, brick,
+  voronoi, wave, stripes, alpine, windows and ripple, in the part's object space, with his
+  second colour, scale, bump (normal from the pattern's gradient), `lit` (glow of the light
+  parts), `snow` (snow line of alpine, plank width of wood) and the windows' distance-faded
+  facade. The `mat("wood")`/`mat("marble")`/`mat("concrete")`/`mat("alpine")`/`mat("windows")`
+  presets carry their patterns, and GLB exports a pattern as its mean colour. What is not
+  ported: `mat(shader="alpine"|"windows")` does not load that shader's preset (the named
+  presets above do), and Bob's other material extras (wear marks, dirt, anisotropy, brushed
+  frames, roughness variation, subsurface) stay unimplemented.
 - The path tracer is a subset of Bob's renderer. It has HDRI environments
   (`world(hdri="sky.hdr")`, an equirectangular Radiance `.hdr` replacing the
   gradient sky and importance-sampled by luminance) and bloom/lens effects

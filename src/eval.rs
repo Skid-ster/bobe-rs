@@ -59,6 +59,14 @@ pub struct Material {
     pub tscale: f32,
     /// Height-map strength.
     pub bump: f32,
+    /// The procedural shader's name ("" = none), its second colour (sRGB),
+    /// its scale (pattern cells per metre) and the parameters its special
+    /// patterns read (`lit`, `snow`).
+    pub shader: String,
+    pub color2: [f32; 3],
+    pub shader_scale: f32,
+    pub lit: f32,
+    pub snow: f32,
     /// Rounded-edge shading radius (0 = sharp edges).
     pub round: f32,
 }
@@ -88,6 +96,13 @@ impl Default for Material {
             bump_texture: None,
             tscale: 1.0,
             bump: 0.0,
+            // Bob's defaults: a dark second colour, four cells per metre,
+            // no window light and no snow line.
+            shader: String::new(),
+            color2: crate::render::sampling::linear_to_srgb(Vec3::splat(0.1)),
+            shader_scale: 4.0,
+            lit: 0.0,
+            snow: 0.0,
         }
     }
 }
@@ -1890,7 +1905,8 @@ impl Evaluator {
                 self.mesh_value_union(value.clone(), call.span).map(Value::Mesh)
             }
             "move" | "translate" | "rot" | "rotate" | "scale" | "add" | "cut" | "subtract"
-            | "difference" | "intersect" | "union" | "mat" | "material" | "color" | "bevel" | "fillet"
+            | "difference" | "intersect" | "union" | "mat" | "material" | "color" | "shader"
+            | "bevel" | "fillet"
             | "chamfer" | "mirror" | "array" | "radial" | "shell" | "solidify" | "hollow"
             | "subsurf" | "subdivide" | "align" | "align_z0" | "on" | "offset" | "deform" => {
                 Err(EvalError::new(
@@ -2218,14 +2234,14 @@ impl Evaluator {
                         "emission", "emissive", "transmission", "ior", "clearcoat", "sheen",
                         "clearcoat_roughness", "sheen_roughness", "sheen_color",
                         "texture", "rough_tex", "bump_tex", "tscale", // stored: the maps and their tile size
-                        "bump", // stored: height-map strength
+                        "bump", "shader", "color2", "scale", "lit", "snow", // stored: the shader
                         "round", // stored: rounded-edge shading radius
-                        "scale", "depth", "shader", "color2", "faces", // checked, not stored
+                        "depth", "faces", // checked, not stored
                     ],
                 )?;
                 // These material fields are evaluated (so errors still surface)
                 // but have no effect yet.
-                for key in ["scale", "depth", "shader", "color2", "faces"] {
+                for key in ["depth", "faces"] {
                     if let Some((expr, _)) = map.get(key) {
                         let _ = self.eval_expr(expr)?;
                     }
@@ -2308,6 +2324,11 @@ impl Evaluator {
                 // Image maps: an image path (PNG), sampled through the mesh's
                 // texture coordinates; one tile spans `tscale` metres. Bob's
                 // three slots are the colour, roughness and bump (height) maps.
+                let old_maps = (
+                    mesh.material.texture.clone(),
+                    mesh.material.rough_texture.clone(),
+                    mesh.material.bump_texture.clone(),
+                );
                 for (key, slot) in [("texture", 0u8), ("rough_tex", 1), ("bump_tex", 2)] {
                     let Some((expr, span)) = map.get(key) else { continue };
                     let value = self.eval_expr(expr)?;
@@ -2331,11 +2352,43 @@ impl Evaluator {
                         }
                     }
                 }
+                // A photo replaces the procedural pattern, untinted unless
+                // color= is given (Bob: the map times the material colour).
+                let new_maps = (
+                    mesh.material.texture.clone(),
+                    mesh.material.rough_texture.clone(),
+                    mesh.material.bump_texture.clone(),
+                );
+                if new_maps != old_maps {
+                    mesh.material.shader.clear();
+                    if !map.contains_key("color") {
+                        mesh.material.color = [1.0, 1.0, 1.0];
+                    }
+                }
                 if let Some(bump) = self.num_optional(&map, "bump")? {
                     mesh.material.bump = bump as f32;
                 }
                 if let Some(tscale) = self.num_optional(&map, "tscale")? {
                     mesh.material.tscale = tscale.max(1e-3) as f32;
+                }
+                if let Some((expr, _)) = map.get("shader") {
+                    match self.eval_expr(expr)? {
+                        Value::Str(name) | Value::Sym(name) => mesh.material.shader = name,
+                        _ => {}
+                    }
+                }
+                if let Some((expr, span)) = map.get("color2") {
+                    let value = self.eval_expr(expr)?;
+                    mesh.material.color2 = parse_color(&value, *span)?;
+                }
+                if let Some(scale) = self.num_optional(&map, "scale")? {
+                    mesh.material.shader_scale = scale.max(1e-3) as f32;
+                }
+                if let Some(lit) = self.num_optional(&map, "lit")? {
+                    mesh.material.lit = lit.clamp(0.0, 1.0) as f32;
+                }
+                if let Some(snow) = self.num_optional(&map, "snow")? {
+                    mesh.material.snow = snow as f32;
                 }
                 if let Some(round) = self.num_optional(&map, "round")? {
                     mesh.material.round = round.max(0.0) as f32;
@@ -2350,6 +2403,36 @@ impl Evaluator {
                             mesh.material.name
                         ),
                     );
+                }
+            }
+            "shader" => {
+                // Bob's shader op: `part | shader("checker", color2=, scale=, bump=)`.
+                let map = bind(call, &["kind"], &["kind", "color2", "scale", "bump"])?;
+                let kind = match map.get("kind") {
+                    Some((expr, span)) => match self.eval_expr(expr)? {
+                        Value::Str(name) | Value::Sym(name) => name,
+                        other => {
+                            return Err(EvalError::new(
+                                format!(
+                                    "shader: the kind must be a word or string, found {}",
+                                    other.type_name()
+                                ),
+                                *span,
+                            ));
+                        }
+                    },
+                    None => String::new(),
+                };
+                mesh.material.shader = kind;
+                if let Some((expr, span)) = map.get("color2") {
+                    let value = self.eval_expr(expr)?;
+                    mesh.material.color2 = parse_color(&value, *span)?;
+                }
+                if let Some(scale) = self.num_optional(&map, "scale")? {
+                    mesh.material.shader_scale = scale.max(1e-3) as f32;
+                }
+                if let Some(bump) = self.num_optional(&map, "bump")? {
+                    mesh.material.bump = bump as f32;
                 }
             }
             "color" => {
@@ -3967,12 +4050,36 @@ fn material_preset(name: &str) -> Option<Material> {
         material.roughness = 0.55;
         material.color =
             if has("walnut") { [0.33, 0.2, 0.12] } else { [0.62, 0.43, 0.25] };
+        material.shader = "wood".to_string();
+        material.color2 = crate::render::sampling::linear_to_srgb(Vec3::from(material.color) * 0.6);
+        material.shader_scale = 6.0;
     } else if has("marble") {
         material.roughness = 0.12;
         material.color = [0.93, 0.92, 0.9];
+        material.shader = "marble".to_string();
+        material.color2 = crate::render::sampling::linear_to_srgb(Vec3::new(0.35, 0.36, 0.4));
     } else if has("concrete") || has("stone") {
         material.roughness = 0.85;
         material.color = [0.55, 0.54, 0.52];
+        material.shader = "noise".to_string();
+        material.color2 = crate::render::sampling::linear_to_srgb(Vec3::new(0.42, 0.41, 0.4));
+        material.bump = 0.3;
+    } else if has("alpine") {
+        material.roughness = 0.9;
+        material.color = [0.14, 0.19, 0.07];
+        material.shader = "alpine".to_string();
+        material.color2 = crate::render::sampling::linear_to_srgb(Vec3::new(0.34, 0.31, 0.28));
+        material.shader_scale = 0.5;
+        material.bump = 0.4;
+    } else if has("windows") {
+        material.roughness = 0.8;
+        material.color = [0.42, 0.41, 0.4];
+        material.shader = "windows".to_string();
+        material.color2 = crate::render::sampling::linear_to_srgb(Vec3::new(0.1, 0.13, 0.17));
+        material.emissive =
+            crate::render::sampling::linear_to_srgb(Vec3::new(1.0, 0.85, 0.62));
+        material.emission = 2.5;
+        material.shader_scale = 0.3;
     } else if has("fabric") || has("velvet") || has("cloth") {
         material.roughness = 0.95;
     } else if has("neon") || has("emit") || has("lamp") {
@@ -5270,6 +5377,36 @@ mod tests {
         let out = eval_src("box(1, 1, 1) | mat(transmission=2, ior=0.5)").unwrap();
         assert_eq!(out.parts[0].material.transmission, 1.0);
         assert_eq!(out.parts[0].material.ior, 1.0);
+    }
+
+    #[test]
+    fn shader_fields_are_carried_and_settable() {
+        let out =
+            eval_src("box(1, 1, 1) | mat(shader=\"checker\", color2=(1, 0, 0), scale=2, bump=0.5)")
+                .unwrap();
+        let material = &out.parts[0].material;
+        assert_eq!(material.shader, "checker");
+        assert_eq!(material.color2, [1.0, 0.0, 0.0]);
+        assert_eq!(material.shader_scale, 2.0);
+        assert_eq!(material.bump, 0.5);
+        // The shader op sets the same fields on a part.
+        let out =
+            eval_src("box(1, 1, 1) | shader(\"marble\", color2=(0, 1, 0), scale=3, bump=1)")
+                .unwrap();
+        let material = &out.parts[0].material;
+        assert_eq!(material.shader, "marble");
+        assert_eq!(material.color2, [0.0, 1.0, 0.0]);
+        assert_eq!(material.shader_scale, 3.0);
+        assert_eq!(material.bump, 1.0);
+        // A photo replaces the pattern and whitens an uncoloured material.
+        let out = eval_src("box(1, 1, 1) | shader(\"wood\") | mat(texture=\"a.png\")").unwrap();
+        let material = &out.parts[0].material;
+        assert_eq!(material.shader, "");
+        assert_eq!(material.color, [1.0, 1.0, 1.0]);
+        // An explicit colour survives the map.
+        let out =
+            eval_src("box(1, 1, 1) | mat(texture=\"a.png\", color=(0, 0, 1))").unwrap();
+        assert_eq!(out.parts[0].material.color, [0.0, 0.0, 1.0]);
     }
 
     #[test]

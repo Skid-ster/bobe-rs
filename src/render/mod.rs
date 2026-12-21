@@ -12,6 +12,7 @@ pub mod bvh;
 pub mod denoise;
 pub mod hdr;
 pub mod sampling;
+pub mod shader;
 pub mod texture;
 
 use std::fs::File;
@@ -24,6 +25,7 @@ use rayon::prelude::*;
 use crate::geom::{self, Geometry};
 use bvh::{Bvh, Triangle};
 use sampling::{SampleSource, Sampler, PI, TAU};
+pub use shader::Shader;
 use texture::Texture;
 
 /// A surface as the script's `mat` describes it: sRGB colour, metal and
@@ -48,6 +50,8 @@ pub struct Surface {
     pub tscale: f32,
     /// Height-map strength for `bump_texture` (and the procedural shaders).
     pub bump: f32,
+    /// The procedural pattern (`shader(...)` or `mat(shader=...)`), if any.
+    pub shader: Option<Shader>,
     /// Round the shading normal near hard edges as if they had this radius.
     pub round: f32,
 }
@@ -69,6 +73,7 @@ impl Default for Surface {
             bump_texture: None,
             tscale: 1.0,
             bump: 0.0,
+            shader: None,
             round: 0.0,
         }
     }
@@ -538,6 +543,19 @@ struct Material {
     bump: f32,
     /// The clearcoat share, kept so a roughness map can re-derive the alpha.
     clearcoat: f32,
+    /// The perceptual roughness, kept so the shaders can jitter it.
+    roughness: f32,
+    /// The procedural pattern, its second colour (linear) and the parameters
+    /// the special patterns read.
+    shader: Option<Shader>,
+    /// The emissive colour and its strength, kept apart for the windows
+    /// pattern, which tints one by the other.
+    emissive: Vec3,
+    emission_strength: f32,
+    /// The part's centre and half height: the shaders' object space and the
+    /// gradient's span.
+    origin: Vec3,
+    half_height: f32,
     /// Rounded-edge shading radius (0 = sharp).
     round: f32,
 }
@@ -549,6 +567,8 @@ impl Material {
         let roughness = surface.roughness.clamp(0.0, 1.0);
         let transmission = surface.transmission.clamp(0.0, 1.0);
         let clearcoat = surface.clearcoat.clamp(0.0, 1.0);
+        let emissive = sampling::srgb_to_linear(surface.emission);
+        let emission_strength = surface.emission_strength.max(0.0);
         // A clearcoat is a glossy dielectric layer: it sharpens the specular
         // lobe and adds its own 4% Fresnel reflection over the base (an
         // approximation of a real coat lobe, which would need a third sampled
@@ -570,8 +590,7 @@ impl Material {
             f0,
             // The opaque share of a partly transmissive surface.
             diffuse: (1.0 - metallic) / PI * (1.0 - transmission),
-            emission: sampling::srgb_to_linear(surface.emission)
-                * surface.emission_strength.max(0.0),
+            emission: emissive * emission_strength,
             transmission,
             ior: surface.ior.clamp(1.0, 4.0),
             sheen: surface.sheen.clamp(0.0, 1.0),
@@ -581,8 +600,21 @@ impl Material {
             uv_scale: 1.0 / surface.tscale.max(1e-3),
             bump: surface.bump,
             clearcoat,
+            roughness,
+            shader: surface.shader,
+            emissive,
+            emission_strength,
+            origin: Vec3::ZERO,
+            half_height: 1.0,
             round: surface.round.max(0.0),
         }
+    }
+
+    /// Give the material its part's frame: the shaders' object space (the
+    /// part's centre) and the height the gradient pattern spans.
+    fn place(&mut self, origin: Vec3, half_height: f32) {
+        self.origin = origin;
+        self.half_height = half_height.max(1e-6);
     }
 
     /// The GGX alpha for `roughness`, with the clearcoat's sharp lobe mixed in.
@@ -591,22 +623,57 @@ impl Material {
         base + (alpha_of(0.03) - base) * self.clearcoat
     }
 
-    /// This material with its colour, roughness and bump maps sampled at
-    /// `uv` (Bob's photo textures): the colour map multiplies the albedo, the
-    /// roughness map replaces the roughness with its luminance, and the bump
-    /// map tilts the shading normal by the height gradient one texel apart.
-    /// Returns the material and the (possibly tilted) normal.
-    fn shade(&self, textures: &[Texture], uv: Vec2, n: Vec3) -> (Self, Vec3) {
+    /// This material with its procedural shader and its colour, roughness and
+    /// bump maps sampled at the hit (Bob's `eval_material` + `photo`): the
+    /// shader recolours and jitters it, the colour map multiplies the albedo,
+    /// the roughness map replaces the roughness with its luminance, and the
+    /// bump map tilts the shading normal by the height gradient one texel
+    /// apart. `p` is the world hit, `n` its shading normal, `dir` the ray,
+    /// `footprint` the world size of a pixel there. Returns the material and
+    /// the (possibly tilted) normal.
+    fn shade(
+        &self,
+        textures: &[Texture],
+        uv: Vec2,
+        p: Vec3,
+        n: Vec3,
+        dir: Vec3,
+        footprint: f32,
+    ) -> (Self, Vec3) {
         let mut shaded = *self;
+        let mut n = n;
+        if let Some(shader) = self.shader {
+            let out = shader::eval(&shader::Input {
+                shader,
+                p: p - self.origin,
+                n,
+                dir,
+                origin: self.origin,
+                half_height: self.half_height,
+                bump: self.bump,
+                color: self.albedo,
+                roughness: self.roughness,
+                metallic: self.metallic,
+                emissive: self.emissive,
+                emission_strength: self.emission_strength,
+                footprint,
+            });
+            shaded.albedo = out.color;
+            shaded.roughness = out.roughness;
+            shaded.metallic = out.metallic;
+            shaded.emission = out.emission;
+            shaded.alpha = self.alpha_for(out.roughness);
+            n = out.normal;
+        }
         let uv = uv * self.uv_scale;
         if let Some(slot) = self.texture {
             shaded.albedo *= textures[slot as usize].sample(uv);
         }
         if let Some(slot) = self.rough_texture {
             let roughness = luminance(textures[slot as usize].sample(uv)).clamp(0.0, 1.0);
+            shaded.roughness = roughness;
             shaded.alpha = self.alpha_for(roughness);
         }
-        let mut n = n;
         if let Some(slot) = self.bump_texture {
             if self.bump != 0.0 {
                 let map = &textures[slot as usize];
@@ -1582,6 +1649,8 @@ impl Prepared {
         let clamp = |c: Vec3, depth: usize| {
             if depth >= 1 { clamp_indirect(c, self.clamp) } else { c }
         };
+        // Distance travelled along the path, for the shaders' pixel footprint.
+        let mut travel = 0.0f32;
         for depth in 0..bounces {
             let geometry = self.bvh.intersect(ray.origin, ray.dir, 1e30);
             // Distance fog: attenuate the segment and add the in-scattered
@@ -1646,6 +1715,7 @@ impl Prepared {
             let uv = hit.uv(triangle);
             let p = ray.at(hit.t);
             last_p = p;
+            travel += hit.t;
             let n = self.rounded_normal(
                 triangle,
                 &hit,
@@ -1658,7 +1728,10 @@ impl Prepared {
             }
             // The maps (and the procedural shader) shade the hit: the colour,
             // roughness and normal they produce are the surface's.
-            let (material, n) = base.shade(&self.textures, uv, n);
+            let footprint =
+                travel * self.camera.tan_half * 2.0 / self.height.max(1) as f32;
+            let (material, n) =
+                base.shade(&self.textures, uv, p, n, ray.dir, footprint);
             let material = &material;
             if first_hit {
                 // The denoiser's guides: the surface colour the camera sees
@@ -2091,7 +2164,12 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         if surface.round <= 0.0 {
             surface.round = scene.settings.round;
         }
-        materials.push(Material::prepare(&surface, &texture_paths));
+        let mut material = Material::prepare(&surface, &texture_paths);
+        // The shaders' object space: the part's centre and half height.
+        let (part_lo, part_hi) =
+            mesh.geometry.bounds().unwrap_or((Vec3::ZERO, Vec3::ZERO));
+        material.place((part_lo + part_hi) * 0.5, (part_hi.z - part_lo.z) * 0.5);
+        materials.push(material);
         let base = triangles.len();
         // Welded corner ids of each pushed triangle, for edge pairing.
         let mut corners: Vec<[u32; 3]> = Vec::new();
@@ -2619,7 +2697,7 @@ mod tests {
         let surface = Surface { rough_texture: Some("r.png".into()), ..Surface::default() };
         let material = Material::prepare(&surface, &["r.png".to_string()]);
         let (shaded, normal) =
-            material.shade(&textures, Vec2::new(0.5, 0.5), Vec3::Z);
+            material.shade(&textures, Vec2::new(0.5, 0.5), Vec3::ZERO, Vec3::Z, Vec3::NEG_Z, 0.0);
         assert_eq!(normal, Vec3::Z, "the rough map does not move the normal");
         assert!((shaded.alpha - alpha_of(0.25)).abs() < 1e-6, "{}", shaded.alpha);
     }
@@ -2633,7 +2711,7 @@ mod tests {
         let n = Vec3::Z;
         let (t1, t2) = sampling::onb(n);
         let (_, tilted) =
-            material.shade(&textures, Vec2::new(0.25, 0.5), n);
+            material.shade(&textures, Vec2::new(0.25, 0.5), Vec3::ZERO, n, Vec3::NEG_Z, 0.0);
         assert!((tilted.length() - 1.0).abs() < 1e-5, "the normal stays unit");
         // The height rises along u, so the normal leans against t1, not t2.
         assert!(tilted.dot(t1) < -1e-3, "{tilted:?} {t1:?}");
@@ -2643,7 +2721,7 @@ mod tests {
         let flat = Surface { bump_texture: Some("b.png".into()), bump: 0.0, ..Surface::default() };
         let material = Material::prepare(&flat, &["b.png".to_string()]);
         let (_, untilted) =
-            material.shade(&textures, Vec2::new(0.25, 0.5), n);
+            material.shade(&textures, Vec2::new(0.25, 0.5), Vec3::ZERO, n, Vec3::NEG_Z, 0.0);
         assert_eq!(untilted, n);
     }
 
@@ -2658,7 +2736,7 @@ mod tests {
         };
         let material = Material::prepare(&surface, &["c.png".to_string()]);
         let (shaded, _) =
-            material.shade(&textures, Vec2::ZERO, Vec3::Z);
+            material.shade(&textures, Vec2::ZERO, Vec3::ZERO, Vec3::Z, Vec3::NEG_Z, 0.0);
         assert!((shaded.f0 - Vec3::splat(0.5)).abs().max_element() < 1e-6, "{:?}", shaded.f0);
     }
 
@@ -2705,6 +2783,44 @@ mod tests {
         std::fs::remove_file(&rgb_path).ok();
         std::fs::remove_file(&rgba_path).ok();
         assert_eq!(opaque.pixels, transparent.pixels);
+    }
+
+    #[test]
+    fn a_procedural_shader_shades_a_part() {
+        let scene = simple_scene();
+        let sphere = geom::sphere_mesh_rings(0.5, 16, 12);
+        let surface = Surface {
+            shader: Some(Shader {
+                kind: shader::Kind::Checker,
+                color2: Vec3::new(0.1, 0.9, 0.1),
+                scale: 8.0,
+                lit: 0.0,
+                snow: 0.0,
+            }),
+            ..Surface::default()
+        };
+        let plain = render_scene(
+            &scene,
+            &[MeshSource { geometry: &sphere, surface: Surface::default() }],
+        );
+        let patterned = render_scene(
+            &scene,
+            &[MeshSource { geometry: &sphere, surface: surface.clone() }],
+        );
+        assert!(
+            plain
+                .pixels
+                .iter()
+                .zip(&patterned.pixels)
+                .any(|(a, b)| (*a - *b).abs().max_element() > 1e-3),
+            "the pattern changes the image"
+        );
+        for pixel in &patterned.pixels {
+            assert!(pixel.is_finite() && pixel.min_element() >= 0.0, "{pixel:?}");
+        }
+        // Deterministic like everything else.
+        let again = render_scene(&scene, &[MeshSource { geometry: &sphere, surface }]);
+        assert_eq!(patterned.pixels, again.pixels);
     }
 
     #[test]
@@ -4784,6 +4900,13 @@ mod tests {
             bump_texture: material.bump_texture.clone(),
             tscale: material.tscale,
             bump: material.bump,
+            shader: shader::Kind::from_name(&material.shader).map(|kind| Shader {
+                kind,
+                color2: sampling::srgb_to_linear(material.color2),
+                scale: material.shader_scale.max(1e-3),
+                lit: material.lit,
+                snow: material.snow,
+            }),
             round: material.round,
         }
     }
