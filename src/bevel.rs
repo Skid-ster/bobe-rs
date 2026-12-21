@@ -1824,6 +1824,23 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_in_a_block_bevels_with_chained_runs() {
+        // A slot cut into the top of a block leaves collinear runs of edges
+        // around it: the general path chains them into single cutters.
+        let block = geom::box_mesh(1.0, 1.0, 0.5, Some(0.0));
+        let slot = geom::box_mesh(0.4, 0.2, 0.3, None);
+        let slotted =
+            crate::boolean::boolean(&block, &slot, crate::boolean::BoolOp::Cut).unwrap();
+        let before = slotted.stats();
+        assert!(before.watertight(), "{before:?}");
+        let out = bevel(&slotted, "all", 0.02, 1).expect("bevel");
+        let s = watertight(&out);
+        assert_eq!(s.shells, before.shells);
+        assert_eq!(s.genus, before.genus);
+        assert!(s.volume < before.volume);
+    }
+
+    #[test]
     fn concave_edges_are_filled() {
         // Two boxes unioned into a cross: the four inner vertical edges are
         // concave, so beveling them adds material instead of removing it.

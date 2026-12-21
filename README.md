@@ -305,9 +305,9 @@ child of its group node.
 ## Test output
 
 ```
-running 203 tests
+running 233 tests
 ...
-test result: ok. 203 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 233 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
 Running tests\corpus.rs
 running 2 tests

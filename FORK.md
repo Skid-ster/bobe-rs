@@ -59,8 +59,8 @@ There is no C++ toolchain or cmake involved. The project itself is MIT licensed.
 
 ## How it is checked
 
-- Unit and property tests plus end-to-end tests: 219 total at the time of writing
-  (203 lib, 2 corpus, 14 e2e), run by `cargo test`.
+- Unit and property tests plus end-to-end tests: 249 total (233 lib, 2 corpus, 14 e2e),
+  run by `cargo test`.
 - Corpus tests over real Bob scripts: eight upstream `.pipe` files checked in under
   `tests/corpus/` with their upstream paths, URLs and sha256 sums in `MANIFEST.md`. Two of
   them are recorded expected failures (a parser depth guard and an eval depth guard), so a
