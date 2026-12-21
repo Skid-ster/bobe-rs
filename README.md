@@ -161,7 +161,7 @@ operations  move(x, y, z)
             group("a/b", [names], pivot=)  GLB node hierarchy over the named parts
             smooth(angle=35) / flat()      shading; with no mesh they set the default
             mat(name|color=, metallic=, roughness=, emissive=, emission=,
-                transmission=, ior=, clearcoat=, sheen=, texture=, tscale=)
+                transmission=, ior=, clearcoat=, sheen=, texture=, tscale=, round=)
             inst(part, at=, rot=, scale=, name=)   copies as name_0, name_1, ... (a count)
             units("m"|"cm"|"mm"|"um"|"in"|"ft")   the scene's unit name (geometry stays metres)
             del("name")                   drop a part and its variable
@@ -175,7 +175,8 @@ scene       light("point"|"spot"|"area"|"sun", at=, look=|dir=, color=, power=, 
             ground(color=, roughness=, metallic=)
             render(size=(w,h), spp=64, bounces=4, clamp=10, exposure=, seed=,
                    tonemap=aces|none, ground=true, threads=, frames=, fps=, denoise=false,
-                   bloom=, lens=, transparent=)
+                   bloom=, lens=, transparent=, view=iso|front|back|left|right|top,
+                   studio=, round=)
 
 time        t  frame  frames  fps      live during render(frames=N); a still is frame 0 of 1 at 30 fps
 
@@ -929,8 +930,7 @@ The project itself is MIT licensed.
   lights and emissive triangles (the sun stays a delta, NEE-only); the sky is a three-band
   gradient, or Bob's physical clear-sky model with `world(physical=haze)` (the haze is the Mie
   turbidity, and as in Bob it turns the sun on at strength 3; `fog=` and `glow=` are accepted
-  and ignored); `view=` and
-  `studio=` are accepted and ignored. Point lights
+  and ignored). Point lights
   are sampled as spheres of their `radius=`, spots as the same sphere masked by their
   `angle=` cone (softened by `blend=`), and area lights by area - or by solid angle (uniform in
   the bounding cone) when the light's geometric term spans more than 10x from the shading point,
@@ -942,6 +942,10 @@ The project itself is MIT licensed.
   (alpha is camera-ray coverage, no ground or backdrop, the sky still lights the scene).
   Renders are deterministic per seed
   (denoising is a separate OIDN step, outside that guarantee).
+- `view=` presets apply only when no `camera()` is given (as in Bob). `studio=` adds Bob's
+  three-point area-light rig; an unlit scene with a default world gets it automatically, with
+  the default sky dimmed to 0.3. `round=` blends the shading normal toward the neighbouring
+  face's normal within the radius of a hard edge (edge records are paired by welded position).
 - Boolean normals ride through the kernel as interpolated vertex properties. Flat and curved
   shading survive, but a heavily cut curved surface can show slightly smeared normals; only
   normals that interpolate to zero are rebuilt from the adjacent faces.
@@ -1010,7 +1014,8 @@ The project itself is MIT licensed.
 
 1. **Materials**: true coat/sheen BRDFs, roughness and bump maps,
    per-part material warnings on `add`, and sRGB tuple/hex parity everywhere.
-2. **Renderer depth**: `view=`/`studio=`/`round=`.
+2. **Renderer depth**: `fog=`/`glow=` (accepted and ignored), and richer spot/area
+   light shapes.
 3. **Animation, deeper**: IK, physics, smooth skin weights, and an MCP server so agents can
    drive Studio directly.
 4. **CLI parity, remaining**: `inspect`, strict outline validation, and the JSON fields the

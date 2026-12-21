@@ -849,6 +849,7 @@ fn surface(material: &Material) -> render::Surface {
         sheen: material.sheen,
         texture: material.texture.clone(),
         tscale: material.tscale,
+        round: material.round,
     }
 }
 

@@ -44,6 +44,8 @@ pub struct Surface {
     /// one tile covers.
     pub texture: Option<String>,
     pub tscale: f32,
+    /// Round the shading normal near hard edges as if they had this radius.
+    pub round: f32,
 }
 
 impl Default for Surface {
@@ -60,6 +62,7 @@ impl Default for Surface {
             sheen: 0.0,
             texture: None,
             tscale: 1.0,
+            round: 0.0,
         }
     }
 }
@@ -162,6 +165,9 @@ pub struct World {
     /// Haze (Mie turbidity) of Bob's physical sky: > 0 switches the sky from
     /// the three-band gradient to the clear-sky scattering model.
     pub physical: f32,
+    /// Whether `world()`/`sky()` was called: until it is, an unlit scene gets
+    /// the studio rig and a dimmed sky, as in Bob.
+    pub set: bool,
 }
 
 impl Default for World {
@@ -177,6 +183,7 @@ impl Default for World {
             sun_size: 2.0,
             hdri: None,
             physical: 0.0,
+            set: false,
         }
     }
 }
@@ -218,6 +225,13 @@ pub struct RenderSettings {
     /// RGBA output: alpha is camera-ray coverage, no ground, the sky still
     /// lights the scene.
     pub transparent: bool,
+    /// The camera preset when no camera() is given: iso front back left right top.
+    pub view: usize,
+    /// Add the three-point studio rig (also added automatically when nothing
+    /// lights the scene).
+    pub studio: bool,
+    /// Rounded-edge shading radius for materials without their own.
+    pub round: f32,
 }
 
 impl Default for RenderSettings {
@@ -239,6 +253,9 @@ impl Default for RenderSettings {
             bloom: 0.0,
             lens: 0.0,
             transparent: false,
+            view: 0,
+            studio: false,
+            round: 0.0,
         }
     }
 }
@@ -492,6 +509,8 @@ struct Material {
     texture: Option<u32>,
     /// UV multiplier: `1 / tscale`, so a bigger tile size shrinks the pattern.
     uv_scale: f32,
+    /// Rounded-edge shading radius (0 = sharp).
+    round: f32,
 }
 
 impl Material {
@@ -528,6 +547,7 @@ impl Material {
                 .and_then(|path| textures.iter().position(|known| known == path))
                 .map(|slot| slot as u32),
             uv_scale: 1.0 / surface.tscale.max(1e-3),
+            round: surface.round.max(0.0),
         }
     }
 
@@ -1077,6 +1097,10 @@ struct Prepared {
     emitter_total: f32,
     /// The sky the scene sees (gradient or physical) with its sampling table.
     sky: SkyModel,
+    /// Per triangle edge, the neighbour's face normal across a hard edge
+    /// (three per triangle, indexed by `Triangle::edge`); empty unless a
+    /// material rounds its edges.
+    edge_normals: Vec<Vec3>,
     /// The sky's selection weight (`4π * ∫ luminance dω`), 0 when it is black.
     sky_weight: f32,
     /// Luminance per `z` bin (the bin centres) and its cumulative sum: the
@@ -1246,6 +1270,32 @@ impl Prepared {
 
     fn bias(&self, p: Vec3) -> f32 {
         1e-4 * (1.0 + p.length())
+    }
+
+    /// The shading normal of a hit, rounded near hard edges: within `radius`
+    /// of an edge it turns toward the neighbouring face's normal, reaching the
+    /// mean of the two on the edge itself (Bob's rounded edges).
+    fn rounded_normal(&self, triangle: &Triangle, hit: &bvh::Hit, n: Vec3, radius: f32) -> Vec3 {
+        if radius <= 0.0 || triangle.edge == u32::MAX {
+            return n;
+        }
+        let double_area = triangle.double_area();
+        let opposite = triangle.opposite_edges();
+        let bary = [1.0 - hit.u - hit.v, hit.u, hit.v];
+        let mut n = n;
+        for k in 0..3 {
+            let neighbour = self.edge_normals[(triangle.edge as usize) * 3 + k];
+            if neighbour.length_squared() <= 0.0 {
+                continue;
+            }
+            // The distance from corner k's edge, in metres.
+            let distance = bary[k] * double_area / opposite[k].max(1e-30);
+            if distance < radius {
+                let s = 0.5 - 0.5 * distance / radius;
+                n = n.lerp(neighbour, s);
+            }
+        }
+        n.normalize_or_zero()
     }
 
     /// How much light `light` is expected to contribute at `p`: its power
@@ -1467,7 +1517,12 @@ impl Prepared {
             let material = base.shaded(&self.textures, uv);
             let material = &material;
             let p = ray.at(hit.t);
-            let n = hit.normal(triangle, ray.dir);
+            let n = self.rounded_normal(
+                triangle,
+                &hit,
+                hit.normal(triangle, ray.dir),
+                material.round,
+            );
             let ng = hit.geometric_normal(triangle);
             if n.length_squared() < 0.5 {
                 break;
@@ -1862,7 +1917,7 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
     let has_bounds = lo.x.is_finite() && hi.x.is_finite();
     let (lo, hi) = if has_bounds { (lo, hi) } else { (Vec3::splat(-0.5), Vec3::splat(0.5)) };
 
-    let camera = prepare_camera(&scene.camera, lo, hi, aspect);
+    let camera = prepare_camera(&scene.camera, lo, hi, aspect, scene.settings.view);
 
     // Materials and triangles: one material slot per mesh, plus the ground.
     // Colour maps load once per distinct path; a failed load stays white so
@@ -1887,9 +1942,34 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         .collect();
     let mut materials = Vec::new();
     let mut triangles = Vec::new();
+    // Rounded-edge records: three neighbour normals per triangle edge.
+    let mut edge_normals: Vec<Vec3> = Vec::new();
     for mesh in meshes {
         let slot = materials.len() as u32;
-        materials.push(Material::prepare(&mesh.surface, &texture_paths));
+        // render(round=) is the default for materials without their own.
+        let mut surface = mesh.surface.clone();
+        if surface.round <= 0.0 {
+            surface.round = scene.settings.round;
+        }
+        materials.push(Material::prepare(&surface, &texture_paths));
+        let base = triangles.len();
+        // Welded corner ids of each pushed triangle, for edge pairing.
+        let mut corners: Vec<[u32; 3]> = Vec::new();
+        let mut weld: std::collections::HashMap<[i64; 3], u32> = std::collections::HashMap::new();
+        let welded: Vec<u32> = mesh
+            .geometry
+            .positions
+            .iter()
+            .map(|position| {
+                let key = [
+                    (position.x as f64 * 1e6).round() as i64,
+                    (position.y as f64 * 1e6).round() as i64,
+                    (position.z as f64 * 1e6).round() as i64,
+                ];
+                let next = weld.len() as u32;
+                *weld.entry(key).or_insert(next)
+            })
+            .collect();
         let indices = &mesh.geometry.indices;
         for triangle in indices.chunks_exact(3) {
             let (a, b, c) =
@@ -1922,6 +2002,36 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
                 [uv(a), uv(b), uv(c)],
                 slot,
             ));
+            corners.push([welded[a], welded[b], welded[c]]);
+        }
+        // Rounded edges: pair each triangle edge with its neighbour (by
+        // welded position) and keep the neighbour's face normal per corner.
+        if materials[slot as usize].round > 0.0 {
+            let edge_base = edge_normals.len() as u32;
+            edge_normals.extend(std::iter::repeat_n(Vec3::ZERO, corners.len() * 3));
+            let mut pairs: std::collections::HashMap<(u32, u32), (usize, usize)> =
+                std::collections::HashMap::new();
+            for (i, corner) in corners.iter().enumerate() {
+                for k in 0..3 {
+                    let (a, b) = (corner[(k + 1) % 3], corner[(k + 2) % 3]);
+                    let key = if a < b { (a, b) } else { (b, a) };
+                    match pairs.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(entry) => {
+                            let (j, jk) = *entry.get();
+                            let here = triangles[base + i].face_normal();
+                            let there = triangles[base + j].face_normal();
+                            edge_normals[(edge_base as usize + i) * 3 + k] = there;
+                            edge_normals[(edge_base as usize + j) * 3 + jk] = here;
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert((i, k));
+                        }
+                    }
+                }
+            }
+            for (i, triangle) in triangles[base..].iter_mut().enumerate() {
+                triangle.edge = edge_base + i as u32;
+            }
         }
     }
 
@@ -1963,7 +2073,7 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
     }
 
     // The sky the scene sees: the gradient, or Bob's physical model.
-    let sky = SkyModel {
+    let mut sky = SkyModel {
         top: sampling::srgb_to_linear(scene.world.top),
         horizon: sampling::srgb_to_linear(scene.world.horizon),
         bottom: sampling::srgb_to_linear(scene.world.bottom),
@@ -1992,14 +2102,18 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         }
         lights.push(sun);
     }
-    if lights.is_empty() {
-        lights.push(prepare_light(&Light {
-            kind: LightKind::Sun,
-            dir: scene.world.sun_dir.normalize_or(Vec3::Z),
-            color: scene.world.sun_color,
-            power: 3.0,
-            ..Light::default()
-        }));
+    // Bob's studio rig: on request, or when nothing lights the scene and the
+    // world is still the default (an unlit script gets a shaped part instead
+    // of a flat sun). The default sky dims so the rig shapes it.
+    let auto_rig =
+        scene.lights.is_empty() && scene.world.sun_strength <= 0.0 && !scene.world.set;
+    if scene.settings.studio || auto_rig {
+        if !scene.world.set {
+            sky.strength *= 0.3;
+        }
+        for rig_light in studio_rig(lo, hi) {
+            lights.push(prepare_light(&rig_light));
+        }
     }
     // Emissive triangles are samplable lights too, by emitted power. They are
     // already visible to BSDF rays through the BVH; this CDF lets NEE reach
@@ -2084,6 +2198,7 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         lights,
         emitters,
         emitter_total,
+        edge_normals,
         sky,
         sky_weight,
         sky_l,
@@ -2120,14 +2235,50 @@ pub fn render_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Image {
     }
 }
 
-fn prepare_camera(camera: &Camera, lo: Vec3, hi: Vec3, aspect: f32) -> PreparedCamera {
+/// Default three-point studio rig, scaled to the scene (Bob's `studio_rig`):
+/// a warm key, a dim cool fill and a white rim, all soft area lights.
+fn studio_rig(lo: Vec3, hi: Vec3) -> Vec<Light> {
+    let center = (lo + hi) * 0.5;
+    let r = ((hi - lo).length() * 0.5).max(0.1);
+    let mk = |offset: Vec3, power: f32, size: f32, color: [f32; 3]| {
+        let at = center + offset * r;
+        Light {
+            kind: LightKind::Area,
+            at,
+            dir: (center - at).normalize_or(-Vec3::Z),
+            color,
+            power,
+            size: (size, 0.0),
+            radius: 0.0,
+            angle: 60.0,
+            blend: 0.2,
+        }
+    };
+    let s = r * r;
+    vec![
+        mk(Vec3::new(-2.2, -2.6, 2.8), 100.0 * s, r * 1.6, [1.0, 0.96, 0.9]),
+        mk(Vec3::new(3.0, -1.6, 1.2), 25.0 * s, r * 2.0, [0.85, 0.9, 1.0]),
+        mk(Vec3::new(0.6, 3.0, 2.4), 60.0 * s, r * 1.2, [1.0, 1.0, 1.0]),
+    ]
+}
+
+fn prepare_camera(camera: &Camera, lo: Vec3, hi: Vec3, aspect: f32, view: usize) -> PreparedCamera {
     let center = (lo + hi) * 0.5;
     let radius = ((hi - lo).length() * 0.5).max(1e-3);
     let half = (camera.fov.clamp(1.0, 180.0)).to_radians() * 0.5;
     let (pos, target) = if camera.set {
         (camera.eye, camera.look)
     } else {
-        let dir = Vec3::new(1.0, -1.35, 0.95).normalize();
+        // Bob's view presets: iso front back left right top.
+        let dir = match view {
+            1 => Vec3::new(0.0, -1.0, 0.0),
+            2 => Vec3::new(0.0, 1.0, 0.0),
+            3 => Vec3::new(-1.0, 0.0, 0.0),
+            4 => Vec3::new(1.0, 0.0, 0.0),
+            5 => Vec3::new(0.0, -0.001, 1.0),
+            _ => Vec3::new(1.0, -1.35, 0.95),
+        }
+        .normalize();
         // Fit the vertical field (or the horizontal one in portrait).
         let fit = if aspect < 1.0 { (half.tan() * aspect).atan() } else { half };
         let distance = radius / fit.sin().max(1e-4) * 1.08;
@@ -2798,6 +2949,157 @@ mod tests {
     }
 
     #[test]
+    fn view_presets_aim_the_auto_camera() {
+        let (lo, hi) = (Vec3::splat(-1.0), Vec3::splat(1.0));
+        let camera = |view| prepare_camera(&Camera::default(), lo, hi, 1.5, view);
+        // iso is the default three-quarter view.
+        assert!(camera(0).fwd.dot(Vec3::new(-1.0, 1.35, -0.95).normalize()) > 0.99);
+        // front looks along +Y (from -Y), back the other way, left along +X,
+        // right along -X, top down.
+        assert!(camera(1).pos.y < -1.0 && camera(1).fwd.dot(Vec3::Y) > 0.99);
+        assert!(camera(2).pos.y > 1.0 && camera(2).fwd.dot(-Vec3::Y) > 0.99);
+        assert!(camera(3).pos.x < -1.0 && camera(3).fwd.dot(Vec3::X) > 0.99);
+        assert!(camera(4).pos.x > 1.0 && camera(4).fwd.dot(-Vec3::X) > 0.99);
+        assert!(camera(5).pos.z > 1.0 && camera(5).fwd.z < -0.99);
+        // A camera() call wins over the preset.
+        let set = Camera { eye: Vec3::X, look: Vec3::ZERO, set: true, ..Camera::default() };
+        assert_eq!(prepare_camera(&set, lo, hi, 1.5, 3).pos, Vec3::X);
+    }
+
+    #[test]
+    fn the_studio_rig_lights_an_unlit_scene() {
+        let cube = geom::box_mesh(1.0, 1.0, 1.0, None);
+        let meshes = [MeshSource { geometry: &cube, surface: Surface::default() }];
+        // Nothing lights it: the automatic rig (three area lights) does, and
+        // the default sky dims to let it shape the part.
+        let mut scene = Scene::default();
+        let prepared = prepare_scene(&scene, &meshes);
+        assert_eq!(prepared.lights.len(), 3);
+        assert!((prepared.sky.strength - 0.3).abs() < 1e-6);
+        // studio=true adds it even when a light is already there.
+        scene.lights.push(Light::default());
+        scene.settings.studio = true;
+        let prepared = prepare_scene(&scene, &meshes);
+        assert_eq!(prepared.lights.len(), 4);
+        assert!((prepared.sky.strength - 0.3).abs() < 1e-6);
+        // A world() call stops the automatic rig and the dimming.
+        scene.settings.studio = false;
+        scene.world.set = true;
+        let prepared = prepare_scene(&scene, &meshes);
+        assert_eq!(prepared.lights.len(), 1);
+        assert!((prepared.sky.strength - 1.0).abs() < 1e-6);
+        // The rig really lights a render.
+        let mut scene = Scene::default();
+        scene.settings.width = 16;
+        scene.settings.height = 12;
+        scene.settings.spp = 2;
+        let image = render_scene(&scene, &meshes);
+        let (_, max, _) = image.luma_stats();
+        assert!(max > 0.01, "the studio rig renders a lit part: {max}");
+    }
+
+    #[test]
+    fn rounded_edges_soften_the_shading_normal() {
+        let cube = geom::box_mesh(1.0, 1.0, 1.0, None);
+        let surface = Surface { round: 0.15, ..Surface::default() };
+        let meshes = [MeshSource { geometry: &cube, surface }];
+        let mut scene = Scene::default();
+        scene.settings.width = 32;
+        scene.settings.height = 24;
+        scene.settings.spp = 4;
+        scene.settings.denoise = true; // capture the normals
+        let image = render_scene(&scene, &meshes);
+        let aovs = image.aovs.as_ref().expect("normals were captured");
+        // Rounding blends two face normals near an edge: some normal has two
+        // significant components. Without it every normal is axis aligned.
+        let blended = |normal: Vec3| {
+            let a = normal.abs();
+            a.max_element() > 0.0 && a.min_element() > 0.15
+        };
+        assert!(aovs.normal.iter().any(|n| blended(*n)), "no rounded normal");
+
+        let mut sharp = scene.clone();
+        sharp.settings.denoise = false;
+        let sharp = render_scene(&sharp, &[MeshSource { geometry: &cube, surface: Surface::default() }]);
+        let mut soft = scene.clone();
+        soft.settings.denoise = false;
+        let soft = render_scene(&soft, &meshes);
+        assert!(
+            sharp.pixels.iter().zip(&soft.pixels).any(|(a, b)| (*a - *b).abs().max_element() > 1e-3),
+            "rounding should change the image"
+        );
+    }
+
+    #[test]
+    fn round_edges_are_recorded_only_for_rounded_materials() {
+        let cube = geom::box_mesh(1.0, 1.0, 1.0, None);
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        let prepared = prepare_scene(
+            &scene,
+            &[MeshSource { geometry: &cube, surface: Surface { round: 0.1, ..Surface::default() } }],
+        );
+        // 12 triangles x 3 corners, every edge shared on a closed cube.
+        assert_eq!(prepared.edge_normals.len(), 12 * 3);
+        assert!(prepared.edge_normals.iter().all(|n| n.length_squared() > 0.0));
+        assert!(prepared.bvh.triangles().iter().all(|t| t.edge != u32::MAX));
+        // No rounding: no records at all.
+        let prepared = prepare_scene(
+            &scene,
+            &[MeshSource { geometry: &cube, surface: Surface::default() }],
+        );
+        assert!(prepared.edge_normals.is_empty());
+        assert!(prepared.bvh.triangles().iter().all(|t| t.edge == u32::MAX));
+        // render(round=) is the default for a material without its own.
+        scene.settings.round = 0.2;
+        let prepared = prepare_scene(&scene, &[MeshSource { geometry: &cube, surface: Surface::default() }]);
+        assert_eq!(prepared.materials[0].round, 0.2);
+        let prepared = prepare_scene(
+            &scene,
+            &[MeshSource { geometry: &cube, surface: Surface { round: 0.05, ..Surface::default() } }],
+        );
+        assert_eq!(prepared.materials[0].round, 0.05, "the material's own radius wins");
+    }
+
+    /// The automatic studio rig: 64 spp against a 512-spp reference, so the
+    /// three-light default is shown to converge (and the sky dim is measured
+    /// in the same image).
+    ///
+    /// `cargo test --lib studio_rig_measurement -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement: renders a 512-spp reference; run with --ignored --nocapture"]
+    fn studio_rig_measurement() {
+        let mut scene = Scene::default();
+        scene.settings.width = 128;
+        scene.settings.height = 96;
+        scene.settings.spp = 64;
+        scene.settings.bounces = 4;
+        scene.settings.denoise = false;
+        // Nothing lights it: the automatic rig does.
+        let sphere = geom::sphere_mesh_rings(0.5, 32, 24);
+        let plane = geom::box_mesh(6.0, 6.0, 0.05, Some(-0.05));
+        let meshes = [
+            MeshSource {
+                geometry: &sphere,
+                surface: Surface { color: [0.9, 0.2, 0.2], roughness: 0.4, ..Surface::default() },
+            },
+            MeshSource {
+                geometry: &plane,
+                surface: Surface { color: [0.7, 0.7, 0.72], roughness: 0.8, ..Surface::default() },
+            },
+        ];
+        let (width, height) = (scene.settings.width, scene.settings.height);
+        let mut reference_scene = scene.clone();
+        reference_scene.settings.spp = 512;
+        reference_scene.settings.seed = 999;
+        let reference = displayed(&render_scene(&reference_scene, &meshes), 0.0, Tonemap::Aces);
+        let test = displayed(&render_scene(&scene, &meshes), 0.0, Tonemap::Aces);
+        let (db, rms) = (psnr(&test, &reference), flat_rms(&test, &reference, width, height));
+        println!("studio rig 64 spp: {db:.2} dB, flat RMS {rms:.4}");
+        assert!(db > 20.0, "the studio rig should converge, got {db:.2} dB");
+    }
+
+    #[test]
     fn a_partial_qmc_block_is_dropped() {
         // 96 spp is 64 + half a block, which measures worse than 64; the
         // guard renders exactly the 64-spp image (and warns).
@@ -2917,6 +3219,15 @@ mod tests {
         scene.settings.bounces = 1;
         scene.settings.ground = false;
         scene.world.strength = 0.0;
+        // As world(strength=0) would: no automatic studio rig, so light the
+        // bar explicitly (the test is about the lens, not the default rig).
+        scene.world.set = true;
+        scene.lights.push(Light {
+            kind: LightKind::Point,
+            at: Vec3::new(2.0, -2.0, 3.0),
+            power: 30.0,
+            ..Light::default()
+        });
         scene.camera = Camera {
             eye: Vec3::new(0.0, -3.0, 0.0),
             look: Vec3::ZERO,
@@ -3024,6 +3335,8 @@ mod tests {
         scene.settings.spp = 1;
         scene.settings.ground = false;
         scene.world.hdri = Some(path.to_string_lossy().into_owned());
+        // As world(hdri=...) would: no automatic studio rig or sky dimming.
+        scene.world.set = true;
         let image = render_scene(&scene, &[]);
         std::fs::remove_file(&path).ok();
         for pixel in &image.pixels {
@@ -3033,12 +3346,12 @@ mod tests {
 
     #[test]
     fn auto_camera_frames_the_parts() {
-        let camera = prepare_camera(&Camera::default(), Vec3::splat(-1.0), Vec3::splat(1.0), 0.5);
+        let camera = prepare_camera(&Camera::default(), Vec3::splat(-1.0), Vec3::splat(1.0), 0.5, 0);
         assert!(camera.pos.length() > 1.0);
         assert!(camera.fwd.dot((Vec3::ZERO - camera.pos).normalize()) > 0.99);
         // A portrait frame fits the width: the same parts get further away
         // than in a landscape one, so everything still fits horizontally.
-        let landscape = prepare_camera(&Camera::default(), Vec3::splat(-1.0), Vec3::splat(1.0), 2.0);
+        let landscape = prepare_camera(&Camera::default(), Vec3::splat(-1.0), Vec3::splat(1.0), 2.0, 0);
         assert!(camera.pos.length() > landscape.pos.length());
     }
 
@@ -4139,6 +4452,7 @@ mod tests {
             sheen: material.sheen,
             texture: material.texture.clone(),
             tscale: material.tscale,
+            round: material.round,
         }
     }
 
@@ -4193,7 +4507,7 @@ mod tests {
 
     /// Which pixels' camera rays hit one of the metal balls (a sphere test).
     fn metal_mask(scene: &Scene, width: usize, height: usize) -> Vec<bool> {
-        let camera = prepare_camera(&scene.camera, Vec3::splat(-1.0), Vec3::ONE, width as f32 / height as f32);
+        let camera = prepare_camera(&scene.camera, Vec3::splat(-1.0), Vec3::ONE, width as f32 / height as f32, 0);
         let mut mask = Vec::with_capacity(width * height);
         for y in 0..height {
             for x in 0..width {

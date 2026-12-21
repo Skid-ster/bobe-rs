@@ -17,6 +17,9 @@ pub struct Triangle {
     /// Texture coordinates per corner (from the geometry's UV channel).
     pub uv: [Vec2; 3],
     pub material: u32,
+    /// Index into the renderer's rounded-edge records (3 normals per triangle
+    /// edge), or `u32::MAX` when the part has no rounding.
+    pub edge: u32,
     /// The edges out of `v[0]`, kept so a ray test does not recompute them.
     edge1: Vec3A,
     edge2: Vec3A,
@@ -33,7 +36,27 @@ impl Triangle {
         let edge1 = v[1] - v[0];
         let edge2 = v[2] - v[0];
         let face = edge1.cross(edge2);
-        Self { v, n, uv, material, edge1, edge2, face, face_n: face.normalize_or_zero() }
+        Self { v, n, uv, material, edge: u32::MAX, edge1, edge2, face, face_n: face.normalize_or_zero() }
+    }
+
+    /// Twice the triangle's area (the length of the unnormalised face normal).
+    pub fn double_area(&self) -> f32 {
+        self.face.length()
+    }
+
+    /// The geometric face normal (normalized).
+    pub fn face_normal(&self) -> Vec3 {
+        Vec3::from(self.face_n)
+    }
+
+    /// The length of the edge opposite each corner: corner 0 (v0) faces
+    /// v1-v2, corner 1 faces v2-v0 and corner 2 faces v0-v1.
+    pub fn opposite_edges(&self) -> [f32; 3] {
+        [
+            (self.v[2] - self.v[1]).length(),
+            (self.v[2] - self.v[0]).length(),
+            (self.v[1] - self.v[0]).length(),
+        ]
     }
 
     pub fn centroid(&self) -> Vec3 {

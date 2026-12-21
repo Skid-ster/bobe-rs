@@ -42,6 +42,8 @@ pub struct Material {
     /// one tile covers (larger tiles = smaller pattern).
     pub texture: Option<String>,
     pub tscale: f32,
+    /// Rounded-edge shading radius (0 = sharp edges).
+    pub round: f32,
 }
 
 impl Default for Material {
@@ -56,6 +58,7 @@ impl Default for Material {
             ior: 1.5,
             clearcoat: 0.0,
             sheen: 0.0,
+            round: 0.0,
             texture: None,
             tscale: 1.0,
         }
@@ -1516,6 +1519,8 @@ impl Evaluator {
                     }
                     None => {}
                 }
+                // world() called: no automatic studio rig or sky dimming.
+                self.scene.world.set = true;
                 Ok(Value::None)
             }
             "ground" | "floor" => {
@@ -1605,13 +1610,36 @@ impl Evaluator {
                 if let Some(transparent) = args.flag(99, "transparent") {
                     settings.transparent = transparent;
                 }
+                if let Some(view) = args.word(99, "view") {
+                    settings.view = match view.to_ascii_lowercase().as_str() {
+                        "iso" => 0,
+                        "front" => 1,
+                        "back" => 2,
+                        "left" => 3,
+                        "right" => 4,
+                        "top" => 5,
+                        other => {
+                            return Err(EvalError::new(
+                                format!(
+                                    "view= must be iso, front, back, left, right or top, found `{other}`"
+                                ),
+                                span,
+                            ));
+                        }
+                    };
+                }
+                if let Some(studio) = args.flag(99, "studio") {
+                    settings.studio = studio;
+                }
                 if let Some(tonemap) = args.word(99, "tonemap") {
                     settings.tonemap = match tonemap.to_ascii_lowercase().as_str() {
                         "none" | "linear" => render::Tonemap::None,
                         _ => render::Tonemap::Aces,
                     };
                 }
-                // view=, studio= and round= are accepted but not implemented.
+                if let Some(round) = args.opt_num(99, "round", span)? {
+                    settings.round = round.max(0.0) as f32;
+                }
                 Ok(Value::None)
             }
             "add" | "union"
@@ -1925,6 +1953,7 @@ impl Evaluator {
                         "name", "color", "metallic", "roughness", // stored
                         "emission", "emissive", "transmission", "ior", "clearcoat", "sheen",
                         "texture", "tscale", // stored: the colour map and its tile size
+                        "round", // stored: rounded-edge shading radius
                         "scale", "alpha", "depth", "shader", "color2", "bump", // checked, not stored
                     ],
                 )?;
@@ -2005,6 +2034,9 @@ impl Evaluator {
                 }
                 if let Some(tscale) = self.num_optional(&map, "tscale")? {
                     mesh.material.tscale = tscale.max(1e-3) as f32;
+                }
+                if let Some(round) = self.num_optional(&map, "round")? {
+                    mesh.material.round = round.max(0.0) as f32;
                 }
             }
             other => {
@@ -3243,7 +3275,7 @@ impl Evaluator {
 const SELECTOR_WORDS: &[&str] = &[
     "x", "y", "z", "X", "Y", "Z", "min", "center", "max", "left", "right", "front", "back",
     "top", "bottom", "up", "down", "vertical", "horizontal", "top_rim", "bottom_rim",
-    "outer_rim", "rim", "rims", "sharp", "convex", "concave", "all",
+    "outer_rim", "rim", "rims", "sharp", "convex", "concave", "all", "iso",
     "bend", "twist", "taper", "lattice", "curve",
 ];
 
@@ -4529,6 +4561,35 @@ mod tests {
         let out = eval_src("light(\"spot\", at=(0, 0, 3), look=(0, 0, 0))").unwrap();
         assert_eq!(out.scene.lights[0].angle, 45.0);
         assert_eq!(out.scene.lights[0].blend, 0.15);
+    }
+
+    #[test]
+    fn mat_and_render_carry_the_rounding_radius() {
+        let out = eval_src("box(1, 1, 1) | mat(round=0.05)").unwrap();
+        assert_eq!(out.parts[0].material.round, 0.05);
+        let out = eval_src("render(round=0.1)").unwrap();
+        assert_eq!(out.scene.settings.round, 0.1);
+        // Negative values are clamped away.
+        let out = eval_src("box(1, 1, 1) | mat(round=-1)").unwrap();
+        assert_eq!(out.parts[0].material.round, 0.0);
+    }
+
+    #[test]
+    fn render_view_and_studio_options_are_kept() {
+        let out = eval_src("render(view=front, studio=true)").unwrap();
+        assert_eq!(out.scene.settings.view, 1);
+        assert!(out.scene.settings.studio);
+        let out = eval_src("render(view=top)").unwrap();
+        assert_eq!(out.scene.settings.view, 5);
+        let out = eval_src("render(view=iso)").unwrap();
+        assert_eq!(out.scene.settings.view, 0);
+        // The default is the iso view and no forced rig.
+        let out = eval_src("render(spp=1)").unwrap();
+        assert_eq!(out.scene.settings.view, 0);
+        assert!(!out.scene.settings.studio);
+        // An unknown view is a word like any other: undefined.
+        let err = eval_src("render(view=sideways)").unwrap_err();
+        assert!(err.to_string().contains("sideways"), "{err}");
     }
 
     #[test]
