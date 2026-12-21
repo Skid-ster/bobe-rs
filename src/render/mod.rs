@@ -709,6 +709,111 @@ fn triangle_area(triangle: &Triangle) -> f32 {
         .length()
 }
 
+/// The solid angle of the spherical triangle `a, b, c` (unit vectors) on the
+/// unit sphere: Van Oosterom-Strackee's form of Girard's theorem,
+/// `tan(Ω/2) = |a·(b×c)| / (1 + a·b + b·c + c·a)` with atan2 for the quadrant.
+fn spherical_triangle_area(a: Vec3, b: Vec3, c: Vec3) -> f32 {
+    let numerator = a.dot(b.cross(c)).abs();
+    let denominator = 1.0 + a.dot(b) + b.dot(c) + c.dot(a);
+    2.0 * numerator.atan2(denominator)
+}
+
+/// Whether a rectangle light is better sampled by solid angle than by area at
+/// `p`: when the area sampler's weight `1/q_A = d²/cos` at the worst corner is
+/// more than ten times the centre's, its heavy tail dominates its variance.
+/// Both densities are exact, so the choice is a pure variance decision
+/// (measured: 62x lower variance for solid angle on a 4x4 light 0.3 m away,
+/// while area wins by 1.05x-15x in ordinary framing).
+fn sample_by_solid_angle(
+    p: Vec3,
+    center: Vec3,
+    edge_u: Vec3,
+    edge_v: Vec3,
+    normal: Vec3,
+) -> bool {
+    let weight = |q: Vec3| {
+        let to = q - p;
+        let d2 = to.length_squared().max(1e-6);
+        let cos = (-to / d2.sqrt()).dot(normal).max(1e-3);
+        d2 / cos
+    };
+    let centre = weight(center);
+    let mut corner = 0.0f32;
+    for (a, b) in [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+        corner = corner.max(weight(center + edge_u * a + edge_v * b));
+    }
+    corner > 10.0 * centre
+}
+
+/// The solid angle a rectangle (centre `center`, half-extent vectors `edge_u`
+/// and `edge_v`) subtends from `p`, as the sum of its two spherical triangles.
+fn rectangle_solid_angle(p: Vec3, center: Vec3, edge_u: Vec3, edge_v: Vec3) -> f32 {
+    let corner = |a: f32, b: f32| (center + edge_u * a + edge_v * b - p).normalize_or_zero();
+    let (p0, p1, p2, p3) =
+        (corner(-0.5, -0.5), corner(0.5, -0.5), corner(0.5, 0.5), corner(-0.5, 0.5));
+    spherical_triangle_area(p0, p1, p2) + spherical_triangle_area(p0, p2, p3)
+}
+
+/// The bounding cone of a rectangle from `p`: its axis and the cosine of its
+/// half angle (the farthest corner). `None` when `p` is on the plane.
+fn rectangle_cone(p: Vec3, center: Vec3, edge_u: Vec3, edge_v: Vec3) -> Option<(Vec3, f32)> {
+    let to = center - p;
+    let distance = to.length();
+    if distance < 1e-6 {
+        return None;
+    }
+    let axis = to / distance;
+    let mut cos_max = 1.0f32;
+    for (a, b) in [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+        let dir = (center + edge_u * a + edge_v * b - p).normalize_or_zero();
+        cos_max = cos_max.min(axis.dot(dir));
+    }
+    Some((axis, cos_max.clamp(-1.0, 1.0 - 1e-6)))
+}
+
+/// Sample a direction uniformly in the bounding cone of a rectangle and keep
+/// it only when it lands on the rectangle. Returns the direction, the distance
+/// to it and the density: uniform in the cone, `1 / Ω_cone`, for every
+/// accepted direction (a rejected sample contributes zero, so the cone's
+/// density - not the rectangle's solid angle - is the one MIS must use).
+fn sample_rectangle_solid_angle(
+    p: Vec3,
+    center: Vec3,
+    edge_u: Vec3,
+    edge_v: Vec3,
+    normal: Vec3,
+    u1: f32,
+    u2: f32,
+) -> Option<(Vec3, f32, f32)> {
+    let (axis, cos_max) = rectangle_cone(p, center, edge_u, edge_v)?;
+    // The emitting side only: `normal` points from the light into the scene.
+    if axis.dot(normal) >= 0.0 {
+        return None;
+    }
+    // Uniform in the cap: cos over [cos_max, 1], azimuth uniform.
+    let cos_theta = 1.0 - u1 * (1.0 - cos_max);
+    let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+    let phi = TAU * u2;
+    let (t, b) = sampling::onb(axis);
+    let wi = (t * phi.cos() + b * phi.sin()) * sin_theta + axis * cos_theta;
+    // Does it hit the rectangle?
+    let denom = wi.dot(normal);
+    if denom.abs() < 1e-9 {
+        return None;
+    }
+    let t_hit = (center - p).dot(normal) / denom;
+    if t_hit <= 1e-6 {
+        return None;
+    }
+    let rel = p + wi * t_hit - center;
+    if (rel.dot(edge_u) / edge_u.length_squared()).abs() > 0.5
+        || (rel.dot(edge_v) / edge_v.length_squared()).abs() > 0.5
+    {
+        return None;
+    }
+    Some((wi, t_hit, 1.0 / (TAU * (1.0 - cos_max))))
+}
+
 /// One emissive triangle in the light-sampling CDF: its slot in the BVH, its
 /// area, the power it emits (`luminance(emission) * area`) and the cumulative
 /// power up to and including it.
@@ -737,9 +842,9 @@ struct PreparedLight {
     dir: Vec3,
     color: Vec3,
     power: f32,
-    /// Selection weight and its cumulative sum over the lights.
+    /// Selection weight (power times colour), the base of the
+    /// contribution-aware pick.
     weight: f32,
-    cdf: f32,
 }
 
 fn prepare_light(light: &Light) -> PreparedLight {
@@ -778,7 +883,6 @@ fn prepare_light(light: &Light) -> PreparedLight {
         color,
         power: light.power.max(0.0),
         weight: light.power.max(0.0) * color.max_element().max(1e-6),
-        cdf: 0.0,
     }
 }
 
@@ -967,11 +1071,10 @@ struct Prepared {
     /// indexes.
     textures: Vec<Texture>,
     lights: Vec<PreparedLight>,
-    light_total: f32,
     /// Every emissive triangle, by emitted power.
     emitters: Vec<Emitter>,
-    /// The combined selection weight: analytic lights + emitters + sky.
-    select_total: f32,
+    /// The summed selection weight of the emissive triangles.
+    emitter_total: f32,
     /// The sky the scene sees (gradient or physical) with its sampling table.
     sky: SkyModel,
     /// The sky's selection weight (`4π * ∫ luminance dω`), 0 when it is black.
@@ -1145,6 +1248,44 @@ impl Prepared {
         1e-4 * (1.0 + p.length())
     }
 
+    /// How much light `light` is expected to contribute at `p`: its power
+    /// times colour, over the squared distance (a sun is distance-free), and
+    /// zero outside a spot's cone. This is what next-event estimation picks
+    /// lights by - a light behind the point or far away rarely wins.
+    fn light_weight_at(&self, p: Vec3, light: &PreparedLight) -> f32 {
+        let to = light.at - p;
+        let mut weight = match light.kind {
+            PreparedLightKind::Sun => light.weight,
+            _ => light.weight / to.length_squared().max(1e-4),
+        };
+        if let PreparedLightKind::Spot { cos_out, cos_in, .. } = light.kind {
+            weight *= cone_factor(cos_out, cos_in, -to.normalize_or_zero(), light.dir);
+        }
+        weight
+    }
+
+    /// The summed selection weight of the analytic lights at `p`.
+    fn light_total_at(&self, p: Vec3) -> f32 {
+        self.lights.iter().map(|light| self.light_weight_at(p, light)).sum()
+    }
+
+    /// The total selection weight at `p`: the lights (contribution-aware),
+    /// the emissive triangles and the sky (both global).
+    fn select_total_at(&self, p: Vec3) -> f32 {
+        self.light_total_at(p) + self.emitter_total + self.sky_weight
+    }
+
+    /// The probability with which next-event estimation picks light `index`
+    /// at `p`. The BSDF-hit strategy weights against the same value, so the
+    /// two MIS strategies can never disagree.
+    fn light_select(&self, p: Vec3, index: usize) -> f32 {
+        let total = self.select_total_at(p);
+        if total <= 0.0 {
+            return 0.0;
+        }
+        self.light_weight_at(p, &self.lights[index]) / total
+    }
+
     /// Where a BSDF-sampled ray met an analytic light: the distance, which
     /// light and the point.
     fn intersect_lights(&self, origin: Vec3, dir: Vec3, min_t: f32) -> Option<LightHit> {
@@ -1246,7 +1387,15 @@ impl Prepared {
                     return None;
                 }
                 let area = edge_u.cross(*edge_v).length().max(1e-6);
-                let pdf = d2 / (area * cos_light);
+                // The density of whichever strategy the hybrid picks (the
+                // same rule direct() samples with).
+                let pdf = if sample_by_solid_angle(origin, light.at, *edge_u, *edge_v, *normal) {
+                    let (_, cos_max) =
+                        rectangle_cone(origin, light.at, *edge_u, *edge_v).unwrap_or((Vec3::Z, 1.0));
+                    1.0 / (TAU * (1.0 - cos_max)).max(1e-9)
+                } else {
+                    d2 / (area * cos_light)
+                };
                 let emission = light.color * (light.power / (PI * area));
                 Some((emission, pdf))
             }
@@ -1286,7 +1435,7 @@ impl Prepared {
                         if let Some((emission, light_pdf)) =
                             self.light_emission(light, light_hit.point, ray.origin)
                         {
-                            let select = light.weight.max(1e-6) / self.select_total;
+                            let select = self.light_select(ray.origin, light_hit.light);
                             let weight = if bsdf_delta {
                                 1.0
                             } else {
@@ -1303,7 +1452,7 @@ impl Prepared {
                 // camera ray, which is not part of any MIS pair.
                 let mut weight = 1.0;
                 if depth > 0 && bsdf_pdf > 0.0 && !bsdf_delta && self.sky_weight > 0.0 {
-                    let select = self.sky_weight / self.select_total;
+                    let select = self.sky_weight / self.select_total_at(ray.origin);
                     weight = power_heuristic(bsdf_pdf, select * self.sky_pdf(ray.dir));
                 }
                 radiance += clamp(throughput * self.sky(ray.dir) * weight, depth);
@@ -1344,7 +1493,7 @@ impl Prepared {
                 if depth > 0 && bsdf_pdf > 0.0 && !bsdf_delta {
                     let area = triangle_area(triangle);
                     let select = (luminance(material.emission) * area).max(0.0)
-                        / self.select_total.max(1e-6);
+                        / self.select_total_at(ray.origin).max(1e-6);
                     let d2 = (p - ray.origin).length_squared().max(1e-12);
                     let cos_light = ray.dir.dot(ng).abs().max(1e-6);
                     let light_pdf = d2 / (cos_light * area.max(1e-6));
@@ -1432,10 +1581,15 @@ impl Prepared {
         bias: f32,
         sampler: &mut S,
     ) -> Vec3 {
-        if self.select_total <= 0.0 {
+        // Contribution-aware selection: each light's weight here is its
+        // estimated contribution at this point, so a distant or behind-the-
+        // point light is rarely picked.
+        let light_total = self.light_total_at(p);
+        let select_total = light_total + self.emitter_total + self.sky_weight;
+        if select_total <= 0.0 {
             return Vec3::ZERO;
         }
-        let pick = sampler.next() * self.select_total;
+        let pick = sampler.next() * select_total;
 
         // The light sample's two numbers are drawn whatever the kind: a sun
         // has no position to sample and a triangle reuses them as barycentrics,
@@ -1445,13 +1599,19 @@ impl Prepared {
         // Radiance arriving from the light, the geometric term, the
         // solid-angle density of this sample and the selection probability of
         // the strategy that drew it, per kind.
-        let (wi, li, distance, light_pdf, select) = if pick < self.light_total {
-            let light = self
-                .lights
-                .iter()
-                .find(|light| light.cdf >= pick)
-                .unwrap_or_else(|| self.lights.last().unwrap());
-            let select = light.weight.max(1e-6) / self.select_total;
+        let (wi, li, distance, light_pdf, select) = if pick < light_total {
+            // The light whose running per-point weight passes the pick.
+            let mut running = 0.0;
+            let mut index = self.lights.len() - 1;
+            for (i, light) in self.lights.iter().enumerate() {
+                running += self.light_weight_at(p, light);
+                if running >= pick {
+                    index = i;
+                    break;
+                }
+            }
+            let light = &self.lights[index];
+            let select = self.light_weight_at(p, light) / select_total;
             let (wi, li, distance, light_pdf) = match &light.kind {
                 PreparedLightKind::Point { radius } | PreparedLightKind::Spot { radius, .. } => {
                     // A sphere light: sample its disk as seen from p, so the
@@ -1472,31 +1632,47 @@ impl Prepared {
                     };
                     (wi, emission / pdf, distance, pdf)
                 }
-                PreparedLightKind::Area { edge_u, edge_v, .. } => {
-                    let sample = light.at + *edge_u * (u1 - 0.5) + *edge_v * (u2 - 0.5);
-                    let to = sample - p;
-                    let distance = to.length().max(1e-4);
-                    let wi = to / distance;
-                    let Some((emission, pdf)) = self.light_emission(light, sample, p) else {
-                        return Vec3::ZERO;
-                    };
-                    (wi, emission / pdf, distance, pdf)
+                PreparedLightKind::Area { edge_u, edge_v, normal } => {
+                    if sample_by_solid_angle(p, light.at, *edge_u, *edge_v, *normal) {
+                        // Uniform in the bounding cone (rejection), for lights
+                        // so close that the area sampler's 1/d² tail is worse.
+                        let Some((wi, distance, pdf)) = sample_rectangle_solid_angle(
+                            p, light.at, *edge_u, *edge_v, *normal, u1, u2,
+                        ) else {
+                            return Vec3::ZERO;
+                        };
+                        let area = edge_u.cross(*edge_v).length().max(1e-6);
+                        let emission = light.color * (light.power / (PI * area));
+                        (wi, emission / pdf, distance, pdf)
+                    } else {
+                        // Uniform over the rectangle's area: the density is
+                        // proportional to the geometric term it cancels.
+                        let sample =
+                            light.at + *edge_u * (u1 - 0.5) + *edge_v * (u2 - 0.5);
+                        let to = sample - p;
+                        let distance = to.length().max(1e-4);
+                        let wi = to / distance;
+                        let Some((emission, pdf)) = self.light_emission(light, sample, p) else {
+                            return Vec3::ZERO;
+                        };
+                        (wi, emission / pdf, distance, pdf)
+                    }
                 }
                 PreparedLightKind::Sun => {
                     (light.dir, light.color * light.power, f32::INFINITY, 0.0)
                 }
             };
             (wi, li, distance, light_pdf, select)
-        } else if pick < self.select_total - self.sky_weight {
+        } else if pick < light_total + self.emitter_total {
             // An emissive triangle, sampled uniformly by area. Its emission is
             // two-sided, exactly as a BSDF hit shades it.
-            let pick = pick - self.light_total;
+            let pick = pick - light_total;
             let emitter = self
                 .emitters
                 .iter()
                 .find(|emitter| emitter.cdf >= pick)
                 .unwrap_or_else(|| self.emitters.last().unwrap());
-            let select = emitter.weight.max(1e-6) / self.select_total;
+            let select = emitter.weight.max(1e-6) / select_total;
             let triangle = &self.bvh.triangles()[emitter.triangle as usize];
             let a = Vec3::from(triangle.v[0]);
             let b = Vec3::from(triangle.v[1]);
@@ -1522,7 +1698,7 @@ impl Prepared {
             (wi, emission / light_pdf, distance, light_pdf, select)
         } else {
             // The sky, sampled proportionally to its luminance.
-            let select = self.sky_weight / self.select_total;
+            let select = self.sky_weight / select_total;
             let (wi, pdf) = self.sample_sky(u1, u2);
             let li = self.sky(wi) / pdf.max(1e-9);
             (wi, li, f32::INFINITY, pdf, select)
@@ -1825,12 +2001,6 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
             ..Light::default()
         }));
     }
-    let mut total = 0.0;
-    for light in &mut lights {
-        total += light.weight;
-        light.cdf = total;
-    }
-
     // Emissive triangles are samplable lights too, by emitted power. They are
     // already visible to BSDF rays through the BVH; this CDF lets NEE reach
     // them directly, which is the variance win (the mean is unchanged: the
@@ -1912,9 +2082,8 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         materials,
         textures,
         lights,
-        light_total: total,
         emitters,
-        select_total: total + emitter_total + sky_weight,
+        emitter_total,
         sky,
         sky_weight,
         sky_l,
@@ -2368,6 +2537,264 @@ mod tests {
             (spot - point).abs() < 1.5,
             "the spot should measure like the point light: {spot:.2} vs {point:.2} dB"
         );
+    }
+
+    #[test]
+    fn rectangle_solid_angle_matches_its_area_integral() {
+        // A 1x1 rectangle 3 m away, head on: Ω ≈ A cos / d² = 1/9.
+        let center = Vec3::new(0.0, 0.0, 3.0);
+        let (edge_u, edge_v) = (Vec3::X, Vec3::Y);
+        let omega = rectangle_solid_angle(Vec3::ZERO, center, edge_u, edge_v);
+        assert!((omega - 1.0 / 9.0).abs() < 0.01, "{omega}");
+        // The exact spherical value against direct integration over the area.
+        let steps = 160;
+        let mut sum = 0.0f64;
+        for i in 0..steps {
+            for j in 0..steps {
+                let x = (i as f32 + 0.5) / steps as f32 - 0.5;
+                let y = (j as f32 + 0.5) / steps as f32 - 0.5;
+                let to = center + edge_u * x + edge_v * y;
+                let d2 = to.length_squared();
+                let cos = to.z.abs() / to.length();
+                sum += (cos / d2) as f64 * (1.0 / (steps * steps) as f64);
+            }
+        }
+        assert!((omega as f64 - sum).abs() < sum * 0.01, "{omega} vs {sum}");
+    }
+
+    #[test]
+    fn solid_angle_area_sampling_is_uniform_and_hits_the_rectangle() {
+        // A rectangle 3 m away, seen head on.
+        let center = Vec3::new(0.0, 0.0, 3.0);
+        let (edge_u, edge_v, normal) = (Vec3::X, Vec3::Y, Vec3::NEG_Z);
+        let omega = rectangle_solid_angle(Vec3::ZERO, center, edge_u, edge_v);
+        let (_, cos_max) = rectangle_cone(Vec3::ZERO, center, edge_u, edge_v).unwrap();
+        let cone = TAU * (1.0 - cos_max);
+        let mut rng = Rng::new(3);
+        let count = 20_000;
+        let mut accepted = 0;
+        for _ in 0..count {
+            let (u1, u2) = (rng.f32(), rng.f32());
+            if let Some((wi, distance, pdf)) =
+                sample_rectangle_solid_angle(Vec3::ZERO, center, edge_u, edge_v, normal, u1, u2)
+            {
+                accepted += 1;
+                // Every accepted direction carries the cone's density.
+                assert!((pdf - 1.0 / cone).abs() < 1e-3, "{pdf} vs {}", 1.0 / cone);
+                // And really hits the rectangle at that distance.
+                let x = wi * distance;
+                assert!((x.z - 3.0).abs() < 1e-3, "{x:?}");
+                assert!(x.x.abs() <= 0.5 + 1e-3 && x.y.abs() <= 0.5 + 1e-3, "{x:?}");
+            }
+        }
+        // The accepted share is the rectangle's solid angle over the cone's.
+        let expected = omega / cone;
+        let rate = accepted as f32 / count as f32;
+        assert!((rate - expected).abs() < 0.02, "{rate} vs {expected}");
+        // Behind the emitting side nothing is sampled.
+        assert!(
+            sample_rectangle_solid_angle(Vec3::new(0.0, 0.0, 6.0), center, edge_u, edge_v, normal, 0.5, 0.5)
+                .is_none()
+        );
+    }
+
+    /// Solid-angle light sampling against the old uniform-area sampling on a
+    /// large, close light over a grazing surface: the case the `dist²/cos`
+    /// term blows up. Both estimate the same direct-light integral.
+    ///
+    /// `cargo test --lib solid_angle_sampling_measures -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement: prints the variance of both light-sampling estimators"]
+    fn solid_angle_sampling_measures_less_noise_than_area_sampling() {
+        // (label, light centre, light normal, surface normal, light size)
+        let cases = [
+            ("close facing", Vec3::new(0.0, 0.0, 1.2), Vec3::NEG_Z, Vec3::Z, 2.0),
+            ("very close large", Vec3::new(0.0, 0.0, 0.3), Vec3::NEG_Z, Vec3::Z, 4.0),
+            ("close edge-on", Vec3::new(1.5, 0.0, 0.6), Vec3::NEG_X, Vec3::Z, 2.0),
+            ("mid facing", Vec3::new(0.0, 0.0, 3.0), Vec3::NEG_Z, Vec3::Z, 1.0),
+            ("mid grazing surface", Vec3::new(0.0, 0.0, 3.0), Vec3::NEG_Z, Vec3::new(0.9, 0.0, 0.436).normalize(), 1.0),
+        ];
+        let mut ratios = Vec::new();
+        for (label, at, light_dir, n, size) in cases {
+            let mut scene = Scene::default();
+            scene.settings.ground = false;
+            scene.world.strength = 0.0;
+            scene.lights.push(Light {
+                kind: LightKind::Area,
+                at,
+                dir: light_dir,
+                power: 100.0,
+                size: (size, size),
+                ..Light::default()
+            });
+            let prepared = prepare_scene(&scene, &[]);
+            let light = &prepared.lights[0];
+            let (edge_u, edge_v, normal) = match &light.kind {
+                PreparedLightKind::Area { edge_u, edge_v, normal } => (*edge_u, *edge_v, *normal),
+                _ => unreachable!(),
+            };
+            let area = edge_u.cross(edge_v).length();
+            let emission = light.color * (light.power / (PI * area));
+            let material = Material::prepare(
+                &Surface { color: [0.7, 0.7, 0.7], roughness: 0.3, ..Surface::default() },
+                &[],
+            );
+            let v = n;
+            let p = Vec3::ZERO;
+            let mut rng = Rng::new(21);
+            let count = 200_000;
+            let (mut solid, mut solid2, mut by_area, mut area2) =
+                (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for _ in 0..count {
+                let (u1, u2) = (rng.f32(), rng.f32());
+                let s = match sample_rectangle_solid_angle(
+                    p, light.at, edge_u, edge_v, normal, u1, u2,
+                ) {
+                    Some((wi, _, pdf)) => {
+                        let cos = n.dot(wi).max(0.0);
+                        luma(material.eval(n, v, wi) * emission * cos / pdf) as f64
+                    }
+                    None => 0.0,
+                };
+                solid += s;
+                solid2 += s * s;
+                let (u1, u2) = (rng.f32(), rng.f32());
+                let x = light.at + edge_u * (u1 - 0.5) + edge_v * (u2 - 0.5);
+                let to = x - p;
+                let d2 = to.length_squared();
+                let wi = to / d2.sqrt();
+                let cos_s = n.dot(wi).max(0.0);
+                let cos_l = (-wi).dot(normal).max(0.0);
+                let a = if cos_l > 0.0 {
+                    let pdf = d2 / (area * cos_l);
+                    luma(material.eval(n, v, wi) * emission * cos_s / pdf) as f64
+                } else {
+                    0.0
+                };
+                by_area += a;
+                area2 += a * a;
+            }
+            let mean = |s: f64| s / count as f64;
+            let var = |s: f64, s2: f64| s2 / count as f64 - (s / count as f64).powi(2);
+            let (ms, ma) = (mean(solid), mean(by_area));
+            let (vs, va) = (var(solid, solid2), var(by_area, area2));
+            println!(
+                "{label}: solid mean {ms:.5} var {vs:.6}; area mean {ma:.5} var {va:.6} (variance ratio {:.3})",
+                vs / va
+            );
+            // Both estimate the same integral (within their standard errors).
+            let sigma = ((vs + va) / count as f64).sqrt();
+            assert!((ms - ma).abs() < 4.0 * sigma, "{label}: {ms} vs {ma} (se {sigma})");
+            ratios.push((label, vs / va, sample_by_solid_angle(Vec3::ZERO, at, edge_u, edge_v, normal)));
+        }
+        // Where the hybrid picks solid angle it must win big; where it keeps
+        // area sampling, area must be at least as good (ratio > 1 means the
+        // solid-angle estimator has the larger variance).
+        for (label, ratio, solid) in &ratios {
+            if *solid {
+                assert!(*ratio < 0.1, "{label} (solid): {ratio}");
+            } else {
+                assert!(*ratio > 0.9, "{label} (area): {ratio}");
+            }
+        }
+    }
+
+    #[test]
+    fn contribution_aware_selection_favours_the_near_light() {
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.world.strength = 0.0;
+        for z in [1.0, 10.0] {
+            scene.lights.push(Light {
+                kind: LightKind::Point,
+                at: Vec3::new(0.0, 0.0, z),
+                power: 100.0,
+                radius: 0.05,
+                ..Light::default()
+            });
+        }
+        let prepared = prepare_scene(&scene, &[]);
+        let p = Vec3::ZERO;
+        let (near, far) = (prepared.light_select(p, 0), prepared.light_select(p, 1));
+        assert!(near > 0.9, "the near light dominates: {near}");
+        assert!(far < 0.02, "the far light is rare: {far}");
+        assert!((near + far - 1.0).abs() < 1e-5, "the two are a distribution");
+        // From up near the second light the roles flip: the pick follows the
+        // shading point, not the scene.
+        let q = Vec3::new(0.0, 0.0, 9.0);
+        assert!(prepared.light_select(q, 1) > 0.9);
+        assert!(prepared.light_select(q, 0) < 0.02);
+    }
+
+    #[test]
+    fn a_spot_outside_its_cone_is_never_selected() {
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.world.strength = 0.0;
+        scene.lights.push(Light {
+            kind: LightKind::Spot,
+            at: Vec3::new(0.0, 0.0, 2.0),
+            dir: Vec3::NEG_Z,
+            power: 100.0,
+            angle: 30.0,
+            blend: 0.2,
+            ..Light::default()
+        });
+        let prepared = prepare_scene(&scene, &[]);
+        // Under the light the cone holds the point; off to the side it does not.
+        assert!((prepared.light_select(Vec3::ZERO, 0) - 1.0).abs() < 1e-5);
+        assert_eq!(prepared.light_select(Vec3::new(3.0, 0.0, 0.0), 0), 0.0);
+    }
+
+    /// Contribution-aware selection against plain power selection on a near
+    /// and a far light: the variance proxy `Σ E[g_i²] / s_i` of the NEE
+    /// estimator, with each light's second moment sampled on its own.
+    ///
+    /// `cargo test --lib contribution_aware_selection_measures -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement: samples each light's second moment to compare the selection schemes"]
+    fn contribution_aware_selection_measures_less_noise_than_power_selection() {
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.world.strength = 0.0;
+        for z in [1.0, 10.0] {
+            scene.lights.push(Light {
+                kind: LightKind::Point,
+                at: Vec3::new(0.0, 0.0, z),
+                power: 100.0,
+                radius: 0.05,
+                ..Light::default()
+            });
+        }
+        let p = Vec3::ZERO;
+        let (n, v) = (Vec3::Z, Vec3::Z);
+        let material = Material::prepare(&Surface::default(), &[]);
+        let count = 100_000;
+        let mut second = [0.0f64; 2];
+        for (i, moment) in second.iter_mut().enumerate() {
+            let mut one = scene.clone();
+            one.lights = vec![scene.lights[i].clone()];
+            let prepared = prepare_scene(&one, &[]);
+            let mut rng = Rng::new(i as u64 + 1);
+            for _ in 0..count {
+                let g = luma(prepared.direct(p, n, v, &material, 1e-4, &mut rng)) as f64;
+                *moment += g * g;
+            }
+            *moment /= count as f64;
+        }
+        let prepared = prepare_scene(&scene, &[]);
+        let aware = [prepared.light_select(p, 0), prepared.light_select(p, 1)];
+        let power = [
+            prepared.lights[0].weight / (prepared.lights[0].weight + prepared.lights[1].weight),
+            prepared.lights[1].weight / (prepared.lights[0].weight + prepared.lights[1].weight),
+        ];
+        let proxy = |s: [f32; 2]| second[0] / s[0] as f64 + second[1] / s[1] as f64;
+        println!(
+            "second moments {second:?}; aware {aware:?} proxy {:.5}; power {power:?} proxy {:.5}",
+            proxy(aware),
+            proxy(power)
+        );
+        assert!(proxy(aware) < proxy(power));
     }
 
     #[test]
@@ -2974,6 +3401,12 @@ mod tests {
         };
         let area = edge_u.cross(edge_v).length();
         let emission = light.color * (light.power / (PI * area));
+        // The density the light strategy has: the hybrid's choice, as direct().
+        let solid = sample_by_solid_angle(p, light.at, edge_u, edge_v, normal);
+        let cone_pdf = {
+            let (_, cos_max) = rectangle_cone(p, light.at, edge_u, edge_v).unwrap();
+            1.0 / (TAU * (1.0 - cos_max))
+        };
 
         for (label, surface, v) in [
             (
@@ -3026,7 +3459,7 @@ mod tests {
                         as f64
                         * (area / (steps * steps) as f32) as f64;
                     truth += f;
-                    let p_light = d2 / (area * cos_l);
+                    let p_light = if solid { cone_pdf } else { d2 / (area * cos_l.max(1e-9)) };
                     let p_bsdf = material.bsdf_pdf(n, v, wi);
                     truth_nee += f * power_heuristic(p_light, p_bsdf) as f64;
                     truth_bsdf += f * power_heuristic(p_bsdf, p_light) as f64;
@@ -3053,7 +3486,7 @@ mod tests {
                             {
                                 let w = power_heuristic(
                                     pdf,
-                                    light.weight / prepared.light_total * light_pdf,
+                                    prepared.light_select(p, 0) * light_pdf,
                                 );
                                 b = luma(weight * radiance * w) as f64;
                             }
@@ -3122,13 +3555,13 @@ mod tests {
         assert_eq!(prepared.emitters.len(), 1);
         assert_eq!(prepared.emitters[0].triangle, 0);
         assert_eq!(prepared.lights.len(), 1);
-        assert_eq!(prepared.light_total, 0.0);
+        assert_eq!(prepared.light_total_at(Vec3::ZERO), 0.0);
         let emitter = prepared.emitters[0];
         let tri = &prepared.bvh.triangles()[emitter.triangle as usize];
         let (a, b, c) = (Vec3::from(tri.v[0]), Vec3::from(tri.v[1]), Vec3::from(tri.v[2]));
         let normal = (b - a).cross(c - a).normalize();
         let emission = prepared.materials[tri.material as usize].emission;
-        let select = emitter.weight / prepared.select_total;
+        let select = emitter.weight / prepared.select_total_at(Vec3::ZERO);
         assert!((select - 1.0).abs() < 1e-6, "the only emitter is always picked: {select}");
 
         let p = Vec3::ZERO;
@@ -3318,9 +3751,7 @@ mod tests {
         // The sun light is a separate MIS pair; drop it so the sky is the only
         // NEE strategy under test (the sky keeps its sun).
         prepared.lights.clear();
-        prepared.light_total = 0.0;
-        prepared.select_total = prepared.sky_weight;
-        let select = prepared.sky_weight / prepared.select_total;
+        let select = prepared.sky_weight / prepared.select_total_at(Vec3::ZERO);
         assert!((select - 1.0).abs() < 1e-6, "the sky is the only light: {select}");
 
         let p = Vec3::ZERO;

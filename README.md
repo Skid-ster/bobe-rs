@@ -931,8 +931,13 @@ The project itself is MIT licensed.
   turbidity, and as in Bob it turns the sun on at strength 3; `fog=` and `glow=` are accepted
   and ignored); `view=` and
   `studio=` are accepted and ignored. Point lights
-  are sampled as spheres of their `radius=`, area lights as rectangles, and a spot is a point
-  masked by its `angle=` cone (softened by `blend=`). ACES and none are the
+  are sampled as spheres of their `radius=`, spots as the same sphere masked by their
+  `angle=` cone (softened by `blend=`), and area lights by area - or by solid angle (uniform in
+  the bounding cone) when the light's geometric term spans more than 10x from the shading point,
+  where area sampling measured 62x noisier; area stays better (1.05x-15x) in ordinary framing.
+  Next-event estimation picks a light by its estimated contribution at the shading point
+  (power over distance², cone-aware for spots) rather than by power alone; emissive triangles
+  and the sky keep global weights. ACES and none are the
   tone curves: agx/filmic/standard fall back to ACES. `render(transparent=true)` writes RGBA
   (alpha is camera-ray coverage, no ground or backdrop, the sky still lights the scene).
   Renders are deterministic per seed
@@ -1005,8 +1010,7 @@ The project itself is MIT licensed.
 
 1. **Materials**: true coat/sheen BRDFs, roughness and bump maps,
    per-part material warnings on `add`, and sRGB tuple/hex parity everywhere.
-2. **Renderer depth**: solid-angle light sampling, contribution-aware light selection,
-   and `view=`/`studio=`/`round=`.
+2. **Renderer depth**: `view=`/`studio=`/`round=`.
 3. **Animation, deeper**: IK, physics, smooth skin weights, and an MCP server so agents can
    drive Studio directly.
 4. **CLI parity, remaining**: `inspect`, strict outline validation, and the JSON fields the
