@@ -77,7 +77,7 @@ fn finish(mut verts: Vec<Vec3>, faces: Vec<Vec<u32>>, path: &str) -> Result<Geom
     let mut geometry = Geometry::new();
     for face in &cleaned {
         let mut triangles: Vec<[u32; 3]> = Vec::new();
-        triangulate(&verts, face, &mut triangles);
+        geom::triangulate_face(&verts, face, &mut triangles);
         for [a, b, c] in triangles {
             let (pa, pb, pc) = (verts[a as usize], verts[b as usize], verts[c as usize]);
             let normal = (pb - pa).cross(pc - pa).normalize_or_zero();
@@ -127,66 +127,6 @@ fn weld(positions: &[Vec3], eps: f32) -> (Vec<u32>, Vec<Vec3>) {
         remap.push(found);
     }
     (remap, welded)
-}
-
-/// Triangulate a face by ear clipping in its dominant plane; the triangles
-/// keep the face's winding.
-fn triangulate(positions: &[Vec3], face: &[u32], out: &mut Vec<[u32; 3]>) {
-    if face.len() == 3 {
-        out.push([face[0], face[1], face[2]]);
-        return;
-    }
-    if face.len() < 3 {
-        return;
-    }
-    // Newell's normal, as Mesh::face_normal takes it.
-    let mut n = Vec3::ZERO;
-    for i in 0..face.len() {
-        let a = positions[face[i] as usize];
-        let b = positions[face[(i + 1) % face.len()] as usize];
-        n.x += (a.y - b.y) * (a.z + b.z);
-        n.y += (a.z - b.z) * (a.x + b.x);
-        n.z += (a.x - b.x) * (a.y + b.y);
-    }
-    // Project onto the plane that keeps orientation: (u, v) with u x v along
-    // the dominant normal axis, so a face wound around n keeps its sign.
-    let (u, v) = if n.x.abs() >= n.y.abs() && n.x.abs() >= n.z.abs() {
-        (1, 2)
-    } else if n.y.abs() >= n.z.abs() {
-        (2, 0)
-    } else {
-        (0, 1)
-    };
-    let axis = |p: Vec3, a: usize| if a == 0 { p.x } else if a == 1 { p.y } else { p.z };
-    let flat: Vec<(f64, f64)> =
-        face.iter().map(|&i| (axis(positions[i as usize], u) as f64, axis(positions[i as usize], v) as f64)).collect();
-    let area: f64 = (0..flat.len())
-        .map(|i| {
-            let a = flat[i];
-            let b = flat[(i + 1) % flat.len()];
-            a.0 * b.1 - b.0 * a.1
-        })
-        .sum();
-    // Ear clipping wants counter-clockwise input; reverse a clockwise face and
-    // flip its triangles back.
-    let reversed = area < 0.0;
-    let order: Vec<usize> = if reversed {
-        (0..face.len()).rev().collect()
-    } else {
-        (0..face.len()).collect()
-    };
-    let ordered: Vec<(f64, f64)> = order.iter().map(|&i| flat[i]).collect();
-    for triangle in geom::triangulate_polygon(&ordered) {
-        let mut mapped = [
-            face[order[triangle[0]]],
-            face[order[triangle[1]]],
-            face[order[triangle[2]]],
-        ];
-        if reversed {
-            mapped.swap(1, 2);
-        }
-        out.push(mapped);
-    }
 }
 
 /// A number from a word, or None.

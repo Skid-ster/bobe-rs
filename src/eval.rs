@@ -26,6 +26,9 @@ pub struct Material {
     /// or "default". Bob warns by name when a boolean drops one.
     pub name: String,
     pub color: [f32; 3],
+    /// Opacity 0..1 (Bob's `alpha`), carried for RGBA output; bobeRS renders
+    /// opaque pictures today.
+    pub alpha: f32,
     pub metallic: f32,
     pub roughness: f32,
     /// Emissive colour (sRGB) and strength: added to the radiance when a
@@ -54,6 +57,7 @@ impl Default for Material {
         Self {
             name: "default".into(),
             color: [0.8, 0.8, 0.8],
+            alpha: 1.0,
             metallic: 0.0,
             roughness: 0.5,
             emissive: [0.0, 0.0, 0.0],
@@ -368,6 +372,8 @@ pub struct EvalOutput {
     /// Warnings the run collected (a self-crossing outline built with
     /// `--no-strict`, a dropped material on `add`, ...), in order.
     pub warnings: Vec<String>,
+    /// Lines `print`, `section` and `clearance` wrote (Bob's `log`).
+    pub log: Vec<String>,
 }
 
 /// A user function made by `def`.
@@ -449,6 +455,7 @@ fn eval_on_this_thread(
         skin: None,
         strict,
         warnings: Vec::new(),
+        log: Vec::new(),
     };
     for stmt in &program.stmts {
         match stmt {
@@ -505,6 +512,7 @@ fn eval_on_this_thread(
         clip,
         skin: evaluator.skin,
         warnings: evaluator.warnings,
+        log: evaluator.log,
     })
 }
 
@@ -549,6 +557,8 @@ struct Evaluator {
     /// Warnings the run collected: self-crossing outlines built with
     /// `--no-strict`, and the like. They go to stderr and the JSON's `warnings`.
     warnings: Vec<String>,
+    /// Lines `print`, `section` and `clearance` wrote (Bob's `log`).
+    log: Vec<String>,
 }
 
 impl Evaluator {
@@ -950,6 +960,48 @@ impl Evaluator {
                 let closed = self.bool_optional(&map, "closed")?.unwrap_or(false);
                 self.placed(geom::tube_mesh(&path, &radii, segs, closed), &map, call.span)
             }
+            "arc_tube" => {
+                // Sculta's arc_tube(center, rx, rz=rx, start=-90, end=90, r=0.08):
+                // a tube along an elliptical arc. Its at= is its center, as in
+                // Bob, so at= is accepted and ignored.
+                let map = bind(
+                    call,
+                    &["center", "rx", "rz", "start", "end", "r", "segs"],
+                    &["center", "rx", "rz", "start", "end", "r", "segs", "at", "z0", "rot"],
+                )?;
+                let center = match self.vec3_optional(&map, "center")? {
+                    Some(center) => center,
+                    None => Vec3::ZERO,
+                };
+                let rx = self.num_optional(&map, "rx")?.unwrap_or(0.5);
+                let rz = self.num_optional(&map, "rz")?.unwrap_or(rx as f64) as f32;
+                let start = self.num_optional(&map, "start")?.unwrap_or(-90.0);
+                let end = self.num_optional(&map, "end")?.unwrap_or(90.0);
+                let r = self.num_optional(&map, "r")?.unwrap_or(0.08);
+                positive(r, "r", call.span)?;
+                let segs = match self.num_optional(&map, "segs")? {
+                    Some(value) => count_of(value, 4.0, 4096.0, call.span)?,
+                    None => 24,
+                };
+                let mut path = Vec::with_capacity(segs + 1);
+                for i in 0..=segs {
+                    let t = (start + (end - start) * i as f64 / segs as f64).to_radians();
+                    path.push(Vec3::new(
+                        center.x + rx as f32 * t.cos() as f32,
+                        center.y,
+                        center.z + rz * t.sin() as f32,
+                    ));
+                }
+                let mut geometry = geom::tube_mesh(&path, &[r], 12, false);
+                if let Some(rot) = self.vec3_optional(&map, "rot")? {
+                    geometry.transform(euler_matrix(rot));
+                }
+                if let (Some(z0), Some((min, _))) = (self.num_optional(&map, "z0")?, geometry.bounds()) {
+                    geometry
+                        .transform(Mat4::from_translation(Vec3::new(0.0, 0.0, z0 as f32 - min.z)));
+                }
+                Ok(Value::Mesh(MeshValue::new(geometry, Material::default())))
+            }
             "revolve" | "lathe" => {
                 let map = bind(call, &["profile", "segs"], &["profile", "segs", "z0", "at", "rot"])?;
                 let profile = self.profile_arg(&map, call.span)?;
@@ -1085,6 +1137,41 @@ impl Evaluator {
                     geometry.transform(Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2));
                 }
                 self.placed(geometry, &map, call.span)
+            }
+            "terrain" => {
+                // Sculta's terrain: a heightfield solid from value-noise fbm.
+                let map = bind(
+                    call,
+                    &["sx", "sy", "height"],
+                    &[
+                        "sx", "sy", "height", "res", "seed", "octaves", "ridged", "falloff",
+                        "scale", "flat", "z0", "at", "rot",
+                    ],
+                )?;
+                let sx = self.num_optional(&map, "sx")?.unwrap_or(10.0);
+                let sy = self.num_optional(&map, "sy")?.unwrap_or(sx);
+                let height = self.num_optional(&map, "height")?.unwrap_or(sx * 0.2);
+                let res = self.num_optional(&map, "res")?.unwrap_or(128.0);
+                if !(sx > 0.0 && sy > 0.0 && height > 0.0 && (2.0..=2048.0).contains(&res)) {
+                    return Err(EvalError::new(
+                        "terrain: sizes and height must be positive, res 2..2048",
+                        call.span,
+                    ));
+                }
+                let octaves =
+                    self.num_optional(&map, "octaves")?.unwrap_or(6.0).clamp(1.0, 12.0) as usize;
+                let ridged = self.num_optional(&map, "ridged")?.unwrap_or(0.0);
+                let falloff = self.num_optional(&map, "falloff")?.unwrap_or(0.0);
+                let feature = self.num_optional(&map, "scale")?.unwrap_or(0.0);
+                let seed = self.num_optional(&map, "seed")?.unwrap_or(0.0);
+                let flat = self.vec3_optional(&map, "flat")?.unwrap_or(Vec3::ZERO);
+                self.placed(
+                    geom::terrain_mesh(
+                        sx, sy, height, res as usize, seed, octaves, ridged, falloff, feature, flat,
+                    ),
+                    &map,
+                    call.span,
+                )
             }
             "sweep" => {
                 let map = bind(
@@ -1338,6 +1425,44 @@ impl Evaluator {
                     self.vars.remove(i);
                 }
                 Ok(Value::None)
+            }
+            "volume" => {
+                let map = bind(call, &["part"], &["part"])?;
+                let part = self.mesh_arg(&map, "part", call.span)?;
+                Ok(Value::Num(part.geometry.stats().volume))
+            }
+            "bbox" => {
+                let map = bind(call, &["part"], &["part"])?;
+                let part = self.mesh_arg(&map, "part", call.span)?;
+                let (lo, hi) = part.geometry.bounds().unwrap_or_default();
+                Ok(Value::List(vec![point_value(lo), point_value(hi)]))
+            }
+            "print" => {
+                let args = self.eval_args(call)?;
+                let mut line = String::new();
+                for value in &args.pos {
+                    line.push_str(&show(value));
+                    line.push(' ');
+                }
+                self.log.push(line);
+                Ok(Value::None)
+            }
+            "section" => {
+                let map = bind(call, &["part", "z"], &["part", "z"])?;
+                let part = self.mesh_arg(&map, "part", call.span)?;
+                let z = self.num_optional(&map, "z")?.unwrap_or(0.0);
+                let (area, loops) = ops::section(&part.geometry, z);
+                self.log
+                    .push(format!("section z={}: area={:.4} loops={}", fmt_num(z), area, loops));
+                Ok(Value::List(vec![Value::Num(area), Value::Num(loops as f64)]))
+            }
+            "clearance" => {
+                let map = bind(call, &["a", "b"], &["a", "b"])?;
+                let a = self.mesh_arg(&map, "a", call.span)?;
+                let b = self.mesh_arg(&map, "b", call.span)?;
+                let d = ops::clearance(&a.geometry, &b.geometry, 1e300);
+                self.log.push(format!("clearance: {d:.4}"));
+                Ok(Value::Num(d))
             }
             // ------------------------------------------------------ animation
             "rig" => self.make_rig(call),
@@ -1669,7 +1794,7 @@ impl Evaluator {
                 self.mesh_value_union(value.clone(), call.span).map(Value::Mesh)
             }
             "move" | "translate" | "rot" | "rotate" | "scale" | "add" | "cut" | "subtract"
-            | "difference" | "intersect" | "union" | "mat" | "material" | "bevel" | "fillet"
+            | "difference" | "intersect" | "union" | "mat" | "material" | "color" | "bevel" | "fillet"
             | "chamfer" | "mirror" | "array" | "radial" | "shell" | "solidify" | "hollow"
             | "subsurf" | "subdivide" | "align" | "align_z0" | "on" | "offset" | "deform" => {
                 Err(EvalError::new(
@@ -1969,15 +2094,15 @@ impl Evaluator {
                     call,
                     &["name"],
                     &[
-                        "name", "color", "metallic", "roughness", // stored
+                        "name", "color", "alpha", "metallic", "roughness", // stored
                         "emission", "emissive", "transmission", "ior", "clearcoat", "sheen",
                         "clearcoat_roughness", "sheen_roughness", "sheen_color",
-                        "scale", "alpha", "depth", "shader", "color2", "bump", // checked, not stored
+                        "scale", "depth", "shader", "color2", "bump", // checked, not stored
                     ],
                 )?;
                 // These material fields are evaluated (so errors still surface)
                 // but have no effect yet.
-                for key in ["scale", "alpha", "depth", "shader", "color2", "bump"] {
+                for key in ["scale", "depth", "shader", "color2", "bump"] {
                     if let Some((expr, _)) = map.get(key) {
                         let _ = self.eval_expr(expr)?;
                     }
@@ -2041,6 +2166,40 @@ impl Evaluator {
                 if let Some((expr, span)) = map.get("sheen_color") {
                     let value = self.eval_expr(expr)?;
                     mesh.material.sheen_color = parse_color(&value, *span)?;
+                }
+                if let Some(alpha) = self.num_optional(&map, "alpha")? {
+                    mesh.material.alpha = alpha.clamp(0.0, 1.0) as f32;
+                }
+            }
+            "color" => {
+                // Sculta's color(r,g,b,a): sets only the colour (and alpha),
+                // leaving the rest of the material as it is.
+                let map = bind(call, &["r", "g", "b", "a"], &["r", "g", "b", "a", "alpha"])?;
+                let color = match map.get("r") {
+                    Some((expr, span)) => {
+                        let value = self.eval_expr(expr)?;
+                        match &value {
+                            Value::Num(_) => {
+                                let r = as_num(&value).unwrap();
+                                let g = self.num_optional(&map, "g")?.unwrap_or(0.8);
+                                let b = self.num_optional(&map, "b")?.unwrap_or(0.8);
+                                parse_color(
+                                    &Value::Tuple(vec![
+                                        Value::Num(r),
+                                        Value::Num(g),
+                                        Value::Num(b),
+                                    ]),
+                                    *span,
+                                )?
+                            }
+                            other => parse_color(other, *span)?,
+                        }
+                    }
+                    None => [0.8, 0.8, 0.8],
+                };
+                mesh.material.color = color;
+                if let Some(alpha) = self.num_optional(&map, "a")?.or(self.num_optional(&map, "alpha")?) {
+                    mesh.material.alpha = alpha.clamp(0.0, 1.0) as f32;
                 }
             }
             other => {
@@ -3170,7 +3329,7 @@ impl Evaluator {
             "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "floor",
             "ceil", "round", "radians", "rad", "degrees", "deg", "exp", "log", "pow", "rand",
             "int", "float", "lerp", "ease", "clamp", "min", "max", "len", "sum", "range",
-            "linspace", "resample", "spline", "str", "zip",
+            "linspace", "resample", "spline", "bezier", "str", "zip",
         ];
         if !NAMES.contains(&call.name.as_str()) {
             return Ok(None);
@@ -3337,6 +3496,31 @@ impl Evaluator {
                 let closed = args.named.get("closed").is_some_and(truthy);
                 let out = spline_path(&points, n, closed);
                 return Ok(Some(Value::List(out.iter().map(|p| point_value(*p)).collect())));
+            }
+            "bezier" => {
+                // A Bezier curve through the control points, de Casteljau at
+                // each of segs + 1 parameters.
+                let Some(control) = args.get(0, "points").and_then(to_pts3) else {
+                    return Err(EvalError::new("bezier: needs 2 or more control points", span));
+                };
+                if control.len() < 2 {
+                    return Err(EvalError::new("bezier: needs 2 or more control points", span));
+                }
+                let n = count_of(args.opt_num(1, "segs", span)?.unwrap_or(24.0), 4.0, 128.0, span)?;
+                let mut out = Vec::with_capacity(n + 1);
+                for i in 0..=n {
+                    let t = i as f32 / n as f32;
+                    let mut work = control.clone();
+                    let mut k = work.len();
+                    while k > 1 {
+                        for j in 0..k - 1 {
+                            work[j] = work[j].lerp(work[j + 1], t);
+                        }
+                        k -= 1;
+                    }
+                    out.push(point_value(work[0]));
+                }
+                return Ok(Some(Value::List(out)));
             }
             "str" => Value::Str(args.pos.first().map(show).unwrap_or_else(|| "none".into())),
             "zip" => match (args.pos.first(), args.pos.get(1)) {
@@ -5486,5 +5670,97 @@ mod tests {
         // A bad value is an error naming the option.
         let err = eval_src("a = box(1,1,1) | mat(sheen_color=1)").unwrap_err();
         assert!(err.to_string().contains("colour must be"), "{err}");
+    }
+
+    #[test]
+    fn color_sets_only_the_colour() {
+        let out = eval_src("a = box(1,1,1) | mat(\"gold\") | color(1, 0, 0)").unwrap();
+        assert_eq!(out.parts[0].material.color, [1.0, 0.0, 0.0]);
+        // The preset's look stays: color only touches the colour.
+        assert_eq!(out.parts[0].material.metallic, 1.0);
+        let out = eval_src("a = box(1,1,1) | color(\"#00ff00\", alpha=0.5)").unwrap();
+        assert_eq!(out.parts[0].material.color, [0.0, 1.0, 0.0]);
+        assert_eq!(out.parts[0].material.alpha, 0.5);
+        let out = eval_src("a = box(1,1,1) | color((0, 0, 1))").unwrap();
+        assert_eq!(out.parts[0].material.color, [0.0, 0.0, 1.0]);
+        // A tuple and a hex string agree here as everywhere.
+        let out = eval_src("a = box(1,1,1) | color((0.5, 0.25, 1))\nb = box(1,1,1) | color(\"#8040ff\")").unwrap();
+        for (x, y) in out.parts[0].material.color.iter().zip(out.parts[1].material.color) {
+            assert!((x - y).abs() <= 1.0 / 255.0 + 1e-7);
+        }
+    }
+
+    #[test]
+    fn geometry_queries_and_the_log() {
+        let out = eval_src(
+            "m = box(1, 2, 3)\n\
+             v = volume(m)\n\
+             e = bbox(m)\n\
+             print(\"hello\", 2)\n\
+             s = section(m, 0)\n\
+             d = clearance(m, box(1, 2, 3) | move(4, 0, 0))",
+        )
+        .unwrap();
+        assert!((var_num(&out, "v") - 6.0).abs() < 1e-6);
+        let Value::List(extent) = out.vars.get("e").unwrap() else {
+            panic!("bbox is a list of two points")
+        };
+        assert_eq!(extent.len(), 2);
+        let Value::Tuple(lo) = &extent[0] else { panic!("a point") };
+        assert_eq!(lo.iter().map(|x| as_num(x).unwrap()).collect::<Vec<_>>(), [-0.5, -1.0, -1.5]);
+        // The 1 x 2 footprint at z = 0, one loop.
+        let Value::List(s) = out.vars.get("s").unwrap() else { panic!("section is a list") };
+        assert!((as_num(&s[0]).unwrap() - 2.0).abs() < 1e-5);
+        assert_eq!(as_num(&s[1]).unwrap(), 1.0);
+        // The 3 m gap between the boxes (x 0.5 to 3.5).
+        assert!((var_num(&out, "d") - 3.0).abs() < 1e-4);
+        // print and the query lines are the log, in order.
+        assert_eq!(out.log.len(), 3, "{:?}", out.log);
+        assert_eq!(out.log[0], "hello 2 ");
+        assert_eq!(out.log[1], "section z=0: area=2.0000 loops=1");
+        assert!(out.log[2].starts_with("clearance: 3"), "{:?}", out.log);
+    }
+
+    #[test]
+    fn arc_tube_follows_an_arc_and_bezier_curves_through_its_controls() {
+        // A half circle arc from (1, 0) over the top to (-1, 0): a tube whose box
+        // spans x -1..1 and z 0..1 plus the tube radius.
+        let out = eval_src("a = arc_tube((0, 0, 0), 1, start=0, end=180, r=0.1, segs=16)").unwrap();
+        let (lo, hi) = out.parts[0].geometry.bounds().unwrap();
+        assert!(lo.x < -1.0 && hi.x > 1.0, "{lo:?} {hi:?}");
+        assert!((hi.z - 1.1).abs() < 1e-3, "{hi:?}");
+        assert!(out.parts[0].geometry.stats().watertight());
+        // bezier runs through the control points at its ends, within the hull.
+        let out = eval_src(
+            "p = bezier([(0, 0, 0), (1, 2, 0), (2, 0, 0)], segs=8)\nfirst = p[0]\nlast = p[-1]\ncount = len(p)",
+        )
+        .unwrap();
+        assert_eq!(var_num(&out, "count"), 9.0);
+        let first = &out.vars.get("first").unwrap();
+        let Value::Tuple(first) = first else { panic!("a point") };
+        assert!(as_num(&first[0]).unwrap().abs() < 1e-6 && as_num(&first[1]).unwrap().abs() < 1e-6);
+        let Value::Tuple(last) = out.vars.get("last").unwrap() else { panic!("a point") };
+        assert!((as_num(&last[0]).unwrap() - 2.0).abs() < 1e-6);
+        // The midpoint of a symmetric curve is its average height (0.5 * 2).
+        let out = eval_src("p = bezier([(0, 0, 0), (1, 2, 0), (2, 0, 0)], segs=4)\nmid = p[2]").unwrap();
+        let Value::Tuple(mid) = out.vars.get("mid").unwrap() else { panic!("a point") };
+        assert!((as_num(&mid[1]).unwrap() - 1.0).abs() < 1e-6, "{mid:?}");
+    }
+
+    #[test]
+    fn terrain_builds_a_heightfield_part() {
+        let out = eval_src("t = terrain(4, 4, 0.5, res=12)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.shells, 1);
+        assert!(s.triangles > 100, "{s:?}");
+        // The default height is a fifth of sx, and bad sizes are refused.
+        let big = eval_src("t = terrain(10, 4)").unwrap();
+        let hi = big.parts[0].geometry.bounds().unwrap().1.z;
+        assert!((hi - 2.0).abs() < 1e-3, "default height {}", hi);
+        let err = eval_src("t = terrain(0, 4)").unwrap_err();
+        assert!(err.to_string().contains("terrain"), "{err}");
+        let err = eval_src("t = terrain(4, 4, 1, res=1)").unwrap_err();
+        assert!(err.to_string().contains("res 2..2048"), "{err}");
     }
 }

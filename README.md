@@ -24,16 +24,16 @@ y4m), with the geometry checks Bob-style tools report.
 - Shapes: `box`, `cylinder` (alias `cyl`), `cone`, `sphere`, `icosphere`, `torus`, `tube`,
   `revolve`, `pipe` (hollow cylinder), `polygon` (regular prism), `extrude2d` (an outline
   extruded between two z values, with optional `holes=`), `sweep`, `loft`, `sheet`,
-  `text3d`, `gear`, `thread` and `plane`, with Bob's defaults, `axis=x|y|z`, `z0=`,
-  `at=` and `rot=`. Sculta's shape names work too: `cube`, `uvsphere`, `lathe`, `ngon`,
-  `tube_cyl`, `prism`, `text`, `helix`. `load("file.obj")` (alias `import`) reads an OBJ
-  or STL mesh from disk, `yup=true` rotating Y-up into Z-up.
+  `text3d`, `gear`, `thread`, `plane`, `arc_tube` and `terrain`, with Bob's defaults,
+  `axis=x|y|z`, `z0=`, `at=` and `rot=`. Sculta's shape names work too: `cube`, `uvsphere`,
+  `lathe`, `ngon`, `tube_cyl`, `prism`, `text`, `helix`. `load("file.obj")` (alias `import`)
+  reads an OBJ or STL mesh from disk, `yup=true` rotating Y-up into Z-up.
 - Operations: `move`, `rot`, `scale`, `add` (boolean union), `union`, `cut`,
   `intersect` (true booleans, all taking `at=`), `join` (plain merge), `bevel` (and `fillet`,
   the same cut with a rounded default), `shell`/`solidify`, `offset`, `deform` (bend, twist,
   taper, lattice, curve), `subsurf`, `mirror`, `array`, `radial`, `align`/`on`/`align_z0`,
-  `smooth`/`flat` shading, `mat` with Bob's named presets, `inst` copies and `group` (a GLB
-  node hierarchy).
+  `smooth`/`flat` shading, `mat` with Bob's named presets, `color` (colour only), `inst`
+  copies and `group` (a GLB node hierarchy).
 - Runtime names: `units("mm")` records the scene's unit (geometry stays metres, as in Bob),
   `del("name")` drops a part and its variable, and `t`, `frame`, `frames`, `fps` are the
   animation time (a still is frame 0 of 1 at 30 fps; during `render(frames=N)` they are live).
@@ -45,7 +45,12 @@ y4m), with the geometry checks Bob-style tools report.
   KeyframeSequence JSON the Studio R6 bridge reads; `render(frames=N)` renders numbered
   PNG frames or a GIF/y4m.
 - Math: `sqrt sin cos tan asin acos atan atan2 abs floor ceil round radians degrees exp log
-  pow int float min max len sum range linspace clamp lerp ease rand spline resample str zip`.
+  pow int float min max len sum range linspace clamp lerp ease rand spline bezier resample
+  str zip`.
+- Checks as values: `volume(part)` and `bbox(part)` return numbers and points,
+  `section(part, z)` returns `[area, loops]`, `clearance(a, b)` the nearest distance, and
+  `section`, `clearance` and `print(...)` write their lines to the run's log (printed, and
+  in the JSON's `log`).
 - Scene commands configure the built-in path tracer: `light` (point, area, sun),
   `sun`, `camera`, `world`/`sky`, `ground` and `render` (size, samples, bounces,
   clamp, exposure, seed, threads, tonemap). `group(...)` tags the parts
@@ -137,6 +142,11 @@ shapes      box(w, d=w, h=d, z0=, at=, rot=)   centred in X/Y; z0= sets the bott
             thread(r_minor, r_major=1.15*r_minor, pitch=0.3*r_minor, turns=4, segs=28)
                                           screw thread, also spelled helix
             plane(sx=1, sy=sx, t=0.001)    thin slab
+            load(path, yup=false)          an OBJ or STL mesh from disk; also import
+            arc_tube(center, rx, rz=rx, start=-90, end=90, r=0.08, segs=)
+                                          a tube along an elliptical arc
+            terrain(sx=10, sy=sx, height=sx*0.2, res=128, seed=, octaves=6,
+                    ridged=, falloff=, scale=, flat=)   noise heightfield solid
             every shape takes z0=, at=(x,y,z)|[points] and rot=(rx,ry,rz)
 
 operations  move(x, y, z)
@@ -165,6 +175,7 @@ operations  move(x, y, z)
             mat(name|color=, metallic=, roughness=, emissive=, emission=,
                 transmission=, ior=, clearcoat=, clearcoat_roughness=, sheen=,
                 sheen_roughness=, sheen_color=)
+            color(r, g, b, alpha=)          set only the colour (a tuple or "#rrggbb")
             inst(part, at=, rot=, scale=, name=)   copies as name_0, name_1, ... (a count)
             units("m"|"cm"|"mm"|"um"|"in"|"ft")   the scene's unit name (geometry stays metres)
             del("name")                   drop a part and its variable
@@ -203,7 +214,12 @@ animation   rig("r6") rig("r15")     a blocky character rig; joints(r) lists the
 
 math        sqrt sin cos tan asin acos atan atan2 abs floor ceil round radians degrees
             exp log pow int float min max len sum range linspace clamp lerp ease
-            rand(i, seed=0) spline(pts, n=8) resample(pts, segs=24)
+            rand(i, seed=0) spline(pts, n=8) bezier(pts, segs=24) resample(pts, segs=24)
+
+checks      volume(part) bbox(part)     the solid's volume; its [min, max] corner points
+            section(part, z)           [area, loops] where the plane z cuts it
+            clearance(a, b)            the nearest distance between two parts
+            print(...)                 section, clearance and print write lines to the log
 ```
 
 For `revolve`, run the profile counter-clockwise in the `(r, z)` plane (solid on the left) to get
@@ -263,7 +279,7 @@ plus `verts`, `tris` and `surface_area` (full only, as in Bob), and the `lights`
 `written` and `render` summaries when
 there is something to report. `--full` implies `--json` and keeps every field, with exact
 numbers and `eval_ms`. bobeRS adds `script`, `set`, `units` and a `material` object;
-it has no `log`, `open_at` or material-name data (see Known limits). `--quiet`/`-q` silences a run (files are still written; as in Bob it also silences
+it has no `open_at` or material-name data (see Known limits). `--quiet`/`-q` silences a run (files are still written; as in Bob it also silences
 `--json`).
 `--out-dir DIR` is Bob's batch: every script (and every `--variant` of it) runs and writes
 `DIR/<stem>.<ext>` (`DIR/<stem>_<k>.<ext>` for variant k), with one JSON line per run;
@@ -976,9 +992,10 @@ The project itself is MIT licensed.
 - `deform` follows Sculta's five modes, but its shading is angle-based (35 degrees) rather
   than Bob's per-face normals, and `offset` welds through the plane solve without Bob's
   separate report of folded faces.
-- `sweep`, `loft`, `sheet`, `text3d`, `gear` and `thread` follow Sculta's parameters and
-  checks, but they are shaded at an angle (35 degrees) rather than Bob's exact per-face
-  normals, and `thread` caps its ends flat instead of Sculta's exact cap faces.
+- `sweep`, `loft`, `sheet`, `text3d`, `gear`, `thread`, `arc_tube` and `terrain` follow
+  Sculta's parameters and checks, but they are shaded at an angle (35 degrees; terrain at
+  70) rather than Bob's exact per-face normals, and `thread` caps its ends flat instead of
+  Sculta's exact cap faces.
 - `smooth()`/`flat()` are applied to vertex normals: `flat()` splits vertices per face (so
   counts grow), and `smooth(angle)` averages normals at shared positions within the angle.
 - Error positions use Bob's 1-based line and byte column, but render as `line:column:` rather
@@ -995,7 +1012,7 @@ The project itself is MIT licensed.
 - CLI parity is partial. A `--variant` with `--out` keeps bobeRS's numbered
   outputs instead of Bob's batch error, and `inspect` reads OBJ and STL only
   (no GLB/3MF/STEP).
-  The JSON has no `log`, `open_at` (where a leak is) or material
+  The JSON has no `open_at` (where a leak is) or material
   name (`material` is a bobeRS object of colour/metallic/roughness), and its numbers are
   full-precision serde_json while Bob's compact form rounds to 4 significant digits
   (`--full` is exact in both).
@@ -1009,4 +1026,4 @@ The project itself is MIT licensed.
 3. **Animation, deeper**: IK, physics, smooth skin weights, and an MCP server so agents can
    drive Studio directly.
 4. **CLI parity, remaining**: the JSON fields the
-   base has no data for (`log`, `open_at`, material names).
+   base has no data for (`open_at`, material names).

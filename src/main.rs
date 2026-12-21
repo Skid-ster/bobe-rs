@@ -62,6 +62,10 @@ shapes      box(w, d=w, h=d, z0=, at=, rot=)   centred in X/Y; z0= sets the bott
                                           screw thread, also spelled helix
             plane(sx=1, sy=sx, t=0.001)    thin slab
             load(path, yup=false)          an OBJ or STL mesh from disk; also import
+            arc_tube(center, rx, rz=rx, start=-90, end=90, r=0.08, segs=)
+                                          a tube along an elliptical arc
+            terrain(sx=10, sy=sx, height=sx*0.2, res=128, seed=, octaves=6,
+                    ridged=, falloff=, scale=, flat=)   noise heightfield solid
             every shape takes z0=, at=(x,y,z)|[points] and rot=(rx,ry,rz)
 
 operations  move(x, y, z)                  translate
@@ -95,6 +99,7 @@ operations  move(x, y, z)                  translate
             mat(name|color=, metallic=, roughness=, emissive=, emission=,
                 transmission=, ior=, clearcoat=, clearcoat_roughness=, sheen=,
                 sheen_roughness=, sheen_color=)
+            color(r, g, b, alpha=)          set only the colour (a tuple or "#rrggbb")
                                           presets: steel gold copper glass ceramic wood ...
             inst(part, at=, rot=, scale=, name=)   copies as name_0, name_1, ... (a count)
             units("m"|"cm"|"mm"|"um"|"in"|"ft")   the scene's unit name (geometry stays metres)
@@ -134,7 +139,12 @@ scene       light("point"|"area"|"sun", at=, look=|dir=, color=, power=, size=, 
 
 math        sqrt sin cos tan asin acos atan atan2 abs floor ceil round radians degrees
             exp log pow int float min max len sum range linspace clamp lerp ease
-            rand(i, seed=0) spline(pts, n=8) resample(pts, segs=24)
+            rand(i, seed=0) spline(pts, n=8) bezier(pts, segs=24) resample(pts, segs=24)
+
+checks      volume(part) bbox(part)     the solid's volume; its [min, max] corner points
+            section(part, z)           [area, loops] where the plane z cuts it
+            clearance(a, b)            the nearest distance between two parts
+            print(...)                 section, clearance and print write lines to the log
 
 units       metres, Z up, degrees
 
@@ -510,6 +520,9 @@ fn eval_run(plan: &Plan, o: &Options, source: &Result<String, String>) -> Result
         }
         if output.units != "m" {
             println!("units: {}", output.units);
+        }
+        for line in &output.log {
+            println!("{line}");
         }
     }
     if !plan.quiet && !plan.json {
@@ -1024,6 +1037,9 @@ fn output_json(
         parts.insert(part.display_name(i), part_json(part, plan.full));
     }
     map.insert("parts".into(), parts.into());
+    if !output.log.is_empty() || plan.full {
+        map.insert("log".into(), serde_json::json!(output.log));
+    }
     map.insert("units".into(), output.units.clone().into());
     if plan.full || !output.scene.lights.is_empty() {
         map.insert("lights".into(), output.scene.lights.len().into());
