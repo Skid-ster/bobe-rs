@@ -2128,19 +2128,6 @@ impl Evaluator {
                         boolean::boolean(&mesh.geometry, &tool.geometry, BoolOp::Union).map_err(
                             |error| EvalError::new(format!("`add` failed: {error}"), call.span),
                         )?;
-                    // A part has one material: say when the tool's is dropped,
-                    // as Bob does (only a named tool material is worth saying).
-                    let (tool_name, kept_name) =
-                        (&tool.material.name, &mesh.material.name);
-                    if tool_name != "default" && tool_name != kept_name {
-                        let warning = format!(
-                            "line {}: add: mat \"{}\" lost, the union keeps \"{}\"",
-                            call.span.line, tool_name, kept_name
-                        );
-                        if !self.warnings.contains(&warning) {
-                            self.warnings.push(warning);
-                        }
-                    }
                 }
             }
             "cut" | "intersect" | "union" | "subtract" | "difference" => {
@@ -6110,6 +6097,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+        // add and union share the one warning: the same loss is said once.
+        let out = eval_src(
+            "box(1,1,1) | add(box(1,1,1) | move(0,0,0.5) | mat(\"gold\")) | union(box(1,1,1) | move(0,0,0.25) | mat(\"gold\"))",
+        )
+        .unwrap();
+        assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+        assert_eq!(
+            out.warnings[0],
+            "line 1: add: mat \"gold\" lost, the union keeps \"default\""
+        );
         // A cut keeps the base material silently, as in Bob.
         let out = eval_src("box(1,1,1) | cut(box(1,1,1) | move(0,0,0.5) | mat(\"gold\"))").unwrap();
         assert!(out.warnings.is_empty(), "{:?}", out.warnings);
