@@ -36,6 +36,50 @@ fn scratch_dir() -> PathBuf {
     dir
 }
 
+/// One skinned mesh's per-vertex (joint slot, weight) pairs with zero weights
+/// dropped, from a GLB's `JOINTS_0`/`WEIGHTS_0` accessors. Every vertex's
+/// weights must sum to 1.
+fn skin_weights(bytes: &[u8], document: &serde_json::Value, mesh: usize) -> Vec<Vec<(usize, f32)>> {
+    let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let bin_header = 20 + json_len + 8;
+    let attributes = &document["meshes"][mesh]["primitives"][0]["attributes"];
+    let range = |accessor: usize| {
+        let view = &document["bufferViews"]
+            [document["accessors"][accessor]["bufferView"].as_u64().unwrap() as usize];
+        (
+            bin_header + view["byteOffset"].as_u64().unwrap() as usize,
+            document["accessors"][accessor]["count"].as_u64().unwrap() as usize,
+        )
+    };
+    let (joints_at, count) = range(attributes["JOINTS_0"].as_u64().unwrap() as usize);
+    let (weights_at, weights_count) = range(attributes["WEIGHTS_0"].as_u64().unwrap() as usize);
+    assert_eq!(count, weights_count);
+    (0..count)
+        .map(|i| {
+            let mut sum = 0.0f32;
+            let mut entries = Vec::new();
+            for k in 0..4 {
+                let joint = u16::from_le_bytes(
+                    bytes[joints_at + 8 * i + 2 * k..joints_at + 8 * i + 2 * k + 2]
+                        .try_into()
+                        .unwrap(),
+                ) as usize;
+                let weight = f32::from_le_bytes(
+                    bytes[weights_at + 16 * i + 4 * k..weights_at + 16 * i + 4 * k + 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                sum += weight;
+                if weight > 1e-6 {
+                    entries.push((joint, weight));
+                }
+            }
+            assert!((sum - 1.0).abs() < 1e-5, "vertex {i} weights sum to {sum}");
+            entries
+        })
+        .collect()
+}
+
 #[test]
 fn base_example_builds_a_saucer_and_a_mug() {
     let parts = build_example();
@@ -337,55 +381,57 @@ fn rig_glb_exports_the_joint_hierarchy() {
     }
 
     // The skin is smooth, not rigid: the head's bottom ring (the neck seam)
-    // blends half Torso and half Head, and every vertex's weights sum to 1.
-    let bin_header = 20 + json_len + 8;
-    let accessor_range = |accessor: usize| {
-        let view = &document["bufferViews"]
-            [document["accessors"][accessor]["bufferView"].as_u64().unwrap() as usize];
-        (
-            bin_header + view["byteOffset"].as_u64().unwrap() as usize,
-            document["accessors"][accessor]["count"].as_u64().unwrap() as usize,
-        )
-    };
+    // blends half Torso and half Head.
     let head_mesh = nodes.iter().position(|n| n["name"] == "Head" && n.get("mesh").is_some()).unwrap();
-    let mesh = nodes[head_mesh]["mesh"].as_u64().unwrap() as usize;
-    let attributes = &document["meshes"][mesh]["primitives"][0]["attributes"];
-    let joints_accessor = attributes["JOINTS_0"].as_u64().unwrap() as usize;
-    let weights_accessor = attributes["WEIGHTS_0"].as_u64().unwrap() as usize;
-    let (joints_at, count) = accessor_range(joints_accessor);
-    let (weights_at, weights_count) = accessor_range(weights_accessor);
-    assert_eq!(count, weights_count);
+    let weights =
+        skin_weights(&glb_bytes, &document, nodes[head_mesh]["mesh"].as_u64().unwrap() as usize);
     let torso_joint = joints.iter().position(|j| *j == index("Torso")).unwrap();
-    let mut blended = 0;
-    for i in 0..count {
-        let mut sum = 0.0f32;
-        let mut entries: Vec<(usize, f32)> = Vec::new();
-        for k in 0..4 {
-            let joint = u16::from_le_bytes(
-                glb_bytes[joints_at + 8 * i + 2 * k..joints_at + 8 * i + 2 * k + 2]
-                    .try_into()
-                    .unwrap(),
-            ) as usize;
-            let weight = f32::from_le_bytes(
-                glb_bytes[weights_at + 16 * i + 4 * k..weights_at + 16 * i + 4 * k + 4]
-                    .try_into()
-                    .unwrap(),
-            );
-            sum += weight;
-            if weight > 1e-6 {
-                entries.push((joint, weight));
-            }
-        }
-        assert!((sum - 1.0).abs() < 1e-5, "vertex {i} weights sum to {sum}");
-        if entries.len() == 2 {
-            blended += 1;
-            let mut slots: Vec<usize> = entries.iter().map(|(slot, _)| *slot).collect();
-            slots.sort();
-            assert_eq!(slots, vec![torso_joint, head_joint], "vertex {i}");
-            assert!((entries[0].1 - 0.5).abs() < 1e-5, "vertex {i}: {:?}", entries);
-        }
+    let blended: Vec<&Vec<(usize, f32)>> =
+        weights.iter().filter(|entries| entries.len() == 2).collect();
+    assert!(blended.len() >= 4, "the neck seam should blend, got {}", blended.len());
+    for entries in blended {
+        let mut slots: Vec<usize> = entries.iter().map(|(slot, _)| *slot).collect();
+        slots.sort();
+        assert_eq!(slots, vec![torso_joint, head_joint]);
+        assert!((entries[0].1 - 0.5).abs() < 1e-5, "{entries:?}");
     }
-    assert!(blended >= 4, "the neck seam should blend, got {blended} vertices");
+}
+
+#[test]
+fn r15_glb_blends_at_the_elbow() {
+    // The R15 tree has real elbows and knees, where a smooth skin matters
+    // most: the upper arm's bottom ring shares the elbow with the lower arm.
+    let source = "r = rig(\"r15\")";
+    let program = parser::parse_program(&lexer::tokenize(source).unwrap()).unwrap();
+    let output = eval::eval(&program).unwrap();
+    assert_eq!(output.parts.len(), 15);
+    let skin = output.skin.as_ref().expect("the R15 rig carries a skin");
+    let glb_bytes = glb::export_glb_scene_with_skin(&output.parts, &output.group_pivots, Some(skin));
+    let json_len = u32::from_le_bytes(glb_bytes[12..16].try_into().unwrap()) as usize;
+    let document: serde_json::Value = serde_json::from_slice(&glb_bytes[20..20 + json_len]).unwrap();
+    let nodes = document["nodes"].as_array().unwrap();
+    let joints: Vec<u64> =
+        document["skins"][0]["joints"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    assert_eq!(joints.len(), 16, "HRP plus 15 parts");
+    let slot = |name: &str| {
+        joints.iter().position(|joint| nodes[*joint as usize]["name"] == name).unwrap()
+    };
+    let mesh = nodes
+        .iter()
+        .position(|n| n["name"] == "LeftUpperArm" && n.get("mesh").is_some())
+        .unwrap();
+    let weights = skin_weights(
+        &glb_bytes,
+        &document,
+        nodes[mesh]["mesh"].as_u64().unwrap() as usize,
+    );
+    let (shoulder, elbow) = (slot("LeftUpperArm"), slot("LeftLowerArm"));
+    let at_elbow = weights.iter().filter(|entries| {
+        entries.len() == 2
+            && entries.iter().any(|(joint, _)| *joint == elbow)
+            && entries.iter().any(|(joint, _)| *joint == shoulder)
+    });
+    assert!(at_elbow.count() >= 4, "the elbow seam should blend: {weights:?}");
 }
 
 /// The render milestone: a scene traced on the CPU writes a real PNG, and the
