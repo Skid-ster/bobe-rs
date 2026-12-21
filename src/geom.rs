@@ -1734,7 +1734,8 @@ mod tests {
     }
 
     #[test]
-    fn terrain_is_a_watertight_heightfield() {        let g = terrain_mesh(10.0, 6.0, 1.0, 32, 0.0, 6, 0.0, 0.1, 0.0, Vec3::ZERO);
+    fn terrain_is_a_watertight_heightfield() {
+        let g = terrain_mesh(10.0, 6.0, 1.0, 32, 0.0, 6, 0.0, 0.1, 0.0, Vec3::ZERO);
         let s = g.stats();
         assert!(s.watertight(), "{s:?}");
         assert_eq!(s.shells, 1);

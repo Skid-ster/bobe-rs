@@ -5462,7 +5462,8 @@ mod tests {
     }
 
     #[test]
-    fn load_reads_a_mesh_file_and_turns_y_up() {        let dir = std::env::temp_dir().join(format!("bobe-rs-eval-load-{}", std::process::id()));
+    fn load_reads_a_mesh_file_and_turns_y_up() {
+        let dir = std::env::temp_dir().join(format!("bobe-rs-eval-load-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tri.obj");
         std::fs::write(&path, "v 0 0 0\nv 0 1 0\nv 1 0 0\nf 1 2 3\n").unwrap();
