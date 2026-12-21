@@ -3825,10 +3825,16 @@ mod tests {
         let out = eval_src("m = sphere(0.5) | bevel(all, 0.1)").unwrap();
         assert!(out.parts[0].geometry.stats().watertight());
 
-        // Non-convex solids are refused rather than silently left alone.
-        let err = eval_src("m = box(1, 1, 1) | add(box(1, 1, 1) | move(0.5, 0, 0)) | bevel(all, 0.1)")
+        // Non-convex solids take Bob's general path instead of being refused.
+        let out = eval_src("m = torus(1, 0.25, segs=8, rings=4) | bevel(all, 0.05)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.genus, Some(1));
+
+        // An open mesh is still refused, with a reason.
+        let err = eval_src("m = revolve([(0.5, 0), (1, 0), (1, 1)], 16) | bevel(all, 0.05)")
             .unwrap_err();
-        assert!(err.to_string().contains("only convex solids"), "{err}");
+        assert!(err.to_string().contains("watertight"), "{err}");
     }
 
     #[test]

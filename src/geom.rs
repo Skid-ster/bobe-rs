@@ -216,6 +216,8 @@ impl Geometry {
             }
         }
         let shells = roots.len();
+        // Only vertices a triangle references are part of the surface.
+        let used_vertices = used.iter().filter(|is_used| **is_used).count();
 
         let volume: f64 = self
             .indices
@@ -232,14 +234,14 @@ impl Geometry {
 
         let watertight = boundary_edges == 0 && non_manifold_edges == 0;
         let genus = if watertight && shells == 1 {
-            let chi = welded_positions.len() as i64 - edges.len() as i64 + triangles as i64;
+            let chi = used_vertices as i64 - edges.len() as i64 + triangles as i64;
             if (2 - chi).rem_euclid(2) == 0 { Some((2 - chi) / 2) } else { None }
         } else {
             None
         };
 
         Stats {
-            vertices: welded_positions.len(),
+            vertices: used_vertices,
             triangles,
             boundary_edges,
             non_manifold_edges,
@@ -569,7 +571,7 @@ pub fn polygon_mesh(n: usize, r: f64, h: f64) -> Geometry {
 
 /// Triangulate a simple polygon (counter-clockwise) by ear clipping, returning
 /// index triples. A degenerate outline falls back to a fan.
-fn triangulate_polygon(points: &[(f64, f64)]) -> Vec<[usize; 3]> {
+pub(crate) fn triangulate_polygon(points: &[(f64, f64)]) -> Vec<[usize; 3]> {
     let n = points.len();
     let mut out = Vec::new();
     if n < 3 {

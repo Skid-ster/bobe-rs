@@ -87,8 +87,8 @@ steps" sections are the full list; the biggest items are:
   Animation is the R6/R15 slice: no IK, physics, face tracks or `CurveAnimation`, no
   armature in the GLB (joint group nodes and pivots only), approximate R15 proportions, and
   the Blender bridge ignores bobeRS easing when it bakes frames. There is no MCP server.
-- Bevel only handles convex solids; Bob's boolean-cutter path for non-convex meshes is not
-  implemented, so such parts are refused with an error.
+- Bevel handles non-convex solids through Bob's boolean-cutter path (see the README); an
+  open mesh is still refused, and a bad batch of cutters is skipped rather than forced.
 - One material per part: booleans and `add` keep the left side's material, and `mat` presets
   only cover colour/metallic/roughness/emission.
 - No deform, offset, sweep, loft, sheet, gear, thread or text3d; `extrude2d` takes a simple

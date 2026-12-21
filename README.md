@@ -344,8 +344,11 @@ the added primitives have their own tests: `cube`/`uvsphere`/`lathe`/`ngon`/`tub
 Bevel has its own
 tests: chamfered and rounded boxes (watertight, genus 0, volume shrinks), a top-rim-only cut
 that leaves the bottom footprint, per-selector differences, a chamfered cylinder rim, a width
-clamped instead of emptying the solid, unchanged output when no edge is sharp, a refusal on a
-non-convex solid and the argument errors. The mesh operators have their own tests: a welded box
+clamped instead of emptying the solid, unchanged output when no edge is sharp, an L prism
+rebuilt through the z-prism path (vertical rounding and a rim), a prism with a drilled hole
+whose rim bevel keeps its through-hole, a torus through the boolean-cutter path (genus kept,
+convex cuts shrink it while concave fills grow it), a concave fill that adds material, a
+refusal on an open mesh and the argument errors. The mesh operators have their own tests: a welded box
 topology, open and closed shells (watertight, exact hand volumes, the cavity as a second
 surface, a thickness that does not fit refused), a sheet thickened to its exact volume and a
 solid hollowed, Catmull-Clark counts (six triangles per triangle per level), watertightness,
@@ -697,7 +700,8 @@ bobe-rs/
   src/geom.rs         mesh type, primitives, transforms, mesh checks
   src/ops.rs          shell/solidify, Catmull-Clark subsurf, mirror/array/radial, align
   src/boolean.rs      union/cut/intersect via manifold-rust (MeshGL conversion)
-  src/bevel.rs        edge selection and the convex chamfer/round cut
+  src/bevel.rs        edge selection, the convex chamfer/round cut and the general
+                      boolean-cutter path
   src/eval.rs         evaluator, argument binding, materials, scene commands
   src/export/obj.rs   OBJ writer
   src/export/glb.rs   GLB (binary glTF 2.0) writer
@@ -759,10 +763,13 @@ The project itself is MIT licensed.
   normals that interpolate to zero are rebuilt from the adjacent faces.
 - The fallback for dirty input is Manifold's robust engine, which is correct but can be slow on
   large self-intersecting meshes.
-- Bevel is the documented subset: watertight **convex** solids. The edge selection, profile
-  (chamfer for `segs=1`, circular arc otherwise) and width limits follow Bob, but his
-  boolean-cutter path for non-convex meshes, z-prism rebuilds and concave fills are not
-  implemented, so a non-convex part is refused with an error rather than left un-beveled.
+- Bevel follows Bob's whole path: a convex solid is clipped by the profile planes; any other
+  watertight solid goes through his boolean cutters (edges swept as cutters along chained
+  runs, fills for concave edges), with straight z prisms rebuilt from their outline
+  (rounded verticals, inset rims, or both) and prisms with holes getting their rims
+  rebuilt and the holes cut back through. A batch of cutters is only kept when the
+  boolean keeps the input's shell count and genus (down to single cutters, which are
+  skipped), so the output keeps the input's topology. An open mesh is still refused.
 - `units(...)` only records the scene's unit name, as in Bob: the geometry stays in metres.
   `t`, `frame`, `frames`, `fps` are live during a frame sweep (`render(frames=N)`) and the
   still-frame values otherwise.
@@ -802,15 +809,13 @@ The project itself is MIT licensed.
 
 ## Next steps
 
-1. **Bevel, generalised**: the boolean-cutter path for non-convex solids (edges swept as
-   cutters, fills for concave edges), z-prism rebuilds, and chained edge runs.
-2. **Deform / offset**: Bob's bend, twist, taper, lattice and curve deform, and `offset(t)`.
-3. **Materials**: full PBR options (transmission, ior, clearcoat, sheen, textures),
+1. **Deform / offset**: Bob's bend, twist, taper, lattice and curve deform, and `offset(t)`.
+2. **Materials**: full PBR options (transmission, ior, clearcoat, sheen, textures),
    per-part material warnings on `add`, and sRGB tuple/hex parity everywhere.
-4. **More modelling**: sweep, loft, sheet, gear, thread, text3d, and `extrude2d` holes.
-5. **Renderer depth**: MIS and emissive-mesh light sampling, textures and HDRI,
+3. **More modelling**: sweep, loft, sheet, gear, thread, text3d, and `extrude2d` holes.
+4. **Renderer depth**: MIS and emissive-mesh light sampling, textures and HDRI,
    depth of field, glass, bloom and lens effects, and Bob's physical sky.
-6. **Animation, deeper**: R15 joint data from real avatar descriptions, IK, physics,
+5. **Animation, deeper**: R15 joint data from real avatar descriptions, IK, physics,
    `CurveAnimation`, face tracks, an MCP server so agents can drive Studio directly, and
    armature/skin export in the GLB.
-7. **CLI parity**: batch `--out-dir`, `--ext`, `--json` field-for-field parity with Bob.
+6. **CLI parity**: batch `--out-dir`, `--ext`, `--json` field-for-field parity with Bob.
