@@ -329,61 +329,74 @@ impl Rig {
         }
     }
 
-    /// The fifteen-motor R15 rig. Proportions are a blocky approximation of
-    /// Roblox's avatar; the joint names and the part tree are the real ones.
+    /// The fifteen-motor R15 rig, with Roblox's real part sizes and joint
+    /// frames: the numbers come from Studio's own R15 rig
+    /// (`content/avatar/morpherEditorR15.rbxmx`), rounded to 1e-4 studs.
+    /// The morph left sub-millistud asymmetries between the left and right
+    /// sides, so the left joint values are used for both.
     pub fn r15() -> Self {
         let head = [0.96, 0.80, 0.19];
         let torso = [0.05, 0.41, 0.67];
         let leg = [0.29, 0.59, 0.29];
         let foot = [0.30, 0.22, 0.12];
-        let parts = vec![
-            part("LowerTorso", [2.0, 1.2, 1.0], [0.0, 0.0, 0.0], torso),
-            part("UpperTorso", [2.0, 1.2, 1.0], [0.0, 1.2, 0.0], torso),
-            part("Head", [1.4, 1.0, 1.0], [0.0, 2.3, 0.0], head),
-            part("LeftUpperArm", [1.0, 1.0, 1.0], [-1.4, 1.6, 0.0], head),
-            part("LeftLowerArm", [1.0, 1.0, 1.0], [-1.4, 0.6, 0.0], head),
-            part("LeftHand", [0.8, 0.4, 0.8], [-1.4, -0.3, 0.0], head),
-            part("RightUpperArm", [1.0, 1.0, 1.0], [1.4, 1.6, 0.0], head),
-            part("RightLowerArm", [1.0, 1.0, 1.0], [1.4, 0.6, 0.0], head),
-            part("RightHand", [0.8, 0.4, 0.8], [1.4, -0.3, 0.0], head),
-            part("LeftUpperLeg", [1.0, 1.2, 1.0], [-0.5, -1.2, 0.0], leg),
-            part("LeftLowerLeg", [1.0, 1.2, 1.0], [-0.5, -2.4, 0.0], leg),
-            part("LeftFoot", [1.0, 0.4, 1.6], [-0.5, -3.2, -0.3], foot),
-            part("RightUpperLeg", [1.0, 1.2, 1.0], [0.5, -1.2, 0.0], leg),
-            part("RightLowerLeg", [1.0, 1.2, 1.0], [0.5, -2.4, 0.0], leg),
-            part("RightFoot", [1.0, 0.4, 1.6], [0.5, -3.2, -0.3], foot),
+        // Motor6D frames, Roblox studs: (name, part0, part1, parent, C0, C1).
+        let joints = vec![
+            joint("Root", "HumanoidRootPart", "LowerTorso", None, [0.0, -0.343, 0.0], IDENT_ROT, [0.0, -0.196, 0.0]),
+            joint("Waist", "LowerTorso", "UpperTorso", Some("Root"), [0.0, 0.196, 0.0], IDENT_ROT, [0.0, -0.784, 0.0]),
+            joint("Neck", "UpperTorso", "Head", Some("Waist"), [0.0, 0.784, 0.0], IDENT_ROT, [0.0, -0.5, 0.0]),
+            joint("LeftShoulder", "UpperTorso", "LeftUpperArm", Some("Waist"), [-1.0, 0.5518, 0.0], IDENT_ROT, [0.5, 0.3864, 0.0]),
+            joint("LeftElbow", "LeftUpperArm", "LeftLowerArm", Some("LeftShoulder"), [0.0, -0.3274, 0.0], IDENT_ROT, [0.0, 0.2535, 0.0]),
+            joint("LeftWrist", "LeftLowerArm", "LeftHand", Some("LeftElbow"), [0.0, -0.4909, 0.0], IDENT_ROT, [0.0, 0.1225, 0.0]),
+            joint("RightShoulder", "UpperTorso", "RightUpperArm", Some("Waist"), [1.0, 0.5518, 0.0], IDENT_ROT, [-0.5, 0.3864, 0.0]),
+            joint("RightElbow", "RightUpperArm", "RightLowerArm", Some("RightShoulder"), [0.0, -0.3274, 0.0], IDENT_ROT, [0.0, 0.2535, 0.0]),
+            joint("RightWrist", "RightLowerArm", "RightHand", Some("RightElbow"), [0.0, -0.4909, 0.0], IDENT_ROT, [0.0, 0.1225, 0.0]),
+            joint("LeftHip", "LowerTorso", "LeftUpperLeg", Some("Root"), [-0.5, -0.196, 0.0], IDENT_ROT, [0.0, 0.4124, 0.0]),
+            joint("LeftKnee", "LeftUpperLeg", "LeftLowerLeg", Some("LeftHip"), [0.0, -0.3931, 0.0], IDENT_ROT, [0.0, 0.3714, 0.0]),
+            joint("LeftAnkle", "LeftLowerLeg", "LeftFoot", Some("LeftKnee"), [0.0, -0.5362, 0.0], IDENT_ROT, [0.0, 0.0999, 0.0]),
+            joint("RightHip", "LowerTorso", "RightUpperLeg", Some("Root"), [0.5, -0.196, 0.0], IDENT_ROT, [0.0, 0.4124, 0.0]),
+            joint("RightKnee", "RightUpperLeg", "RightLowerLeg", Some("RightHip"), [0.0, -0.3931, 0.0], IDENT_ROT, [0.0, 0.3714, 0.0]),
+            joint("RightAnkle", "RightLowerLeg", "RightFoot", Some("RightKnee"), [0.0, -0.5362, 0.0], IDENT_ROT, [0.0, 0.0999, 0.0]),
         ];
-        let mut joints = vec![
-            joint("Root", "HumanoidRootPart", "LowerTorso", None, [0.0, 0.0, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("Waist", "LowerTorso", "UpperTorso", Some("Root"), [0.0, 0.6, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("Neck", "UpperTorso", "Head", Some("Waist"), [0.0, 0.6, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("LeftShoulder", "UpperTorso", "LeftUpperArm", Some("Waist"), [-1.0, 0.4, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("LeftElbow", "LeftUpperArm", "LeftLowerArm", Some("LeftShoulder"), [0.0, -1.0, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("LeftWrist", "LeftLowerArm", "LeftHand", Some("LeftElbow"), [0.0, -1.0, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("RightShoulder", "UpperTorso", "RightUpperArm", Some("Waist"), [1.0, 0.4, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("RightElbow", "RightUpperArm", "RightLowerArm", Some("RightShoulder"), [0.0, -1.0, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("RightWrist", "RightLowerArm", "RightHand", Some("RightElbow"), [0.0, -1.0, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("LeftHip", "LowerTorso", "LeftUpperLeg", Some("Root"), [-0.5, -0.6, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("LeftKnee", "LeftUpperLeg", "LeftLowerLeg", Some("LeftHip"), [0.0, -1.2, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("LeftAnkle", "LeftLowerLeg", "LeftFoot", Some("LeftKnee"), [0.0, -1.2, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("RightHip", "LowerTorso", "RightUpperLeg", Some("Root"), [0.5, -0.6, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("RightKnee", "RightUpperLeg", "RightLowerLeg", Some("RightHip"), [0.0, -1.2, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("RightAnkle", "RightLowerLeg", "RightFoot", Some("RightKnee"), [0.0, -1.2, 0.0], IDENT_ROT, [0.0; 3]),
+        // The rest centres follow from the joint chain
+        // (`centre(part1) = centre(part0) + C0 - C1`), so sizes and joint
+        // frames stay one consistent set of real numbers.
+        let sizes: [(&str, [f64; 3], [f32; 3]); 15] = [
+            ("LowerTorso", [2.0, 0.3921, 1.0], torso),
+            ("UpperTorso", [2.0, 1.568, 1.0], torso),
+            ("Head", [2.0, 1.0, 1.0], head),
+            ("LeftUpperArm", [1.0, 1.1453, 1.0], head),
+            ("LeftLowerArm", [1.0, 1.0309, 1.0], head),
+            ("LeftHand", [1.0, 0.294, 1.0], head),
+            ("RightUpperArm", [1.0, 1.1453, 1.0], head),
+            ("RightLowerArm", [1.0, 1.0309, 1.0], head),
+            ("RightHand", [1.0, 0.294, 1.0], head),
+            ("LeftUpperLeg", [1.0, 1.1922, 1.0], leg),
+            ("LeftLowerLeg", [1.0, 1.1692, 1.0], leg),
+            ("LeftFoot", [1.0, 0.294, 1.0], foot),
+            ("RightUpperLeg", [1.0, 1.1922, 1.0], leg),
+            ("RightLowerLeg", [1.0, 1.1692, 1.0], leg),
+            ("RightFoot", [1.0, 0.294, 1.0], foot),
         ];
-        // C1 is the joint position in the child's space, so the child's rest
-        // centre lands where the parts table puts it.
-        for j in &mut joints {
-            let centre = |name: &str| {
-                parts.iter().find(|p| p.name == name).map(|p| p.center).unwrap_or([0.0; 3])
-            };
-            let child = centre(&j.part1);
-            let parent = centre(&j.part0);
-            j.c1_pos = [
-                j.c0_pos[0] - (child[0] - parent[0]),
-                j.c0_pos[1] - (child[1] - parent[1]),
-                j.c0_pos[2] - (child[2] - parent[2]),
-            ];
+        let mut centre: HashMap<String, [f64; 3]> = HashMap::new();
+        centre.insert("HumanoidRootPart".into(), [0.0; 3]);
+        for j in &joints {
+            if let Some(base) = centre.get(&j.part0).copied() {
+                centre.insert(
+                    j.part1.clone(),
+                    [
+                        base[0] + j.c0_pos[0] - j.c1_pos[0],
+                        base[1] + j.c0_pos[1] - j.c1_pos[1],
+                        base[2] + j.c0_pos[2] - j.c1_pos[2],
+                    ],
+                );
+            }
         }
+        let parts = sizes
+            .iter()
+            .map(|(name, size, color)| {
+                part(name, *size, centre.get(*name).copied().unwrap_or([0.0; 3]), *color)
+            })
+            .collect();
         Self { name: "R15".into(), joints, parts }
     }
 
@@ -454,6 +467,15 @@ impl Rig {
     /// `part1 = part0 @ C0 @ pose @ C1^-1`, with `sample(part)` the pose
     /// quaternion. The root part is the identity.
     pub fn world_transforms(&self, sample: &dyn Fn(&str) -> Quat) -> HashMap<String, Mat4> {
+        self.world_transforms_posed(&|part| PoseTransform::new(sample(part), Vec3::ZERO))
+    }
+
+    /// [`world_transforms`](Self::world_transforms) with a full pose per part
+    /// (rotation and translation), as a `KeyframeSequence` pose carries it.
+    pub fn world_transforms_posed(
+        &self,
+        sample: &dyn Fn(&str) -> PoseTransform,
+    ) -> HashMap<String, Mat4> {
         let mut world: HashMap<String, Mat4> = HashMap::new();
         world.insert(self.root_part().to_string(), Mat4::IDENTITY);
         for joint in &self.joints {
@@ -461,11 +483,42 @@ impl Rig {
                 continue;
             };
             let c0 = affine(&joint.c0_rot, joint.c0_pos);
-            let pose = Mat4::from_quat(sample(&joint.part1));
+            let pose = sample(&joint.part1).matrix();
             let c1 = affine(&joint.c0_rot, joint.c1_pos);
             world.insert(joint.part1.clone(), parent * c0 * pose * c1.inverse());
         }
         world
+    }
+}
+
+/// The skinned armature of a rig GLB export: the joint group paths and the
+/// body part each joint drives. The GLB writer turns this into a glTF skin
+/// (a joint list, inverse bind matrices and per-vertex joint/weight
+/// attributes) so Blender imports a real armature instead of loose pivots.
+#[derive(Clone, Debug, Default)]
+pub struct Skin {
+    /// The root joint's group path; every joint path starts with it.
+    pub root: String,
+    /// Every joint's group path in pose-tree order, parents first.
+    pub joints: Vec<String>,
+    /// Body part name -> the joint group path driving it.
+    pub parts: Vec<(String, String)>,
+}
+
+impl Skin {
+    /// The skin over the group paths `Rig::group_paths` made: each path is a
+    /// joint and its leaf names the body part it drives.
+    pub fn from_paths(paths: &[(String, String)]) -> Self {
+        Self {
+            root: paths.first().map(|(path, _)| path.clone()).unwrap_or_default(),
+            joints: paths.iter().map(|(path, _)| path.clone()).collect(),
+            parts: paths.iter().map(|(path, part)| (part.clone(), path.clone())).collect(),
+        }
+    }
+
+    /// The joint group path driving `part`, if any.
+    pub fn joint_of(&self, part: &str) -> Option<&str> {
+        self.parts.iter().find(|(name, _)| name == part).map(|(_, path)| path.as_str())
     }
 }
 
@@ -616,9 +669,142 @@ impl PoseNode {
 
     /// Set the euler (and the cframe that follows from it) of one node.
     pub fn set_euler(&mut self, euler: [f64; 3], easing: Easing) {
+        self.set_pose(euler, self.position, easing);
+    }
+
+    /// Set the position (and the cframe that follows from it) of one node.
+    pub fn set_position(&mut self, position: [f64; 3], easing: Easing) {
+        self.set_pose(self.euler, position, easing);
+    }
+
+    /// Set both halves of a pose - the euler and the position - and the
+    /// cframe that follows from them.
+    pub fn set_pose(&mut self, euler: [f64; 3], position: [f64; 3], easing: Easing) {
         self.euler = euler;
-        self.cframe = euler_to_cframe(euler, self.position);
+        self.position = position;
+        self.cframe = euler_to_cframe(euler, position);
         self.easing = easing;
+    }
+}
+
+/// One key of a curve: a time and its value (a quaternion xyzw, a vector3,
+/// or one face-control weight).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CurveKey {
+    pub time: f64,
+    pub value: Vec<f64>,
+}
+
+/// What a curve drives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurveKind {
+    /// A joint's rotation: quaternion keys, xyzw (`RotationCurve`).
+    Rotation,
+    /// A joint's position in studs: vector3 keys (`VectorCurve`).
+    Position,
+    /// A face control (Roblox `FaceControls`) weight (`FloatCurve`).
+    Face,
+}
+
+/// One `CurveAnimation` curve, or one face track: a named channel of keys.
+/// A curve overrides the pose keys of the same part while it has keys.
+#[derive(Clone, Debug)]
+pub struct Curve {
+    pub name: String,
+    pub kind: CurveKind,
+    /// Sorted by time.
+    pub keys: Vec<CurveKey>,
+}
+
+impl Curve {
+    pub fn new(name: &str, kind: CurveKind) -> Self {
+        Self { name: name.to_string(), kind, keys: Vec::new() }
+    }
+
+    /// The key at `time`, inserted (and the keys kept sorted) if missing.
+    pub fn key_mut(&mut self, time: f64) -> &mut CurveKey {
+        let existing = self.keys.iter().position(|k| (k.time - time).abs() < 1e-9);
+        let index = match existing {
+            Some(index) => index,
+            None => {
+                let index = self.keys.iter().position(|k| k.time > time).unwrap_or(self.keys.len());
+                self.keys.insert(index, CurveKey { time, value: Vec::new() });
+                index
+            }
+        };
+        &mut self.keys[index]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// The value at `t`: slerped for rotation curves, lerped for the rest,
+    /// clamped outside the keys.
+    pub fn sample(&self, t: f64) -> Option<Vec<f64>> {
+        let first = self.keys.first()?;
+        if t <= first.time {
+            return Some(first.value.clone());
+        }
+        for pair in self.keys.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if t <= b.time {
+                let span = b.time - a.time;
+                let alpha = if span > 0.0 { (t - a.time) / span } else { 1.0 };
+                return Some(match self.kind {
+                    CurveKind::Rotation => {
+                        let q = quat_of(&a.value).slerp(quat_of(&b.value), alpha as f32);
+                        vec![q.x as f64, q.y as f64, q.z as f64, q.w as f64]
+                    }
+                    _ => a
+                        .value
+                        .iter()
+                        .zip(&b.value)
+                        .map(|(x, y)| x + (y - x) * alpha)
+                        .collect(),
+                });
+            }
+        }
+        self.keys.last().map(|k| k.value.clone())
+    }
+
+    /// The rotation at `t`, for a rotation curve.
+    pub fn sample_quat(&self, t: f64) -> Option<Quat> {
+        self.sample(t).map(|value| quat_of(&value))
+    }
+}
+
+fn quat_of(value: &[f64]) -> Quat {
+    let get = |i: usize| value.get(i).copied().unwrap_or(if i == 3 { 1.0 } else { 0.0 }) as f32;
+    Quat::from_xyzw(get(0), get(1), get(2), get(3)).normalize()
+}
+
+/// A marker event: Roblox's `KeyframeMarker` (name, time, value).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Marker {
+    pub time: f64,
+    pub name: String,
+    pub value: f64,
+}
+
+/// A joint's pose as a matrix input: rotation and translation together.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PoseTransform {
+    pub rotation: Quat,
+    pub translation: Vec3,
+}
+
+impl PoseTransform {
+    pub const IDENTITY: PoseTransform =
+        PoseTransform { rotation: Quat::IDENTITY, translation: Vec3::ZERO };
+
+    pub fn new(rotation: Quat, translation: Vec3) -> Self {
+        Self { rotation, translation }
+    }
+
+    /// The pose CFrame, `T * R` (Roblox's `CFrame.new(pos) * CFrame.Angles`).
+    pub fn matrix(self) -> Mat4 {
+        Mat4::from_rotation_translation(self.rotation, self.translation)
     }
 }
 
@@ -652,6 +838,12 @@ pub struct Clip {
     pub notes: Option<String>,
     /// Sorted by time.
     pub keys: Vec<Keyframe>,
+    /// Marker events, sorted by time.
+    pub markers: Vec<Marker>,
+    /// `CurveAnimation` curves (joint rotation and position), by name.
+    pub curves: Vec<Curve>,
+    /// Face-control tracks, by control name.
+    pub face_tracks: Vec<Curve>,
 }
 
 impl Default for Clip {
@@ -673,11 +865,54 @@ impl Clip {
             source: None,
             notes: None,
             keys: Vec::new(),
+            markers: Vec::new(),
+            curves: Vec::new(),
+            face_tracks: Vec::new(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
+            && self.markers.is_empty()
+            && self.curves.is_empty()
+            && self.face_tracks.is_empty()
+    }
+
+    /// Add a marker event, keeping the markers sorted by time.
+    pub fn add_marker(&mut self, time: f64, name: &str, value: f64) {
+        self.markers.push(Marker { time, name: name.to_string(), value });
+        self.markers.sort_by(|a, b| a.time.total_cmp(&b.time));
+    }
+
+    /// The curve for `name`/`kind`, created if missing.
+    pub fn curve_mut(&mut self, name: &str, kind: CurveKind) -> &mut Curve {
+        let existing = self.curves.iter().position(|c| c.name == name && c.kind == kind);
+        let index = match existing {
+            Some(index) => index,
+            None => {
+                self.curves.push(Curve::new(name, kind));
+                self.curves.len() - 1
+            }
+        };
+        &mut self.curves[index]
+    }
+
+    /// The curve for `name`/`kind`, if it has keys.
+    pub fn curve(&self, name: &str, kind: CurveKind) -> Option<&Curve> {
+        self.curves.iter().find(|c| c.name == name && c.kind == kind && !c.is_empty())
+    }
+
+    /// The face track for `control`, created if missing.
+    pub fn face_mut(&mut self, control: &str) -> &mut Curve {
+        let existing = self.face_tracks.iter().position(|c| c.name == control);
+        let index = match existing {
+            Some(index) => index,
+            None => {
+                self.face_tracks.push(Curve::new(control, CurveKind::Face));
+                self.face_tracks.len() - 1
+            }
+        };
+        &mut self.face_tracks[index]
     }
 
     /// The keyframe at `time` (within 1e-9), created from `default` if missing.
@@ -700,9 +935,15 @@ impl Clip {
         &mut self.keys[index]
     }
 
-    /// The pose quaternion of `part` at time `t`: slerp between the
-    /// surrounding keys, with the easing of the key being reached.
+    /// The pose quaternion of `part` at time `t`: a rotation curve when one
+    /// exists, else slerp between the surrounding keys, with the easing of the
+    /// key being reached.
     pub fn sample_quat(&self, part: &str, t: f64) -> Quat {
+        if let Some(curve) = self.curve(part, CurveKind::Rotation) {
+            if let Some(q) = curve.sample_quat(t) {
+                return q;
+            }
+        }
         if self.keys.is_empty() {
             return Quat::IDENTITY;
         }
@@ -732,6 +973,48 @@ impl Clip {
     /// The euler (degrees) of `part` at time `t`.
     pub fn sample_euler(&self, part: &str, t: f64) -> [f64; 3] {
         quat_to_euler(self.sample_quat(part, t))
+    }
+
+    /// The position (studs) of `part` at time `t`: a position curve when one
+    /// exists, else the pose keys' `position`, lerped with the key easing.
+    pub fn sample_position(&self, part: &str, t: f64) -> [f64; 3] {
+        if let Some(curve) = self.curve(part, CurveKind::Position) {
+            if let Some(value) = curve.sample(t) {
+                return [
+                    value.first().copied().unwrap_or(0.0),
+                    value.get(1).copied().unwrap_or(0.0),
+                    value.get(2).copied().unwrap_or(0.0),
+                ];
+            }
+        }
+        if self.keys.is_empty() {
+            return [0.0; 3];
+        }
+        let at = |key: &Keyframe| -> ([f64; 3], Easing) {
+            match key.pose(part) {
+                Some(node) => (node.position, node.easing),
+                None => ([0.0; 3], Easing::LINEAR),
+            }
+        };
+        if t <= self.keys[0].time {
+            return at(&self.keys[0]).0;
+        }
+        for i in 1..self.keys.len() {
+            if t <= self.keys[i].time {
+                let (p0, _) = at(&self.keys[i - 1]);
+                let (p1, easing) = at(&self.keys[i]);
+                let t0 = self.keys[i - 1].time;
+                let t1 = self.keys[i].time;
+                let alpha = if t1 > t0 { (t - t0) / (t1 - t0) } else { 1.0 };
+                let alpha = easing.sample(alpha);
+                return [
+                    p0[0] + (p1[0] - p0[0]) * alpha,
+                    p0[1] + (p1[1] - p0[1]) * alpha,
+                    p0[2] + (p1[2] - p0[2]) * alpha,
+                ];
+            }
+        }
+        at(self.keys.last().expect("keys is not empty")).0
     }
 }
 
@@ -793,6 +1076,32 @@ fn write_pose(out: &mut String, pose: &PoseNode) {
     out.push_str("]}");
 }
 
+fn write_curve(out: &mut String, curve: &Curve) {
+    out.push_str("{\"name\":");
+    write_string(out, &curve.name);
+    out.push_str(",\"type\":");
+    write_string(
+        out,
+        match curve.kind {
+            CurveKind::Rotation => "RotationCurve",
+            CurveKind::Position => "VectorCurve",
+            CurveKind::Face => "FloatCurve",
+        },
+    );
+    out.push_str(",\"keys\":[");
+    for (i, key) in curve.keys.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"time\":");
+        write_num(out, key.time);
+        out.push_str(",\"value\":");
+        write_nums(out, &key.value);
+        out.push('}');
+    }
+    out.push_str("]}");
+}
+
 impl Clip {
     /// The clip as Roblox-style `KeyframeSequence` JSON, one line like the
     /// Studio export.
@@ -832,7 +1141,46 @@ impl Clip {
             write_pose(&mut out, &key.root);
             out.push_str("]}");
         }
-        out.push_str("]}");
+        out.push(']');
+        if !self.markers.is_empty() {
+            out.push_str(",\"markers\":[");
+            for (i, marker) in self.markers.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"name\":");
+                write_string(&mut out, &marker.name);
+                out.push_str(",\"time\":");
+                write_num(&mut out, marker.time);
+                out.push_str(",\"value\":");
+                write_num(&mut out, marker.value);
+                out.push('}');
+            }
+            out.push(']');
+        }
+        if !self.curves.is_empty() {
+            out.push_str(",\"curveAnimation\":{\"frameRate\":");
+            write_num(&mut out, self.fps);
+            out.push_str(",\"curves\":[");
+            for (i, curve) in self.curves.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_curve(&mut out, curve);
+            }
+            out.push_str("]}");
+        }
+        if !self.face_tracks.is_empty() {
+            out.push_str(",\"faceTracks\":[");
+            for (i, track) in self.face_tracks.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_curve(&mut out, track);
+            }
+            out.push(']');
+        }
+        out.push('}');
         out
     }
 
@@ -871,6 +1219,36 @@ impl Clip {
             keys.push(Keyframe { time, name, root });
         }
         keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+        let mut markers: Vec<Marker> = match object.get("markers").and_then(|v| v.as_array()) {
+            Some(items) => items
+                .iter()
+                .filter_map(|item| {
+                    let item = item.as_object()?;
+                    Some(Marker {
+                        time: item.get("time")?.as_f64()?,
+                        name: item
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Marker")
+                            .to_string(),
+                        value: item.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    })
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        markers.sort_by(|a, b| a.time.total_cmp(&b.time));
+        let mut curves = curves_from_json(
+            object.get("curveAnimation").and_then(|v| v.get("curves")),
+            CurveKind::Rotation,
+        )?;
+        for curve in &mut curves {
+            curve.keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+        }
+        let mut face_tracks = curves_from_json(object.get("faceTracks"), CurveKind::Face)?;
+        for track in &mut face_tracks {
+            track.keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+        }
         Ok(Clip {
             name: text_of("name").unwrap_or_else(|| "Clip".into()),
             fps: num_of("fps", 30.0),
@@ -882,6 +1260,9 @@ impl Clip {
             source: text_of("source"),
             notes: text_of("notes"),
             keys,
+            markers,
+            curves,
+            face_tracks,
         })
     }
 
@@ -900,6 +1281,17 @@ impl Clip {
             }
             compare_pose(&a.root, &b.root, &mut worst)?;
         }
+        if self.markers.len() != other.markers.len() {
+            return Err(format!("marker count {} != {}", self.markers.len(), other.markers.len()));
+        }
+        for (a, b) in self.markers.iter().zip(&other.markers) {
+            if a.name != b.name {
+                return Err(format!("marker `{}` != `{}`", a.name, b.name));
+            }
+            worst = worst.max((a.time - b.time).abs()).max((a.value - b.value).abs());
+        }
+        compare_curves(&self.curves, &other.curves, "curve", &mut worst)?;
+        compare_curves(&self.face_tracks, &other.face_tracks, "face track", &mut worst)?;
         Ok(worst)
     }
 }
@@ -958,6 +1350,70 @@ fn pose_from_json(value: &serde_json::Value) -> Result<PoseNode, String> {
         easing,
         children,
     })
+}
+
+/// Parse a `curves` array (a `CurveAnimation`'s or a face track list). A
+/// missing array is no curves; `default` is the kind when `type` is absent.
+fn curves_from_json(
+    value: Option<&serde_json::Value>,
+    default: CurveKind,
+) -> Result<Vec<Curve>, String> {
+    let Some(items) = value.and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    items.iter().map(|item| curve_from_json(item, default)).collect()
+}
+
+fn curve_from_json(value: &serde_json::Value, default: CurveKind) -> Result<Curve, String> {
+    let object = value.as_object().ok_or("anim json: a curve must be an object")?;
+    let name = object.get("name").and_then(|v| v.as_str()).unwrap_or("Curve").to_string();
+    let kind = match object.get("type").and_then(|v| v.as_str()) {
+        Some("VectorCurve") => CurveKind::Position,
+        Some("FloatCurve") => CurveKind::Face,
+        Some("RotationCurve") => CurveKind::Rotation,
+        _ => default,
+    };
+    let keys = match object.get("keys").and_then(|v| v.as_array()) {
+        Some(items) => items
+            .iter()
+            .filter_map(|item| {
+                let item = item.as_object()?;
+                Some(CurveKey {
+                    time: item.get("time")?.as_f64()?,
+                    value: item
+                        .get("value")?
+                        .as_array()?
+                        .iter()
+                        .filter_map(|v| v.as_f64())
+                        .collect(),
+                })
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    Ok(Curve { name, kind, keys })
+}
+
+/// Compare two curve lists (names, kinds, key times and values).
+fn compare_curves(a: &[Curve], b: &[Curve], what: &str, worst: &mut f64) -> Result<(), String> {
+    if a.len() != b.len() {
+        return Err(format!("{what} count {} != {}", a.len(), b.len()));
+    }
+    for (x, y) in a.iter().zip(b) {
+        if x.name != y.name || x.kind != y.kind {
+            return Err(format!("{what} `{}` != `{}`", x.name, y.name));
+        }
+        if x.keys.len() != y.keys.len() {
+            return Err(format!("{what} `{}`: {} keys != {}", x.name, x.keys.len(), y.keys.len()));
+        }
+        for (k, l) in x.keys.iter().zip(&y.keys) {
+            *worst = worst.max((k.time - l.time).abs());
+            for (v, w) in k.value.iter().zip(&l.value) {
+                *worst = worst.max((v - w).abs());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn compare_pose(a: &PoseNode, b: &PoseNode, worst: &mut f64) -> Result<(), String> {
@@ -1047,6 +1503,40 @@ mod tests {
         let mut count = 0;
         rig.pose_tree().walk(&mut |_| count += 1);
         assert_eq!(count, 16);
+    }
+
+    #[test]
+    fn r15_carries_the_real_avatar_proportions() {
+        // From Studio's own R15 rig (morpherEditorR15.rbxmx), to 1e-4 studs.
+        let rig = Rig::r15();
+        let find = |name: &str| rig.parts.iter().find(|p| p.name == name).unwrap();
+        assert_eq!(find("Head").size, [2.0, 1.0, 1.0]);
+        assert_eq!(find("UpperTorso").size, [2.0, 1.568, 1.0]);
+        assert_eq!(find("LowerTorso").size, [2.0, 0.3921, 1.0]);
+        assert_eq!(find("LeftUpperArm").size, [1.0, 1.1453, 1.0]);
+        assert_eq!(find("LeftHand").size, [1.0, 0.294, 1.0]);
+        let close = |a: [f64; 3], b: [f64; 3]| {
+            (0..3).all(|i| (a[i] - b[i]).abs() < 1e-4)
+        };
+        assert!(close(find("Head").center, [0.0, 2.117, 0.0]), "{:?}", find("Head").center);
+        assert!(close(find("LeftUpperArm").center, [-1.5, 0.9983, 0.0]));
+        assert!(close(find("LeftFoot").center, [-0.5, -2.156, 0.0]));
+        // The parts meet: UpperTorso's bottom is LowerTorso's top.
+        let waist = find("LowerTorso").center[1] + find("LowerTorso").size[1] / 2.0;
+        let torso_bottom = find("UpperTorso").center[1] - find("UpperTorso").size[1] / 2.0;
+        assert!((waist - torso_bottom).abs() < 1e-3, "{waist} != {torso_bottom}");
+        // The real R15 is about as tall as R6: 4.92 studs, head top to feet.
+        let top = find("Head").center[1] + find("Head").size[1] / 2.0;
+        let bottom = find("LeftFoot").center[1] - find("LeftFoot").size[1] / 2.0;
+        assert!((top - bottom - 4.92).abs() < 1e-3, "height {}", top - bottom);
+        // The tree is Studio's: torso chain in the middle, limbs off it.
+        let tree = rig.pose_tree();
+        let lower = tree.find("LowerTorso").unwrap();
+        let children: Vec<&str> = lower.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(children, ["UpperTorso", "LeftUpperLeg", "RightUpperLeg"]);
+        let upper = tree.find("UpperTorso").unwrap();
+        let children: Vec<&str> = upper.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(children, ["Head", "LeftUpperArm", "RightUpperArm"]);
     }
 
     #[test]
@@ -1294,6 +1784,139 @@ mod tests {
         for (a, b) in written.iter().zip(&expected) {
             assert!((a - b).abs() <= 1e-12);
         }
+    }
+
+    #[test]
+    fn pose_positions_interpolate_and_clamp() {
+        let mut clip = Clip::new();
+        let mut tree = PoseNode::identity("HumanoidRootPart");
+        tree.children.push(PoseNode::identity("Limb"));
+        let key = clip.key_mut(0.0, Some(tree.clone()), None);
+        key.root.find_mut("Limb").unwrap().set_pose([0.0; 3], [0.0; 3], Easing::LINEAR);
+        let key = clip.key_mut(1.0, Some(tree), None);
+        key.root.find_mut("Limb").unwrap().set_pose([0.0; 3], [2.0, 4.0, 6.0], Easing::LINEAR);
+
+        // Clamped outside, linear in between, and the cframe follows.
+        assert_eq!(clip.sample_position("Limb", -1.0), [0.0; 3]);
+        assert_eq!(clip.sample_position("Limb", 2.0), [2.0, 4.0, 6.0]);
+        assert_eq!(clip.sample_position("Limb", 0.5), [1.0, 2.0, 3.0]);
+        let node = clip.keys[1].pose("Limb").unwrap();
+        assert_eq!(&node.cframe[0..3], &[2.0, 4.0, 6.0]);
+        // An unposed part and an empty clip stay at the origin.
+        assert_eq!(clip.sample_position("Head", 0.5), [0.0; 3]);
+        assert_eq!(Clip::new().sample_position("Head", 0.3), [0.0; 3]);
+
+        // The key easing reshapes the position too.
+        let mut clip = Clip::new();
+        let mut tree = PoseNode::identity("HumanoidRootPart");
+        tree.children.push(PoseNode::identity("Limb"));
+        let key = clip.key_mut(0.0, Some(tree.clone()), None);
+        key.root.find_mut("Limb").unwrap().set_position([0.0; 3], Easing::LINEAR);
+        let key = clip.key_mut(1.0, Some(tree), None);
+        key.root.find_mut("Limb").unwrap().set_position(
+            [8.0, 0.0, 0.0],
+            Easing { style: EasingStyle::Quad, direction: EasingDirection::In },
+        );
+        let mid = clip.sample_position("Limb", 0.5);
+        assert!((mid[0] - 2.0).abs() < 1e-9, "Quad In at 0.5 is 0.25: {mid:?}");
+    }
+
+    #[test]
+    fn curves_override_the_pose_keys() {
+        let mut clip = Clip::new();
+        let mut tree = PoseNode::identity("HumanoidRootPart");
+        tree.children.push(PoseNode::identity("Limb"));
+        let key = clip.key_mut(0.0, Some(tree.clone()), None);
+        key.root.find_mut("Limb").unwrap().set_pose([0.0; 3], [0.0; 3], Easing::LINEAR);
+        let key = clip.key_mut(1.0, Some(tree), None);
+        key.root.find_mut("Limb").unwrap().set_pose([30.0, 0.0, 0.0], [1.0, 0.0, 0.0], Easing::LINEAR);
+        // Without curves the pose keys sample.
+        assert!((clip.sample_euler("Limb", 0.5)[0] - 15.0).abs() < 1e-3);
+
+        // A rotation curve (identity -> 90 deg about Z) wins over the euler.
+        let curve = clip.curve_mut("Limb", CurveKind::Rotation);
+        curve.key_mut(0.0).value = vec![0.0, 0.0, 0.0, 1.0];
+        let half = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        curve.key_mut(1.0).value = vec![half.x as f64, half.y as f64, half.z as f64, half.w as f64];
+        let mid = clip.sample_euler("Limb", 0.5);
+        assert!(mid[2].abs() > 1.0, "the curve's 45 deg should beat the pose's 15: {mid:?}");
+        assert!((mid[2].abs() - 22.5).abs() < 1e-3, "{mid:?}");
+
+        // A position curve wins over the pose position.
+        let curve = clip.curve_mut("Limb", CurveKind::Position);
+        curve.key_mut(0.0).value = vec![0.0, 0.0, 0.0];
+        curve.key_mut(1.0).value = vec![4.0, 0.0, 0.0];
+        assert_eq!(clip.sample_position("Limb", 0.5), [2.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn markers_curves_and_face_tracks_round_trip() {
+        let mut clip = Clip::new();
+        clip.name = "Tracks".into();
+        clip.fps = 24.0;
+        clip.rig = Some("R15".into());
+        clip.add_marker(0.5, "footstep", 2.0);
+        clip.add_marker(0.1, "jump", 0.0);
+        let curve = clip.curve_mut("LeftUpperArm", CurveKind::Rotation);
+        curve.key_mut(0.0).value = vec![0.0, 0.0, 0.0, 1.0];
+        curve.key_mut(0.5).value = vec![0.0, 0.0, 0.3827, 0.9239];
+        let curve = clip.curve_mut("LowerTorso", CurveKind::Position);
+        curve.key_mut(0.0).value = vec![0.0, 0.0, 0.0];
+        curve.key_mut(1.0).value = vec![0.0, 1.5, 0.0];
+        clip.face_mut("JawDrop").key_mut(0.25).value = vec![0.5];
+
+        // Markers are kept sorted.
+        let times: Vec<f64> = clip.markers.iter().map(|m| m.time).collect();
+        assert_eq!(times, [0.1, 0.5]);
+
+        let text = clip.to_json();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["markers"][1]["name"], "footstep");
+        assert_eq!(value["markers"][1]["value"], 2.0);
+        assert_eq!(value["curveAnimation"]["frameRate"], 24.0);
+        assert_eq!(value["curveAnimation"]["curves"][0]["type"], "RotationCurve");
+        assert_eq!(value["curveAnimation"]["curves"][1]["type"], "VectorCurve");
+        assert_eq!(value["faceTracks"][0]["name"], "JawDrop");
+
+        let back = Clip::from_json(&text).expect("our own export parses");
+        assert_eq!(back.compare(&clip).expect("same structure"), 0.0);
+        assert_eq!(text, back.to_json());
+
+        // Rotation curves sample as quaternions, face tracks as floats.
+        assert!(back.curve("LeftUpperArm", CurveKind::Rotation).is_some());
+        let q = back.curve("LeftUpperArm", CurveKind::Rotation).unwrap().sample_quat(0.25).unwrap();
+        assert!((q.length() - 1.0).abs() < 1e-6);
+        assert_eq!(back.face_tracks[0].sample(0.25), Some(vec![0.5]));
+
+        // A clip without them writes none of the sections.
+        let plain = Clip::new();
+        let text = plain.to_json();
+        for section in ["markers", "curveAnimation", "faceTracks"] {
+            assert!(!text.contains(section), "{section} in {text}");
+        }
+    }
+
+    #[test]
+    fn world_transforms_applies_a_pose_translation() {
+        let rig = Rig::r15();
+        let rest = rig.world_transforms(&|_| Quat::IDENTITY);
+        // Raise the lower torso one stud: the whole upper body follows.
+        let posed = rig.world_transforms_posed(&|part| {
+            if part == "LowerTorso" {
+                PoseTransform::new(Quat::IDENTITY, Vec3::new(0.0, 1.0, 0.0))
+            } else {
+                PoseTransform::IDENTITY
+            }
+        });
+        let y = |world: &HashMap<String, Mat4>, part: &str| world[part].transform_point3(Vec3::ZERO).y;
+        assert_eq!(y(&posed, "LowerTorso"), y(&rest, "LowerTorso") + 1.0);
+        assert_eq!(y(&posed, "Head"), y(&rest, "Head") + 1.0);
+        // A child below the moved joint stays put: the legs hang off the
+        // lower torso, so they move too, but the root does not.
+        assert_eq!(y(&posed, "HumanoidRootPart"), 0.0);
+        // The old closure form still means no translation.
+        let quat_only = rig.world_transforms(&|_| Quat::IDENTITY);
+        assert_eq!(y(&quat_only, "Head"), y(&rest, "Head"));
     }
 
     #[test]

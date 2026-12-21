@@ -1,5 +1,6 @@
-"""Proof for the R6/R15 rig export: import the rig GLB, verify the joint
-hierarchy (group empties at the joint pivots), then light and render it.
+"""Proof for the R6/R15 rig export: import the rig GLB, verify the skinned
+armature (joint bones, their hierarchy and pivots, body parts skinned to it),
+then light and render it.
 
 Run headless:
   blender.exe -b --python-exit-code 1 --python proof/r6_rig_proof.py -- \
@@ -22,31 +23,21 @@ bpy.ops.wm.read_factory_settings(use_empty=True)
 bpy.ops.import_scene.gltf(filepath=glb_path)
 
 scene = bpy.context.scene
-meshes = [o for o in scene.objects if o.type == "MESH"]
-empties = [o for o in scene.objects if o.type == "EMPTY"]
+# The glTF importer puts its bone-display icosphere in glTF_not_exported.
+meshes = [
+    o for o in scene.objects
+    if o.type == "MESH" and not any(c.name == "glTF_not_exported" for c in o.users_collection)
+]
+armatures = [o for o in scene.objects if o.type == "ARMATURE"]
 if not meshes:
     raise SystemExit(f"no meshes imported from {glb_path}")
-print(f"IMPORT_OK meshes={len(meshes)} empties={len(empties)}")
+if len(armatures) != 1:
+    raise SystemExit(f"expected one armature, got {[o.name for o in armatures]}")
+armature = armatures[0]
+bones = armature.data.bones
+print(f"IMPORT_OK meshes={len(meshes)} armature={armature.name!r} bones={len(bones)}")
 
-
-def ancestors(o):
-    chain = []
-    while o.parent is not None:
-        o = o.parent
-        chain.append(o.name)
-    return chain
-
-
-def empty(name):
-    hits = [o for o in empties if o.name == name]
-    if not hits:
-        hits = [o for o in empties if o.name.startswith(name)]
-    if not hits:
-        raise SystemExit(f"no joint empty named {name!r}: {[o.name for o in empties]}")
-    return hits[0]
-
-
-# The joint tree: Torso under HRP, everything else under Torso.
+# The joint tree is real bone parentage now.
 joints = {
     "HumanoidRootPart": None,
     "Torso": "HumanoidRootPart",
@@ -56,11 +47,14 @@ joints = {
     "Left Leg": "Torso",
     "Right Leg": "Torso",
 }
-for child, parent in joints.items():
-    node = empty(child)
-    if parent is not None and parent not in ancestors(node):
-        raise SystemExit(f"{child!r} is not under {parent!r}: {ancestors(node)}")
-    print(f"  joint={node.name!r} parent={node.parent.name if node.parent else None!r}")
+for name, parent in joints.items():
+    bone = bones.get(name)
+    if bone is None:
+        raise SystemExit(f"no joint bone named {name!r}: {[b.name for b in bones]}")
+    got = bone.parent.name if bone.parent else None
+    if got != parent:
+        raise SystemExit(f"{name!r}: bone parent {got!r} != {parent!r}")
+    print(f"  joint={bone.name!r} parent={got!r}")
 
 # The pivot of each joint in the imported (Blender Z-up, metres) space.
 expected = {
@@ -73,19 +67,25 @@ expected = {
     "Right Leg": (0.5, 0.0, -0.5),
 }
 for name, want in expected.items():
-    got = empty(name).matrix_world.translation
+    got = bones[name].head_local
     if (got - Vector(want)).length > 1e-5:
         raise SystemExit(f"{name}: pivot {tuple(got)} != {want}")
 print("PIVOTS_OK")
 
-# Each body part mesh hangs off its joint empty.
+# Each body part is a skinned mesh: parented to the armature, deformed by an
+# armature modifier, and weighted to its joint's vertex group.
 for part in ("Torso", "Head", "Left Arm", "Right Arm", "Left Leg", "Right Leg"):
     mesh = next(o for o in meshes if o.name.startswith(part))
-    chain = ancestors(mesh)
-    if part not in chain:
-        raise SystemExit(f"mesh {mesh.name!r} is not under joint {part!r}: {chain}")
-    print(f"  part={mesh.name!r} ancestors={chain}")
-print("HIERARCHY_OK")
+    if mesh.parent != armature:
+        raise SystemExit(f"mesh {mesh.name!r} parent {mesh.parent!r} != armature")
+    modifiers = [m for m in mesh.modifiers if m.type == "ARMATURE"]
+    if not modifiers or modifiers[0].object != armature:
+        raise SystemExit(f"mesh {mesh.name!r} is not deformed by the armature")
+    groups = [g.name for g in mesh.vertex_groups]
+    if part not in groups:
+        raise SystemExit(f"mesh {mesh.name!r} has no {part!r} vertex group: {groups}")
+    print(f"  part={mesh.name!r} skinned=armature groups={len(groups)}")
+print("SKIN_OK")
 
 # World-space bounds of everything imported.
 points = [o.matrix_world @ Vector(corner) for o in meshes for corner in o.bound_box]

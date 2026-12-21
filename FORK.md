@@ -59,8 +59,8 @@ There is no C++ toolchain or cmake involved. The project itself is MIT licensed.
 
 ## How it is checked
 
-- Unit and property tests plus end-to-end tests: 219 total at the time of writing
-  (203 lib, 2 corpus, 14 e2e), run by `cargo test`.
+- Unit and property tests plus end-to-end tests: 237 total at the time of writing
+  (221 lib, 2 corpus, 14 e2e), run by `cargo test`.
 - Corpus tests over real Bob scripts: eight upstream `.pipe` files checked in under
   `tests/corpus/` with their upstream paths, URLs and sha256 sums in `MANIFEST.md`. Two of
   them are recorded expected failures (a parser depth guard and an eval depth guard), so a
@@ -84,9 +84,12 @@ steps" sections are the full list; the biggest items are:
 - The path tracer is a subset of Bob's renderer: no textures or HDRI, no denoiser, no
   glass/transmission, no depth of field, bloom, lens effects or spot lights, no MIS, and
   emissive materials do not light the scene. The sky is a gradient, not Bob's physical sky.
-  Animation is the R6/R15 slice: no IK, physics, face tracks or `CurveAnimation`, no
-  armature in the GLB (joint group nodes and pivots only), approximate R15 proportions, and
-  the Blender bridge ignores bobeRS easing when it bakes frames. There is no MCP server.
+  Animation is the R6/R15 slice: no IK or physics; markers, `CurveAnimation` curves and face
+  tracks are bobeRS clip-JSON data, not Roblox `AnimationClip` assets; the GLB armature is a
+  rigid skin (one joint per part, no smooth weights); R15 uses Studio's real proportions; and
+  the Blender bridge ignores bobeRS easing when it bakes frames. There is no MCP server:
+  driving Studio needs a Studio-side bridge plus an MCP service, which this crate does not
+  ship.
 - Bevel only handles convex solids; Bob's boolean-cutter path for non-convex meshes is not
   implemented, so such parts are refused with an error.
 - One material per part: booleans and `add` keep the left side's material, and `mat` presets

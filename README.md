@@ -34,8 +34,10 @@ y4m), with the geometry checks Bob-style tools report.
   `del("name")` drops a part and its variable, and `t`, `frame`, `frames`, `fps` are the
   animation time (a still is frame 0 of 1 at 30 fps; during `render(frames=N)` they are live).
 - Animation: `rig("r6")`/`rig("r15")` build a blocky character with named joints,
-  `pose(t, joint, (rx, ry, rz), style=, dir=)` keys joint eulers with Roblox easing,
-  `clip(...)` sets length/fps/loop/name/priority, and `--out anim.json` writes a
+  `pose(t, joint, (rx, ry, rz), pos=, style=, dir=)` keys joint eulers and translations with
+  Roblox easing, `marker(t, name, value)`, `curve(t, joint, value, type=)` and
+  `face(t, control, value)` key marker events, `CurveAnimation` quaternion/vector curves and
+  face tracks, `clip(...)` sets length/fps/loop/name/priority, and `--out anim.json` writes a
   KeyframeSequence JSON the Studio R6 bridge reads; `render(frames=N)` renders numbered
   PNG frames or a GIF/y4m.
 - Math: `sqrt sin cos tan asin acos atan atan2 abs floor ceil round radians degrees exp log
@@ -167,8 +169,15 @@ animation   rig("r6") rig("r15")     a blocky character rig; joints(r) lists the
             R15 joints: Root Waist Neck LeftShoulder LeftElbow LeftWrist
                         RightShoulder RightElbow RightWrist LeftHip LeftKnee
                         LeftAnkle RightHip RightKnee RightAnkle
-            pose(t, "LeftShoulder", (rx, ry, rz), style=, dir=)
-                                          key a joint euler (degrees) at t seconds
+            pose(t, "LeftShoulder", (rx, ry, rz), pos=, style=, dir=)
+                                          key a joint euler (degrees) at t seconds,
+                                          with an optional position (studs)
+            marker(t, "name", value=)      a marker event at t seconds
+            curve(t, "LeftShoulder", (qx, qy, qz, qw), type=rotation|position)
+                                          a CurveAnimation key: a quaternion
+                                          curve, or (rx, ry, rz) as an euler;
+                                          type="position" keys a translation
+            face(t, "JawDrop", value)      a face-control track key
             clip(length=2, fps=30, loop=false, name=, priority=, part_scale=)
             easing: Linear Sine Back Quad Quart Quint Bounce Elastic Cubic Expo Circ
                     with dir=In|Out|InOut, or easing="QuadInOut"
@@ -313,9 +322,9 @@ child of its group node.
 ## Test output
 
 ```
-running 217 tests
+running 221 tests
 ...
-test result: ok. 213 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out
+test result: ok. 221 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out
 
 Running unittests src\main.rs
 running 5 tests
@@ -523,6 +532,15 @@ Roblox-style `KeyframeSequence` JSON - the same schema a real Studio export uses
 tree of `position`/`eulerDeg`/`cframe` per joint) - and `--render frames.png` (or `.gif` /
 `.y4m`) renders the frames with `t` live.
 
+A clip carries more than pose rotations: `pose(t, joint, euler, pos=(x, y, z))` also keys a
+translation on the pose tree (the `position` and `cframe` a Studio export has), `marker(t,
+"name", value=)` adds a marker event, `curve(t, joint, value, type=)` keys a
+`CurveAnimation` curve - a quaternion rotation (`(qx, qy, qz, qw)`, or an euler converted to
+one) or, with `type="position"`, a translation vector - and `face(t, "JawDrop", value)` keys
+a face-control track. A rotation or position curve overrides the pose keys of its part while
+it has keys, and markers, curves and face tracks round-trip through
+`Clip::to_json`/`Clip::from_json` exactly.
+
 `examples/r6_anim.pipe` is the R6 wave + walk + idle proof, its keys mirroring the real Studio
 clip:
 
@@ -543,20 +561,22 @@ delta 0, well under the 1e-6 bound).
 `examples/r6_rig.pipe` exported with `--out proof\r6_rig.glb --scene` and imported headless:
 
 ```
-IMPORT_OK meshes=6 empties=8
-  joint='HumanoidRootPart' parent='R6'
+IMPORT_OK meshes=6 armature='R6' bones=7
+  joint='HumanoidRootPart' parent=None
   joint='Torso' parent='HumanoidRootPart'
   joint='Head' parent='Torso'
   ...
 PIVOTS_OK
-HIERARCHY_OK
+  part='Torso' skinned=armature groups=7
+  part='Head' skinned=armature groups=7
+  ...
+SKIN_OK
 BOUNDS min=(-1.0, -0.25, -1.5) max=(1.0, 0.25, 1.0) size=3.240
+ENGINE BLENDER_EEVEE
 RENDER_OK proof/r6_rig_render.png
 ```
 
-Each joint is a group node at its pivot (Head 0.5 m above Torso, shoulders +/-0.5 m at 0.25 m,
-hips at -0.5 m), each body part is a child of its joint, and the pivots are checked numerically.
-The render at `proof/r6_rig_render.png` is the blocky R6 character.
+The GLB now carries a real glTF skin: the rig's joint nodes are the armature's joints (with inverse bind matrices), so Blender imports a 7-bone armature whose bone parentage is the Motor6D tree, and every body part is a skinned mesh with an armature modifier and one vertex group per joint. The pivots are checked numerically (Head 0.5 m above Torso, shoulders +/-0.5 m at 0.25 m, hips at -0.5 m). The render at `proof/r6_rig_render.png` is the blocky R6 character.
 
 ### R6 animation proof
 
@@ -750,7 +770,7 @@ bobe-rs/
   examples/r6_rig.pipe   the R6 rig alone (GLB joint hierarchy)
   proof/render_proof.py  Blender import/render proof
   proof/ops_proof.py     Blender import/render proof with hierarchy checks
-  proof/r6_rig_proof.py   Blender proof of the rig's joint hierarchy and pivots
+  proof/r6_rig_proof.py   Blender proof of the rig GLB's skinned armature (bones, pivots, skin)
   proof/r6_anim_proof.py  Blender proof of the exported clip through the R6 bridge
   tests/corpus.rs     upstream corpus parse/eval tests
   tests/corpus/       real Bob .pipe files (MANIFEST.md has URLs + sha256)
@@ -797,11 +817,12 @@ The project itself is MIT licensed.
 - `units(...)` only records the scene's unit name, as in Bob: the geometry stays in metres.
   `t`, `frame`, `frames`, `fps` are live during a frame sweep (`render(frames=N)`) and the
   still-frame values otherwise.
-- Animation is the R6/R15 slice: no IK, physics, face tracks, `CurveAnimation` (quaternion
-  curves) or marker events, no per-key translation on the pose tree (positions export and
-  round-trip but `pose()` keys rotations), and no armature in the GLB (joint group nodes and
-  pivots only - the Blender bridge builds its own bones). R15 proportions are an
-  approximation; its joint names and part tree are the real ones. The `partScale` default is
+- Animation is the R6/R15 slice: no IK or physics, and marker events, `CurveAnimation`
+  quaternion/vector curves and face-control tracks live in bobeRS's own clip JSON rather than
+  being loaded as Roblox `AnimationClip` assets. The GLB armature is a rigid skin (one joint
+  per body part, weight 1 - no smooth skin weights across joints). R15 uses Studio's real part
+  sizes and joint frames (`morpherEditorR15.rbxmx`, rounded to 1e-4 studs, left values on both
+  sides), as do its joint names and part tree. The `partScale` default is
   0.5 m/stud, the scale the Studio R6 export uses. Easing is stored per pose (Roblox's
   `Pose.EasingStyle`/`EasingDirection`) and sampled by bobeRS; the Blender bridge bakes linear
   interpolation and ignores it.
@@ -848,8 +869,7 @@ The project itself is MIT licensed.
 4. **More modelling**: sweep, loft, sheet, gear, thread, text3d, and `extrude2d` holes.
 5. **Renderer depth**: MIS and emissive-mesh light sampling, textures and HDRI,
    depth of field, glass, bloom and lens effects, and Bob's physical sky.
-6. **Animation, deeper**: R15 joint data from real avatar descriptions, IK, physics,
-   `CurveAnimation`, face tracks, an MCP server so agents can drive Studio directly, and
-   armature/skin export in the GLB.
+6. **Animation, deeper**: IK, physics, smooth skin weights, and an MCP server so agents can
+   drive Studio directly.
 7. **CLI parity, remaining**: `inspect`, strict outline validation, and the JSON fields the
    base has no data for (`warnings`, `log`, `open_at`, `surface_area`, material names).

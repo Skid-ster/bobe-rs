@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use glam::{Mat4, Vec3};
 use serde_json::{json, Value as Json};
 
+use crate::anim::Skin;
 use crate::eval::{Material, Part};
 
 const JSON_CHUNK: u32 = 0x4E4F_534A; // "JSON"
@@ -63,6 +64,23 @@ pub fn export_glb(parts: &[Part]) -> Vec<u8> {
 
 /// Write parts as a GLB, with the group pivots from `group(..., pivot=)`.
 pub fn export_glb_scene(parts: &[Part], pivots: &[(String, Vec3)]) -> Vec<u8> {
+    export_glb_scene_with_skin(parts, pivots, None)
+}
+
+/// Write parts as a GLB, with the group pivots from `group(..., pivot=)` and,
+/// when `skin` is given, a glTF skin: the rig's joint nodes become an
+/// armature (joint list + inverse bind matrices) and each body part carries
+/// `JOINTS_0`/`WEIGHTS_0` (rigid, one joint per part), so Blender imports it
+/// as a skinned mesh on a real armature.
+///
+/// A skinned part's mesh is written in world space and its node is a scene
+/// root: glTF ignores the transform of a node holding a skinned mesh, so a
+/// mesh left under its joint would not deform at all.
+pub fn export_glb_scene_with_skin(
+    parts: &[Part],
+    pivots: &[(String, Vec3)],
+    skin: Option<&Skin>,
+) -> Vec<u8> {
     let mut bin: Vec<u8> = Vec::new();
     let mut buffer_views: Vec<Json> = Vec::new();
     let mut accessors: Vec<Json> = Vec::new();
@@ -73,11 +91,21 @@ pub fn export_glb_scene(parts: &[Part], pivots: &[(String, Vec3)]) -> Vec<u8> {
     // Shared mesh id -> (mesh index, transform of the first copy that wrote it).
     let mut shared_meshes: HashMap<u64, (usize, Mat4)> = HashMap::new();
     let mut node_of_part: Vec<usize> = Vec::with_capacity(parts.len());
+    // Joint group path -> index in the skin's joint list (vertex group id).
+    let mut joint_slot: HashMap<&str, u16> = HashMap::new();
+    if let Some(skin) = skin {
+        for path in &skin.joints {
+            joint_slot.insert(path.as_str(), joint_slot.len() as u16);
+        }
+    }
+    let mut skinned_part: Vec<bool> = vec![false; parts.len()];
 
     for (index, part) in parts.iter().enumerate() {
         let name = part.display_name(index);
         let group = part.group.as_deref().unwrap_or("");
         let pivot = origin(pivots, group);
+        let skinned_joint = skin.and_then(|skin| skin.joint_of(&name));
+        skinned_part[index] = skinned_joint.is_some();
         let mut node = json!({ "name": name });
         let mut matrix: Option<Mat4> = None;
         let mut mesh_index: Option<usize> = None;
@@ -101,8 +129,11 @@ pub fn export_glb_scene(parts: &[Part], pivots: &[(String, Vec3)]) -> Vec<u8> {
 
         if mesh_index.is_none() && !part.geometry.indices.is_empty() {
             // A grouped part's mesh is written around its group's origin; a
-            // shared mesh keeps world coordinates (the node matrix places it).
-            let shift = if part.shared.is_some() { Vec3::ZERO } else { pivot };
+            // shared mesh keeps world coordinates (the node matrix places
+            // it), and a skinned part must be in world space too (its node
+            // transform is ignored by the skin).
+            let shift =
+                if part.shared.is_some() || skinned_joint.is_some() { Vec3::ZERO } else { pivot };
             let positions: Vec<[f32; 3]> =
                 part.geometry.positions.iter().map(|p| yup(*p - shift).to_array()).collect();
             let normals: Vec<[f32; 3]> =
@@ -123,6 +154,24 @@ pub fn export_glb_scene(parts: &[Part], pivots: &[(String, Vec3)]) -> Vec<u8> {
                 push_vec3(&mut bin, &mut buffer_views, &mut accessors, &normals, None);
             let index_accessor =
                 push_indices(&mut bin, &mut buffer_views, &mut accessors, &part.geometry.indices);
+            let mut attributes = json!({
+                "POSITION": position_accessor,
+                "NORMAL": normal_accessor,
+            });
+            if let Some(joint) = skinned_joint {
+                // A blocky body part is rigid: every vertex follows its joint
+                // with weight 1.
+                let (joints, weights) = push_skin_attributes(
+                    &mut bin,
+                    &mut buffer_views,
+                    &mut accessors,
+                    joint_slot[joint] as u32,
+                    part.geometry.positions.len(),
+                );
+                attributes["JOINTS_0"] = json!(joints);
+                attributes["WEIGHTS_0"] = json!(weights);
+                node["skin"] = json!(0);
+            }
 
             // One material per distinct colour/finish; parts share them.
             let material = &part.material;
@@ -151,7 +200,7 @@ pub fn export_glb_scene(parts: &[Part], pivots: &[(String, Vec3)]) -> Vec<u8> {
             meshes.push(json!({
                 "name": name,
                 "primitives": [{
-                    "attributes": { "POSITION": position_accessor, "NORMAL": normal_accessor },
+                    "attributes": attributes,
                     "indices": index_accessor,
                     "material": slot,
                 }],
@@ -192,7 +241,7 @@ pub fn export_glb_scene(parts: &[Part], pivots: &[(String, Vec3)]) -> Vec<u8> {
         let segment = group[above.len()..].trim_start_matches('/');
         let mut children: Vec<usize> = Vec::new();
         for (index, part) in parts.iter().enumerate() {
-            if part.group.as_deref() == Some(group.as_str()) {
+            if part.group.as_deref() == Some(group.as_str()) && !skinned_part[index] {
                 children.push(node_of_part[index]);
             }
         }
@@ -209,10 +258,11 @@ pub fn export_glb_scene(parts: &[Part], pivots: &[(String, Vec3)]) -> Vec<u8> {
         }));
     }
 
-    // Roots: ungrouped parts, then top-level group nodes.
+    // Roots: ungrouped parts, skinned parts (their node transform is ignored,
+    // so they sit outside the skeleton), then top-level group nodes.
     let mut roots: Vec<usize> = Vec::new();
     for (index, part) in parts.iter().enumerate() {
-        if part.group.is_none() {
+        if part.group.is_none() || skinned_part[index] {
             roots.push(node_of_part[index]);
         }
     }
@@ -222,8 +272,31 @@ pub fn export_glb_scene(parts: &[Part], pivots: &[(String, Vec3)]) -> Vec<u8> {
         }
     }
 
+    // The skin: the rig's joint nodes (already written as the group chain)
+    // plus an inverse bind matrix per joint. The joints are translation-only,
+    // so a bind matrix is the joint's global pivot.
+    let mut skins: Vec<Json> = Vec::new();
+    if let Some(skin) = skin {
+        if !skin.joints.is_empty() {
+            let mut joints: Vec<usize> = Vec::new();
+            let mut bind: Vec<[f32; 16]> = Vec::new();
+            for path in &skin.joints {
+                let Some(i) = paths.iter().position(|p| p == path) else { continue };
+                joints.push(group_base + i);
+                bind.push(Mat4::from_translation(-yup(origin(pivots, path))).to_cols_array());
+            }
+            let accessor = push_mat4(&mut bin, &mut buffer_views, &mut accessors, &bind);
+            skins.push(json!({
+                "name": skin.root.split('/').next().unwrap_or("Skin"),
+                "joints": joints,
+                "inverseBindMatrices": accessor,
+                "skeleton": joints.first().copied(),
+            }));
+        }
+    }
+
     let buffer_length = bin.len();
-    let document = json!({
+    let mut document = json!({
         "asset": { "version": "2.0", "generator": format!("bobeRS {}", env!("CARGO_PKG_VERSION")) },
         "scene": 0,
         "scenes": [{ "nodes": roots }],
@@ -234,6 +307,9 @@ pub fn export_glb_scene(parts: &[Part], pivots: &[(String, Vec3)]) -> Vec<u8> {
         "bufferViews": buffer_views,
         "buffers": [{ "byteLength": buffer_length }],
     });
+    if !skins.is_empty() {
+        document["skins"] = json!(skins);
+    }
 
     let json_bytes = serde_json::to_vec(&document).expect("GLB JSON is serializable");
     let mut json_padded = json_bytes;
@@ -329,6 +405,91 @@ fn push_indices(
     accessor
 }
 
+/// `JOINTS_0` (u16 vec4) and `WEIGHTS_0` (f32 vec4) for a rigidly skinned
+/// part: every vertex is joint `joint` at weight 1. Returns the two accessors.
+fn push_skin_attributes(
+    bin: &mut Vec<u8>,
+    buffer_views: &mut Vec<Json>,
+    accessors: &mut Vec<Json>,
+    joint: u32,
+    count: usize,
+) -> (usize, usize) {
+    pad_to_4(bin);
+    let offset = bin.len();
+    for _ in 0..count {
+        for value in [joint as u16, 0, 0, 0] {
+            bin.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let view = buffer_views.len();
+    buffer_views.push(json!({
+        "buffer": 0,
+        "byteOffset": offset,
+        "byteLength": count * 8,
+        "target": 34962, // ARRAY_BUFFER
+    }));
+    let joints = accessors.len();
+    accessors.push(json!({
+        "bufferView": view,
+        "componentType": 5123, // UNSIGNED_SHORT
+        "count": count,
+        "type": "VEC4",
+    }));
+
+    pad_to_4(bin);
+    let offset = bin.len();
+    for _ in 0..count {
+        for value in [1.0f32, 0.0, 0.0, 0.0] {
+            bin.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let view = buffer_views.len();
+    buffer_views.push(json!({
+        "buffer": 0,
+        "byteOffset": offset,
+        "byteLength": count * 16,
+        "target": 34962, // ARRAY_BUFFER
+    }));
+    let weights = accessors.len();
+    accessors.push(json!({
+        "bufferView": view,
+        "componentType": 5126, // FLOAT
+        "count": count,
+        "type": "VEC4",
+    }));
+    (joints, weights)
+}
+
+/// A `MAT4` float accessor (inverse bind matrices), column-major.
+fn push_mat4(
+    bin: &mut Vec<u8>,
+    buffer_views: &mut Vec<Json>,
+    accessors: &mut Vec<Json>,
+    data: &[[f32; 16]],
+) -> usize {
+    pad_to_4(bin);
+    let offset = bin.len();
+    for matrix in data {
+        for value in matrix {
+            bin.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let view = buffer_views.len();
+    buffer_views.push(json!({
+        "buffer": 0,
+        "byteOffset": offset,
+        "byteLength": data.len() * 64,
+    }));
+    let accessor = accessors.len();
+    accessors.push(json!({
+        "bufferView": view,
+        "componentType": 5126, // FLOAT
+        "count": data.len(),
+        "type": "MAT4",
+    }));
+    accessor
+}
+
 fn srgb_to_linear(component: f32) -> f64 {
     let c = component as f64;
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
@@ -351,6 +512,10 @@ mod tests {
     }
 
     fn read_glb(bytes: &[u8]) -> Json {
+        read_glb_bin(bytes).0
+    }
+
+    fn read_glb_bin(bytes: &[u8]) -> (Json, Vec<u8>) {
         assert_eq!(&bytes[0..4], b"glTF");
         assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 2);
         let total = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
@@ -364,7 +529,37 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[bin_header + 4..bin_header + 8].try_into().unwrap()), BIN_CHUNK);
         assert_eq!(bin_header + 8 + bin_len, bytes.len());
         assert_eq!(doc["buffers"][0]["byteLength"].as_u64().unwrap() as usize, bin_len); // tiny meshes need no padding
-        doc
+        let bin = bytes[bin_header + 8..bin_header + 8 + bin_len].to_vec();
+        (doc, bin)
+    }
+
+    /// The components of an accessor as f32, from the BIN chunk.
+    fn accessor_f32(doc: &Json, bin: &[u8], accessor: usize) -> Vec<f32> {
+        let entry = &doc["accessors"][accessor];
+        let view = &doc["bufferViews"][entry["bufferView"].as_u64().unwrap() as usize];
+        let offset = view["byteOffset"].as_u64().unwrap() as usize;
+        let components = match entry["type"].as_str().unwrap() {
+            "SCALAR" => 1,
+            "VEC3" => 3,
+            "VEC4" => 4,
+            "MAT4" => 16,
+            other => panic!("unexpected accessor type {other}"),
+        };
+        let count = entry["count"].as_u64().unwrap() as usize;
+        (0..count * components)
+            .map(|i| f32::from_le_bytes(bin[offset + 4 * i..offset + 4 * i + 4].try_into().unwrap()))
+            .collect()
+    }
+
+    /// The components of a u16 accessor, from the BIN chunk.
+    fn accessor_u16(doc: &Json, bin: &[u8], accessor: usize) -> Vec<u16> {
+        let entry = &doc["accessors"][accessor];
+        let view = &doc["bufferViews"][entry["bufferView"].as_u64().unwrap() as usize];
+        let offset = view["byteOffset"].as_u64().unwrap() as usize;
+        let count = entry["count"].as_u64().unwrap() as usize;
+        (0..count * 4)
+            .map(|i| u16::from_le_bytes(bin[offset + 2 * i..offset + 2 * i + 2].try_into().unwrap()))
+            .collect()
     }
 
     #[test]
@@ -477,6 +672,72 @@ mod tests {
         let max = doc["accessors"][position_accessor]["max"].as_array().unwrap();
         assert_eq!(min[1].as_f64(), Some(-1.0), "{min:?}");
         assert_eq!(max[1].as_f64(), Some(5.0), "{max:?}");
+    }
+
+    #[test]
+    fn a_skin_writes_an_armature_and_rigid_weights() {
+        // Two joints a metre apart, one box part bound to the second.
+        let mut hand = box_part("hand", Material::default(), Some(0.0));
+        hand.group = Some("rig/root/hand".into());
+        let pivots = vec![
+            ("rig/root".to_string(), Vec3::ZERO),
+            ("rig/root/hand".to_string(), Vec3::new(0.0, 0.0, 1.0)),
+        ];
+        let skin = Skin {
+            root: "rig/root".into(),
+            joints: vec!["rig/root".into(), "rig/root/hand".into()],
+            parts: vec![("hand".into(), "rig/root/hand".into())],
+        };
+        let (doc, bin) =
+            read_glb_bin(&export_glb_scene_with_skin(&[hand], &pivots, Some(&skin)));
+
+        // One skin over both joints, rooted at the first.
+        let skins = doc["skins"].as_array().unwrap();
+        assert_eq!(skins.len(), 1);
+        let joints: Vec<u64> =
+            skins[0]["joints"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+        assert_eq!(joints.len(), 2);
+        assert_eq!(skins[0]["skeleton"].as_u64(), Some(joints[0]));
+        assert_eq!(skins[0]["name"].as_str(), Some("rig"));
+
+        // Inverse bind matrices: identity for the root, -1 m in glTF Y for
+        // the hand joint (bob z=1 is glTF y=1).
+        let accessor = skins[0]["inverseBindMatrices"].as_u64().unwrap() as usize;
+        assert_eq!(doc["accessors"][accessor]["type"].as_str(), Some("MAT4"));
+        assert_eq!(doc["accessors"][accessor]["count"].as_u64(), Some(2));
+        let ibm = accessor_f32(&doc, &bin, accessor);
+        let translation = |i: usize| [ibm[16 * i + 12], ibm[16 * i + 13], ibm[16 * i + 14]];
+        assert_eq!(translation(0), [0.0, 0.0, 0.0]);
+        assert_eq!(translation(1), [0.0, -1.0, 0.0]);
+
+        // The part node carries the skin and is a scene root (a skinned
+        // mesh's node transform is ignored, so it must not hang off a joint).
+        let nodes = doc["nodes"].as_array().unwrap();
+        let part_node = nodes
+            .iter()
+            .position(|n| n["name"] == "hand" && n.get("mesh").is_some())
+            .unwrap();
+        assert_eq!(nodes[part_node]["skin"].as_u64(), Some(0));
+        assert!(
+            doc["scenes"][0]["nodes"].as_array().unwrap().contains(&json!(part_node)),
+            "the skinned part must be a root"
+        );
+
+        // JOINTS_0 says joint 1 (the hand) for every vertex, WEIGHTS_0 is 1.
+        let primitive = &doc["meshes"][0]["primitives"][0];
+        let joints_accessor = primitive["attributes"]["JOINTS_0"].as_u64().unwrap() as usize;
+        let weights_accessor = primitive["attributes"]["WEIGHTS_0"].as_u64().unwrap() as usize;
+        let joints = accessor_u16(&doc, &bin, joints_accessor);
+        assert_eq!(joints.len(), 24 * 4);
+        assert!(joints.chunks(4).all(|j| j == [1, 0, 0, 0]), "{joints:?}");
+        let weights = accessor_f32(&doc, &bin, weights_accessor);
+        assert!(weights.chunks(4).all(|w| w == [1.0, 0.0, 0.0, 0.0]));
+
+        // The mesh keeps world coordinates: the box spans z 0..6, so glTF
+        // y 0..6, not the pivot-shifted -1..5 a grouped part gets.
+        let accessor = primitive["attributes"]["POSITION"].as_u64().unwrap() as usize;
+        assert_eq!(doc["accessors"][accessor]["min"][1].as_f64(), Some(0.0));
+        assert_eq!(doc["accessors"][accessor]["max"][1].as_f64(), Some(6.0));
     }
 
     #[test]

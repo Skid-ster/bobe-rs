@@ -11,7 +11,7 @@ use std::fmt;
 
 use glam::{Mat4, Quat, Vec3};
 
-use crate::anim::{self, Clip, Easing, EasingDirection, EasingStyle, Rig};
+use crate::anim::{self, Clip, CurveKind, Easing, EasingDirection, EasingStyle, Rig};
 use crate::ast::{Arg, BinOp, Call, CompClause, Expr, Param, Program, Stmt, UnOp};
 use crate::boolean::{self, BoolOp};
 use crate::geom::{self, Geometry};
@@ -337,6 +337,8 @@ pub struct EvalOutput {
     pub scene: crate::render::Scene,
     /// The animation clip `pose(...)` recorded, if any keys were made.
     pub clip: Option<Clip>,
+    /// The skinned armature a `rig(...)` built, for a GLB export.
+    pub skin: Option<crate::anim::Skin>,
 }
 
 /// A user function made by `def`.
@@ -400,6 +402,7 @@ fn eval_on_this_thread(program: &Program, frame: Frame) -> Result<EvalOutput, Ev
         rig: None,
         clip: Clip::new(),
         rig_parts: Vec::new(),
+        skin: None,
     };
     for stmt in &program.stmts {
         match stmt {
@@ -454,6 +457,7 @@ fn eval_on_this_thread(program: &Program, frame: Frame) -> Result<EvalOutput, Ev
         group_pivots: evaluator.group_pivots,
         scene: evaluator.scene,
         clip,
+        skin: evaluator.skin,
     })
 }
 
@@ -490,6 +494,8 @@ struct Evaluator {
     clip: Clip,
     /// Indices in `parts` of the rig's blocky body parts.
     rig_parts: Vec<usize>,
+    /// The skinned armature of the last `rig(...)`, for a GLB export.
+    skin: Option<anim::Skin>,
 }
 
 impl Evaluator {
@@ -1041,6 +1047,9 @@ impl Evaluator {
             // ------------------------------------------------------ animation
             "rig" => self.make_rig(call),
             "pose" => self.pose(call),
+            "marker" => self.marker(call),
+            "curve" => self.curve(call),
+            "face" => self.face(call),
             "clip" => self.clip_settings(call),
             "joints" | "bones" => self.joints(call),
             // ------------------------------------------------------ rendering
@@ -2171,8 +2180,7 @@ impl Evaluator {
         // (bob metres): the GLB then imports as a joint hierarchy.
         let paths = rig.group_paths();
         for (path, part) in &paths {
-            let pivot = match rig.joint_driving(part) {
-                Some(joint) => {
+            let pivot = match rig.joint_driving(part) {                Some(joint) => {
                     let parent = rest.get(&joint.part0).copied().unwrap_or(Mat4::IDENTITY);
                     let point = parent.transform_point3(Vec3::new(
                         joint.c0_pos[0] as f32,
@@ -2185,6 +2193,8 @@ impl Evaluator {
             };
             self.group_pivots.push((path.clone(), pivot));
         }
+        // The same pose tree, as the armature a skinned GLB export writes.
+        self.skin = Some(anim::Skin::from_paths(&paths));
 
         for body in &rig.parts {
             let [sx, sy, sz] = body.size;
@@ -2235,22 +2245,7 @@ impl Evaluator {
             EvalError::new("pose: needs an euler angle (rx, ry, rz) in degrees", span)
         })?;
         let easing = easing_args(&args, span)?;
-        let part = match &self.rig {
-            Some(rig) => {
-                let index = rig.resolve_joint(&joint).ok_or_else(|| {
-                    EvalError::new(
-                        format!(
-                            "pose: the {} rig has no joint `{joint}` (joints: {})",
-                            rig.name,
-                            rig.joint_names().join(", ")
-                        ),
-                        span,
-                    )
-                })?;
-                rig.joints[index].part1.clone()
-            }
-            None => joint.clone(),
-        };
+        let part = self.pose_part(&joint, span, "pose")?;
         // A new keyframe is a snapshot of the pose around it (the nearest
         // earlier key, else the nearest later one, else the rig's rest tree):
         // keying one joint must not silently reset the others to identity.
@@ -2268,7 +2263,131 @@ impl Evaluator {
             key.root.children.push(anim::PoseNode::identity(&part));
         }
         let node = key.root.find_mut(&part).expect("the part node exists");
-        node.set_euler([euler.x as f64, euler.y as f64, euler.z as f64], easing);
+        let euler = [euler.x as f64, euler.y as f64, euler.z as f64];
+        match args.point(99, "pos").or_else(|| args.point(99, "position")) {
+            Some(position) => node.set_pose(
+                euler,
+                [position.x as f64, position.y as f64, position.z as f64],
+                easing,
+            ),
+            None => node.set_euler(euler, easing),
+        }
+        Ok(Value::None)
+    }
+
+    /// The body part a joint name means in the active rig (or the name itself
+    /// with no rig), for `pose(...)` and `curve(...)`.
+    fn pose_part(&self, joint: &str, span: Span, what: &str) -> Result<String, EvalError> {
+        match &self.rig {
+            Some(rig) => {
+                let index = rig.resolve_joint(joint).ok_or_else(|| {
+                    EvalError::new(
+                        format!(
+                            "{what}: the {} rig has no joint `{joint}` (joints: {})",
+                            rig.name,
+                            rig.joint_names().join(", ")
+                        ),
+                        span,
+                    )
+                })?;
+                Ok(rig.joints[index].part1.clone())
+            }
+            None => Ok(joint.to_string()),
+        }
+    }
+
+    /// `marker(t, "name", value=)`: a marker event at `t` seconds.
+    fn marker(&mut self, call: &Call) -> Result<Value, EvalError> {
+        let args = self.eval_args(call)?;
+        let span = call.span;
+        let time = args.num(0, "t", span)?;
+        if !time.is_finite() {
+            return Err(EvalError::new("marker: t must be a finite time in seconds", span));
+        }
+        let name = args
+            .word(1, "name")
+            .ok_or_else(|| EvalError::new("marker: needs a name: marker(0.5, \"footstep\")", span))?;
+        let value = args.opt_num(2, "value", span)?.unwrap_or(0.0);
+        self.clip.add_marker(time, &name, value);
+        Ok(Value::None)
+    }
+
+    /// `curve(t, "LeftShoulder", (qx, qy, qz, qw))` or
+    /// `curve(t, "Root", (x, y, z), type="position")`: one key of a
+    /// `CurveAnimation` curve. A 3-number rotation is an euler, converted.
+    fn curve(&mut self, call: &Call) -> Result<Value, EvalError> {
+        let args = self.eval_args(call)?;
+        let span = call.span;
+        let time = args.num(0, "t", span)?;
+        if !time.is_finite() {
+            return Err(EvalError::new("curve: t must be a finite time in seconds", span));
+        }
+        let joint = args.word(1, "joint").ok_or_else(|| {
+            EvalError::new(
+                "curve: needs a joint: curve(0.5, \"LeftShoulder\", (0, 0, 0, 1))",
+                span,
+            )
+        })?;
+        let part = self.pose_part(&joint, span, "curve")?;
+        let numbers = args.numbers(2, "value").ok_or_else(|| {
+            EvalError::new(
+                "curve: needs a value: (qx, qy, qz, qw), an euler, or a position",
+                span,
+            )
+        })?;
+        let kind = match args.word(99, "type").or_else(|| args.word(99, "kind")).as_deref() {
+            None | Some("rotation") | Some("RotationCurve") | Some("quaternion") => {
+                CurveKind::Rotation
+            }
+            Some("position") | Some("VectorCurve") | Some("translation") => CurveKind::Position,
+            Some(other) => {
+                return Err(EvalError::new(
+                    format!("curve: unknown type `{other}` (rotation, position)"),
+                    span,
+                ));
+            }
+        };
+        let value = match kind {
+            CurveKind::Rotation => match numbers.len() {
+                4 => numbers,
+                3 => {
+                    let q = anim::euler_to_quat([numbers[0], numbers[1], numbers[2]]);
+                    vec![q.x as f64, q.y as f64, q.z as f64, q.w as f64]
+                }
+                _ => {
+                    return Err(EvalError::new(
+                        "curve: a rotation is (qx, qy, qz, qw) or an euler (rx, ry, rz)",
+                        span,
+                    ));
+                }
+            },
+            _ => {
+                if numbers.len() != 3 {
+                    return Err(EvalError::new("curve: a position is (x, y, z)", span));
+                }
+                numbers
+            }
+        };
+        self.clip.curve_mut(&part, kind).key_mut(time).value = value;
+        Ok(Value::None)
+    }
+
+    /// `face(t, "JawDrop", 0.5)`: a face-control track key.
+    fn face(&mut self, call: &Call) -> Result<Value, EvalError> {
+        let args = self.eval_args(call)?;
+        let span = call.span;
+        let time = args.num(0, "t", span)?;
+        if !time.is_finite() {
+            return Err(EvalError::new("face: t must be a finite time in seconds", span));
+        }
+        let control = args
+            .word(1, "control")
+            .or_else(|| args.word(1, "name"))
+            .ok_or_else(|| {
+                EvalError::new("face: needs a control: face(0.5, \"JawDrop\", 0.5)", span)
+            })?;
+        let value = args.num(2, "value", span)?;
+        self.clip.face_mut(&control).key_mut(time).value = vec![value];
         Ok(Value::None)
     }
 
@@ -2352,7 +2471,13 @@ impl Evaluator {
     fn apply_animation(&mut self) {
         let Some(rig) = self.rig.clone() else { return };
         let time = self.frame.time.unwrap_or(0.0);
-        let posed = rig.world_transforms(&|part| self.clip.sample_quat(part, time));
+        let posed = rig.world_transforms_posed(&|part| {
+            let position = self.clip.sample_position(part, time);
+            anim::PoseTransform::new(
+                self.clip.sample_quat(part, time),
+                Vec3::new(position[0] as f32, position[1] as f32, position[2] as f32),
+            )
+        });
         let rest = rig.world_transforms(&|_| Quat::IDENTITY);
         let convert = anim::bob_matrix() * Mat4::from_scale(Vec3::splat(self.clip.part_scale as f32));
         let inverse = convert.inverse();
@@ -2898,6 +3023,14 @@ impl CallArgs {
     /// A point: a tuple/list of 2 to 4 numbers.
     fn point(&self, index: usize, name: &str) -> Option<Vec3> {
         self.get(index, name).and_then(point_of)
+    }
+
+    /// A list of numbers: `(qx, qy, qz, qw)`.
+    fn numbers(&self, index: usize, name: &str) -> Option<Vec<f64>> {
+        match self.get(index, name)? {
+            Value::List(items) | Value::Tuple(items) => items.iter().map(as_num).collect(),
+            _ => None,
+        }
     }
 
     /// A colour: a hex/name string or (r, g, b).
@@ -4116,8 +4249,92 @@ mod tests {
     }
 
     #[test]
-    fn easing_names_parse_in_every_spelling() {
-        for source in [
+    fn pose_position_markers_curves_and_face_are_recorded() {
+        let source = "r = rig(\"r15\")\n\
+                      clip(length=1, fps=30)\n\
+                      pose(0, \"RightShoulder\", (0, 0, 0), pos=(0, 0, 0))\n\
+                      pose(1, \"RightShoulder\", (0, 0, 30), pos=(0, 1, 0), style=\"Quad\", dir=\"Out\")\n\
+                      marker(0.5, \"footstep\", value=2)\n\
+                      curve(0, \"RightShoulder\", (0, 0, 0, 1))\n\
+                      curve(1, \"RightShoulder\", (0, 0, 0.7071, 0.7071))\n\
+                      curve(0, \"Root\", (0, 0, 0), type=\"position\")\n\
+                      face(0.25, \"JawDrop\", 0.5)";
+        let out = eval_src(source).unwrap();
+        let clip = out.clip.expect("a clip");
+        // The pose tree carries the per-key translation and its cframe.
+        let arm = clip.keys[1].pose("RightUpperArm").unwrap();
+        assert_eq!(arm.position, [0.0, 1.0, 0.0]);
+        assert_eq!(&arm.cframe[0..3], &[0.0, 1.0, 0.0]);
+        assert_eq!(arm.euler, [0.0, 0.0, 30.0]);
+        // Markers, curves and face tracks.
+        assert_eq!(clip.markers.len(), 1);
+        assert_eq!(clip.markers[0].name, "footstep");
+        assert_eq!(clip.markers[0].value, 2.0);
+        assert_eq!(clip.curves.len(), 2);
+        assert_eq!(clip.face_tracks.len(), 1);
+        assert_eq!(clip.face_tracks[0].name, "JawDrop");
+        // The rotation curve (identity -> 90 deg) wins at the midpoint over
+        // the pose's eased 22.5 deg.
+        let mid = clip.sample_euler("RightUpperArm", 0.5);
+        assert!((mid[2] - 45.0).abs() < 1e-2, "{mid:?}");
+        // The exported JSON round trips with them all.
+        let back = Clip::from_json(&clip.to_json()).unwrap();
+        assert_eq!(clip.compare(&back).unwrap(), 0.0);
+
+        // A 3-number curve value is an euler, converted to a quaternion.
+        let out = eval_src("curve(0, \"Head\", (0, 0, 90))").unwrap();
+        let clip = out.clip.unwrap();
+        let q = clip.curves[0].keys[0].value.clone();
+        let half = (45.0f64).to_radians();
+        assert!((q[3] - half.cos()).abs() < 1e-6, "{q:?}");
+        assert!((q[2] - half.sin()).abs() < 1e-6, "{q:?}");
+
+        // Errors: a bad type, a malformed value, a missing marker name.
+        let err = eval_src("curve(0, \"Head\", (0, 0, 0), type=\"speed\")").unwrap_err();
+        assert!(err.to_string().contains("unknown type"), "{err}");
+        let err = eval_src("curve(0, \"Head\", (0, 0))").unwrap_err();
+        assert!(err.to_string().contains("rotation"), "{err}");
+        let err = eval_src("marker(0)").unwrap_err();
+        assert!(err.to_string().contains("needs a name"), "{err}");
+    }
+
+    #[test]
+    fn a_pose_translation_moves_the_part_at_the_current_time() {
+        let source = "r = rig(\"r15\")\n\
+                      clip(length=1, fps=10)\n\
+                      pose(0, \"RightShoulder\", (0, 0, 0), pos=(0, 0, 0))\n\
+                      pose(1, \"RightShoulder\", (0, 0, 0), pos=(0, 2, 0))";
+        let centre = |out: &EvalOutput, name: &str| {
+            let (min, max) = out
+                .parts
+                .iter()
+                .find(|p| p.name.as_deref() == Some(name))
+                .unwrap()
+                .geometry
+                .bounds()
+                .unwrap();
+            [(min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0, (min[2] + max[2]) / 2.0]
+        };
+        let rest = eval_at_src(source, Frame::default()).unwrap();
+        let end = eval_at_src(
+            source,
+            Frame { time: Some(1.0), fps: Some(10.0), frames: Some(2) },
+        )
+        .unwrap();
+        // 2 studs up at 0.5 m/stud is 1 m in bob Z (Roblox Y), for the whole
+        // arm below the shoulder.
+        for name in ["RightUpperArm", "RightLowerArm", "RightHand"] {
+            let (a, b) = (centre(&rest, name), centre(&end, name));
+            assert!((b[2] - a[2] - 1.0).abs() < 1e-4, "{name}: {a:?} -> {b:?}");
+            assert!((b[0] - a[0]).abs() < 1e-4 && (b[1] - a[1]).abs() < 1e-4, "{name}: sideways");
+        }
+        // The left arm hangs off another joint and stays put.
+        let (a, b) = (centre(&rest, "LeftUpperArm"), centre(&end, "LeftUpperArm"));
+        assert!((a[0] - b[0]).abs() < 1e-5 && (a[2] - b[2]).abs() < 1e-5, "{a:?} -> {b:?}");
+    }
+
+    #[test]
+    fn easing_names_parse_in_every_spelling() {        for source in [
             "pose(0, \"Head\", (0, 0, 0), easing=\"sine_in_out\")",
             "pose(0, \"Head\", (0, 0, 0), easing=\"SineInOut\")",
             "pose(0, \"Head\", (0, 0, 0), style=\"Sine\", dir=\"InOut\")",

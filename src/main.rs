@@ -90,8 +90,15 @@ animation   rig("r6") rig("r15")     a blocky character rig; joints(r) lists the
             R15 joints: Root Waist Neck LeftShoulder LeftElbow LeftWrist
                         RightShoulder RightElbow RightWrist LeftHip LeftKnee
                         LeftAnkle RightHip RightKnee RightAnkle
-            pose(t, "LeftShoulder", (rx, ry, rz), style=, dir=)
-                                          key a joint euler (degrees) at t seconds
+            pose(t, "LeftShoulder", (rx, ry, rz), pos=, style=, dir=)
+                                          key a joint euler (degrees) at t seconds,
+                                          with an optional position (studs)
+            marker(t, "name", value=)      a marker event at t seconds
+            curve(t, "LeftShoulder", (qx, qy, qz, qw), type=rotation|position)
+                                          a CurveAnimation key: a quaternion
+                                          curve, or (rx, ry, rz) as an euler;
+                                          type="position" keys a translation
+            face(t, "JawDrop", value)      a face-control track key
             clip(length=2, fps=30, loop=false, name=, priority=, part_scale=)
             easing: Linear Sine Back Quad Quart Quint Bounce Elastic Cubic Expo Circ
                     with dir=In|Out|InOut, or easing="QuadInOut"
@@ -565,8 +572,15 @@ fn write_outputs(
                     fs::write(out_path, obj::export_obj(&selected))
                         .map_err(|e| format!("{out_path}: {e}"))?;
                 } else {
-                    fs::write(out_path, glb::export_glb_scene(&selected, &output.group_pivots))
-                        .map_err(|e| format!("{out_path}: {e}"))?;
+                    fs::write(
+                        out_path,
+                        glb::export_glb_scene_with_skin(
+                            &selected,
+                            &output.group_pivots,
+                            output.skin.as_ref(),
+                        ),
+                    )
+                    .map_err(|e| format!("{out_path}: {e}"))?;
                 }
             }
             _ => return Err(format!("`--out {out_path}` must end in .obj, .glb or .json")),
