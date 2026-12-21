@@ -4810,6 +4810,9 @@ mod tests {
         // A keyword argument gives it something: no warning.
         let out = eval_src("box(1, 1, 1) | mat(\"leaves\", roughness=0.4)").unwrap();
         assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        // faces= is Sculta's per-face paint; Bob has one material a part.
+        let out = eval_src("box(1, 1, 1) | mat(faces=[1], color=(1, 0, 0))").unwrap();
+        assert!(out.warnings.iter().any(|w| w.contains("faces=")), "{:?}", out.warnings);
         // A tool's named material is dropped by a union.
         let out = eval_src("a = box(1, 1, 1)\nb = box(1, 1, 1) | mat(\"gold\")\na | add(b)").unwrap();
         assert!(

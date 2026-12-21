@@ -352,19 +352,19 @@ child of its group node.
 ## Test output
 
 ```
-running 261 tests
+running 266 tests
 ...
-test result: ok. 261 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out
+test result: ok. 266 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out
 
 Running unittests src\main.rs
-running 5 tests
-.....
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+running 7 tests
+.......
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
 Running tests\cli.rs
-running 11 tests
-...........
-test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+running 13 tests
+.............
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
 Running tests\corpus.rs
 running 2 tests
@@ -1011,7 +1011,8 @@ The project itself is MIT licensed.
   uppercase `X`. JSON numbers are full-precision serde_json while Bob's compact form rounds to
   4 significant digits (`--full` is exact in both); Bob's `material` is the name while bobeRS
   adds the `surface` object of colour/metallic/roughness, and named colours like `"ceramic"`
-  are a bobeRS extension.
+  are a bobeRS extension. `section(part, z)` is not implemented, so only `print(...)` and
+  `clearance(a, b)` fill the log.
 
 ## Next steps
 
@@ -1020,5 +1021,5 @@ The project itself is MIT licensed.
    spot lights, transparent RGBA output, and Bob's physical sky.
 3. **Animation, deeper**: IK, physics, smooth skin weights, and an MCP server so agents can
    drive Studio directly.
-4. **CLI parity, remaining**: `inspect`, strict outline validation, and the JSON fields the
-   base has no data for (`warnings`, `log`, `open_at`, `surface_area`, material names).
+4. **CLI parity, remaining**: `inspect` and strict outline validation (the model lane), and
+   Bob's exact compact JSON rounding.
