@@ -156,6 +156,7 @@ scene       light("point"|"area"|"sun", at=, look=|dir=, color=, power=, size=, 
             sun(dir, strength=3, color=, angle=)   camera(at, look, fov=40,
                   aperture=, focus=)
             world(top=, horizon=, bottom=, color=, strength=, sun=, sun_strength=,
+                  hdri=,
                   sun_color=, sky=, ground=)
             ground(color=, roughness=, metallic=)
             render(size=(w,h), spp=64, bounces=4, clamp=10, exposure=, seed=,
@@ -734,6 +735,13 @@ quadrature of one triangle's emission, for three material/view pairs) and
   point with the wrong sign, clamped to 1e-4, which made every point light ~1e4 times too
   dim (they never lit anything). The pdf now uses the true cosine; pinned by
   `point_light_nee_matches_a_disk_quadrature` (0.32807 vs 0.32821).
+- **HDRI environments**: `world(hdri="sky.hdr")` loads a Radiance RGBE equirectangular map
+  (`src/render/hdr.rs`: new-style RLE and flat scanlines, axis-order flips) and replaces the
+  gradient sky. NEE importance-samples it from a 64x32 luminance table (marginal and
+  conditional CDFs over the texel solid angles) with MIS against BSDF misses, exactly like
+  the gradient. `env_distribution_is_a_pdf_and_the_sampler_matches_it` checks the pdf
+  integrates to one and reproduces the map's radiance integral, and
+  `an_hdri_world_replaces_the_gradient_sky` renders a flat red map end to end.
 
 `proof/character_render.png`: an explorer stands on a grassy hill - blue shirt, navy trousers,
 black boots with a soft sheen, a skin-toned head with a brown hair cap, two black eyes and a
@@ -785,6 +793,7 @@ bobe-rs/
   src/render/mod.rs   path tracer: scene, camera, lights, shading, PNG output
   src/render/bvh.rs   bounding volume hierarchy over the scene triangles
   src/render/sampling.rs  Sobol sampler, RNG, hemisphere/GGX sampling, colour
+  src/render/hdr.rs   the Radiance .hdr reader and equirect environment lookup
   src/render/denoise.rs   OIDN denoising with the albedo/normal guides
   src/main.rs         CLI (eval, spec)
   examples/base.pipe     mug + saucer sample
@@ -828,7 +837,9 @@ The project itself is MIT licensed.
   roughness is not used), so glass caustics are noisy. Clearcoat is an approximation (a sharper,
   stronger specular lobe), sheen a grazing diffuse lobe, not full coat/sheen BRDFs, and
   textures are still dropped.
-- The path tracer is a subset of Bob's renderer. It has no textures or HDRI,
+- The path tracer is a subset of Bob's renderer. It has HDRI environments
+  (`world(hdri="sky.hdr")`, an equirectangular Radiance `.hdr` replacing the
+  gradient sky and importance-sampled by luminance) but no material textures,
   no bloom,
   lens effects or transparent RGBA output, and no spot lights (a spot is a point light). Direct
   light comes from next-event estimation, MIS-weighted against BSDF sampling for analytic

@@ -1224,8 +1224,27 @@ impl Evaluator {
                     if let Some(size) = args.opt_num(99, "sun_size", span)? {
                         world.sun_size = size as f32;
                     }
-                    // physical=, fog=, glow= and hdri= are accepted but not
-                    // implemented: the sky stays a gradient.
+                    // An equirectangular HDRI replaces the gradient sky; the
+                    // renderer loads it when it prepares the scene.
+                    match args.get(99, "hdri") {
+                        Some(Value::Str(path)) | Some(Value::Sym(path)) => {
+                            world.hdri = Some(path.clone());
+                        }
+                        Some(Value::Bool(false)) | Some(Value::None) => world.hdri = None,
+                        Some(Value::Num(n)) if *n == 0.0 => world.hdri = None,
+                        Some(other) => {
+                            return Err(EvalError::new(
+                                format!(
+                                    "world: hdri= must be a file name, found {}",
+                                    other.type_name()
+                                ),
+                                span,
+                            ));
+                        }
+                        None => {}
+                    }
+                    // physical=, fog= and glow= are accepted but not
+                    // implemented.
                 }
                 // Extensions: world(sky=colour|false) and world(ground=...).
                 match args.get(99, "sky") {

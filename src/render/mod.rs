@@ -10,6 +10,7 @@
 
 pub mod bvh;
 pub mod denoise;
+pub mod hdr;
 pub mod sampling;
 
 use std::fs::File;
@@ -141,6 +142,8 @@ pub struct World {
     /// A sun light is added when this is above zero (`world(sun=...)` sets 3).
     pub sun_strength: f32,
     pub sun_size: f32,
+    /// An equirectangular HDRI (a `.hdr` path): it replaces the gradient sky.
+    pub hdri: Option<String>,
 }
 
 impl Default for World {
@@ -154,6 +157,7 @@ impl Default for World {
             sun_color: [1.0, 0.95, 0.88],
             sun_strength: 0.0,
             sun_size: 2.0,
+            hdri: None,
         }
     }
 }
@@ -681,6 +685,116 @@ impl Default for AovSample {
 /// Bins of the sky's 1D direction table (over `z` in `[-1, 1]`).
 const SKY_BINS: usize = 64;
 
+/// A luminance table over an equirect HDRI for importance sampling: the
+/// marginal CDF over rows and one conditional CDF per row, weighted by the
+/// texel solid angle, so the direction density is exactly the map's radiance
+/// over the sphere (up to the table's resolution).
+struct EnvDistribution {
+    width: usize,
+    height: usize,
+    /// The table's luminance per cell.
+    luminance: Vec<f32>,
+    /// Cumulative row weights and per-row cumulative column weights.
+    marginal: Vec<f32>,
+    conditional: Vec<f32>,
+    total: f32,
+    /// `∫ L dω` over the table: the map's irradiance-like power.
+    radiance_integral: f32,
+}
+
+impl EnvDistribution {
+    /// The table is capped: HDRI pixels are far finer than a sampling CDF
+    /// needs, and every lookup after this is over the small table.
+    const MAX_WIDTH: usize = 64;
+    const MAX_HEIGHT: usize = 32;
+
+    fn build(map: &hdr::EnvMap) -> Self {
+        let width = map.width.clamp(1, Self::MAX_WIDTH);
+        let height = map.height.clamp(1, Self::MAX_HEIGHT);
+        let dtheta = PI / height as f32;
+        let dphi = TAU / width as f32;
+        let mut cell_luminance = vec![0.0f32; width * height];
+        let mut marginal = vec![0.0f32; height];
+        let mut conditional = vec![0.0f32; width * height];
+        let mut total = 0.0f32;
+        let mut radiance_integral = 0.0f32;
+        for row in 0..height {
+            let theta = (row as f32 + 0.5) * dtheta;
+            let (sin, cos) = theta.sin_cos();
+            let mut row_sum = 0.0;
+            for col in 0..width {
+                let phi = (col as f32 + 0.5) * dphi;
+                let dir = Vec3::new(sin * phi.cos(), sin * phi.sin(), cos);
+                let l = luminance(map.sample(dir));
+                let cell = row * width + col;
+                cell_luminance[cell] = l;
+                // A cell's solid angle is sin(theta) dtheta dphi.
+                radiance_integral += l * sin * dtheta * dphi;
+                row_sum += l * sin;
+                conditional[cell] = row_sum;
+            }
+            total += row_sum;
+            marginal[row] = total;
+        }
+        Self { width, height, luminance: cell_luminance, marginal, conditional, total, radiance_integral }
+    }
+
+    /// A direction sampled proportionally to the map's radiance, and its
+    /// solid-angle density.
+    fn sample(&self, u1: f32, u2: f32) -> (Vec3, f32) {
+        if self.total <= 0.0 {
+            return (Vec3::Z, 0.0);
+        }
+        let dtheta = PI / self.height as f32;
+        let dphi = TAU / self.width as f32;
+        let target = u1 * self.total;
+        let row = self.marginal.iter().position(|&cdf| cdf >= target).unwrap_or(self.height - 1);
+        let before = if row == 0 { 0.0 } else { self.marginal[row - 1] };
+        let row_weight = self.marginal[row] - before;
+        let frac = if row_weight > 0.0 {
+            ((target - before) / row_weight).clamp(0.0, 0.999_999)
+        } else {
+            0.5
+        };
+        let theta = (row as f32 + frac) * dtheta;
+
+        let target = u2 * row_weight;
+        let base = row * self.width;
+        let col = (0..self.width)
+            .find(|&col| self.conditional[base + col] >= target)
+            .unwrap_or(self.width - 1);
+        let before = if col == 0 { 0.0 } else { self.conditional[base + col - 1] };
+        let col_weight = self.conditional[base + col] - before;
+        let frac = if col_weight > 0.0 {
+            ((target - before) / col_weight).clamp(0.0, 0.999_999)
+        } else {
+            0.5
+        };
+        let phi = (col as f32 + frac) * dphi;
+
+        let (sin, cos) = theta.sin_cos();
+        let dir = Vec3::new(sin * phi.cos(), sin * phi.sin(), cos);
+        (dir, self.pdf_cell(row, col, dtheta, dphi))
+    }
+
+    /// The solid-angle density at `dir`.
+    fn pdf(&self, dir: Vec3) -> f32 {
+        if self.total <= 0.0 {
+            return 0.0;
+        }
+        let (u, v) = hdr::EnvMap::coords(dir);
+        let dtheta = PI / self.height as f32;
+        let dphi = TAU / self.width as f32;
+        let row = ((v * self.height as f32) as usize).min(self.height - 1);
+        let col = ((u * self.width as f32) as usize).min(self.width - 1);
+        self.pdf_cell(row, col, dtheta, dphi)
+    }
+
+    fn pdf_cell(&self, row: usize, col: usize, dtheta: f32, dphi: f32) -> f32 {
+        self.luminance[row * self.width + col] / (self.total * dtheta * dphi)
+    }
+}
+
 struct Prepared {
     bvh: Bvh,
     materials: Vec<Material>,
@@ -701,6 +815,9 @@ struct Prepared {
     sky_l: [f32; SKY_BINS],
     sky_l_total: f32,
     sky_cdf: [f32; SKY_BINS],
+    /// An HDRI replacing the gradient sky, and its sampling table.
+    env: Option<hdr::EnvMap>,
+    env_dist: Option<EnvDistribution>,
     camera: PreparedCamera,
     width: usize,
     height: usize,
@@ -726,12 +843,18 @@ fn sky_color(top: Vec3, horizon: Vec3, bottom: Vec3, dir: Vec3) -> Vec3 {
 
 impl Prepared {
     fn sky(&self, dir: Vec3) -> Vec3 {
-        sky_color(self.sky_top, self.sky_horizon, self.sky_bottom, dir) * self.sky_strength
+        match &self.env {
+            Some(map) => map.sample(dir) * self.sky_strength,
+            None => sky_color(self.sky_top, self.sky_horizon, self.sky_bottom, dir) * self.sky_strength,
+        }
     }
 
     /// A direction sampled proportionally to the sky's luminance, and its
     /// solid-angle density. `u1` inverts the `z` CDF, `u2` is the azimuth.
     fn sample_sky(&self, u1: f32, u2: f32) -> (Vec3, f32) {
+        if let Some(dist) = &self.env_dist {
+            return dist.sample(u1, u2);
+        }
         let dz = 2.0 / SKY_BINS as f32;
         let mut bin = 0;
         while bin + 1 < SKY_BINS && self.sky_cdf[bin] < u1 {
@@ -752,6 +875,9 @@ impl Prepared {
     fn sky_pdf(&self, dir: Vec3) -> f32 {
         if self.sky_weight <= 0.0 {
             return 0.0;
+        }
+        if let Some(dist) = &self.env_dist {
+            return dist.pdf(dir);
         }
         let z = dir.normalize_or_zero().z.clamp(-1.0, 1.0);
         let bin = (((z + 1.0) * 0.5) * SKY_BINS as f32)
@@ -1408,9 +1534,21 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         running += value;
         sky_cdf[bin] = if sky_l_total > 0.0 { running / sky_l_total } else { 0.0 };
     }
-    // Selection weight: 4π * the sky's irradiance (∫L dω = 2π∫L dz), the
-    // sphere-power scale an analytic light's weight uses.
-    let sky_weight = sky_l_total * dz * TAU * TAU * 2.0;
+    // An HDRI replaces the gradient sky (and its direction table).
+    let env = scene.world.hdri.as_ref().and_then(|path| match hdr::load(path) {
+        Ok(map) => Some(map),
+        Err(error) => {
+            eprintln!("warning: hdri {error}; using the gradient sky");
+            None
+        }
+    });
+    let env_dist = env.as_ref().map(EnvDistribution::build);
+    // Selection weight: 4π * the sky's irradiance, the sphere-power scale an
+    // analytic light's weight uses.
+    let sky_weight = match &env_dist {
+        Some(dist) => dist.radiance_integral * 4.0 * PI,
+        None => sky_l_total * dz * TAU * TAU * 2.0,
+    };
 
     let prepared = Prepared {
         bvh: Bvh::new(triangles),
@@ -1427,6 +1565,8 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         sky_l,
         sky_l_total,
         sky_cdf,
+        env,
+        env_dist,
         camera,
         width,
         height,
@@ -1679,6 +1819,84 @@ mod tests {
         // Focus far in front of it: the same energy over more, dimmer pixels.
         assert!(blurred_max < 0.7 * sharp_max, "{blurred_max} vs {sharp_max}");
         assert!(blurred_lit > sharp_lit, "{blurred_lit} vs {sharp_lit}");
+    }
+
+    /// The HDRI table is a pdf and the sampler matches it: the pdf integrates
+    /// to one over the sphere, and `E[L/p]` over samples is the map's
+    /// irradiance-like power (a table and sampler that disagreed would move it).
+    #[test]
+    fn env_distribution_is_a_pdf_and_the_sampler_matches_it() {
+        let (width, height) = (16, 8);
+        let mut pixels = vec![Vec3::new(0.1, 0.2, 0.3); width * height];
+        for row in 0..height / 2 {
+            for col in 0..width {
+                pixels[row * width + col] = Vec3::new(4.0, 2.0, 1.0);
+            }
+        }
+        pixels[3 * width + 5] = Vec3::splat(50.0);
+        let map = hdr::EnvMap { width, height, pixels };
+        let dist = EnvDistribution::build(&map);
+        assert!(dist.total > 0.0);
+
+        // Quadrature over directions: the pdf must integrate to one, and the
+        // map's radiance to its own integral.
+        let (theta_steps, phi_steps) = (128, 128);
+        let (mut pdf_integral, mut radiance_integral) = (0.0f64, 0.0f64);
+        for i in 0..theta_steps {
+            let theta = (i as f32 + 0.5) / theta_steps as f32 * PI;
+            let (sin, cos) = theta.sin_cos();
+            for j in 0..phi_steps {
+                let phi = (j as f32 + 0.5) / phi_steps as f32 * TAU;
+                let dir = Vec3::new(sin * phi.cos(), sin * phi.sin(), cos);
+                let dw = (sin * PI / theta_steps as f32 * TAU / phi_steps as f32) as f64;
+                pdf_integral += dist.pdf(dir) as f64 * dw;
+                radiance_integral += luminance(map.sample(dir)) as f64 * dw;
+            }
+        }
+        assert!((pdf_integral - 1.0).abs() < 0.02, "pdf integrates to {pdf_integral}");
+        assert!(
+            (radiance_integral - dist.radiance_integral as f64).abs() < 0.02 * radiance_integral,
+            "table {} vs quadrature {radiance_integral}",
+            dist.radiance_integral
+        );
+
+        let mut rng = Rng::new(7);
+        let count = 100_000;
+        let mut sum = 0.0f64;
+        for _ in 0..count {
+            let (dir, pdf) = dist.sample(rng.f32(), rng.f32());
+            assert!(pdf > 0.0);
+            sum += (luminance(map.sample(dir)) / pdf) as f64;
+        }
+        let mean = sum / count as f64;
+        assert!(
+            (mean - radiance_integral).abs() < 0.03 * radiance_integral,
+            "{mean} vs {radiance_integral}"
+        );
+    }
+
+    /// An HDRI world replaces the gradient: a flat red map renders red
+    /// everywhere, through the file loader.
+    #[test]
+    fn an_hdri_world_replaces_the_gradient_sky() {
+        let path = std::env::temp_dir().join(format!("bobe-rs-env-test-{}.hdr", std::process::id()));
+        let mut file = Vec::new();
+        file.extend_from_slice(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 2\n");
+        for _ in 0..4 {
+            file.extend_from_slice(&[128, 0, 0, 128]);
+        }
+        std::fs::write(&path, &file).unwrap();
+        let mut scene = Scene::default();
+        scene.settings.width = 8;
+        scene.settings.height = 8;
+        scene.settings.spp = 1;
+        scene.settings.ground = false;
+        scene.world.hdri = Some(path.to_string_lossy().into_owned());
+        let image = render_scene(&scene, &[]);
+        std::fs::remove_file(&path).ok();
+        for pixel in &image.pixels {
+            assert!((pixel.x - 0.5).abs() < 1e-5 && pixel.y == 0.0 && pixel.z == 0.0, "{pixel:?}");
+        }
     }
 
     #[test]
