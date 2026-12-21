@@ -50,8 +50,11 @@ fn base_example_builds_a_saucer_and_a_mug() {
 
     let mug = parts[1].geometry.stats();
     assert!(mug.watertight(), "{mug:?}");
-    // The three handle boxes are concatenated, not unioned: four shells.
-    assert_eq!(mug.shells, 4);
+    // add() unions the handle onto the cup: one shell with the handle's
+    // through-hole.
+    assert_eq!(mug.shells, 1);
+    assert_eq!(mug.genus, Some(1), "{mug:?}");
+    assert!((mug.volume - 0.0562).abs() < 1e-3, "mug volume {}", mug.volume);
     assert!(mug.triangles > 500, "mug has {} triangles", mug.triangles);
 
     assert_eq!(parts[1].material.color, [201.0 / 255.0, 111.0 / 255.0, 74.0 / 255.0]);

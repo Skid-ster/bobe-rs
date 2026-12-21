@@ -66,7 +66,7 @@ shapes      box(w, d=w, h=d, z0=, at=, rot=)   centred in X/Y; z0= sets the bott
 operations  move(x, y, z)                  translate
             rot(x, y, z, deg=true)         rotate about X, then Y, then Z
             scale(s) | scale(x, y, z)      uniform or per-axis
-            add(mesh)                     concatenate (not a boolean union)
+            add(mesh)                     boolean union (at= copies unioned first)
             union(mesh)                   boolean union
             cut(mesh)                     boolean difference: this shape minus mesh
             intersect(mesh)               boolean intersection with mesh

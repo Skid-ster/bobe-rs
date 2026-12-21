@@ -1540,16 +1540,13 @@ impl Evaluator {
             "add" | "union"
                 if call.args.len() == 1 && matches!(call.args.first(), Some(Arg::Positional(_))) =>
             {
-                // Bob's add with one argument and no at= just returns the mesh
-                // (lists of meshes are merged).
+                // Bob's add with one argument and no at= just returns the mesh;
+                // a list of meshes is merged into one part by union.
                 let args = self.eval_args(call)?;
-                let mut gathered: Option<MeshValue> = None;
-                for value in &args.pos {
-                    gather_meshes(value, &mut gathered);
-                }
-                gathered.map(Value::Mesh).ok_or_else(|| {
-                    EvalError::new(format!("{}: needs a mesh", call.name), call.span)
-                })
+                let Some(value) = args.pos.first() else {
+                    return Err(EvalError::new("add: needs a mesh", call.span));
+                };
+                self.mesh_value_union(value.clone(), call.span).map(Value::Mesh)
             }
             "move" | "translate" | "rot" | "rotate" | "scale" | "add" | "cut" | "subtract"
             | "difference" | "intersect" | "union" | "mat" | "material" | "bevel" | "fillet"
@@ -1565,6 +1562,22 @@ impl Evaluator {
     }
 
     fn apply_op(&mut self, call: &Call, value: Value) -> Result<Value, EvalError> {
+        // A list of meshes assigned to a name becomes one part: concatenated
+        // for join, unioned for everything else (Bob's `a.mesh` / `gather`).
+        let value = match value {
+            list @ (Value::List(_) | Value::Tuple(_)) if call.name == "join" => {
+                let mut joined: Option<MeshValue> = None;
+                gather_meshes(&list, &mut joined);
+                match joined {
+                    Some(mesh) => Value::Mesh(mesh),
+                    None => list,
+                }
+            }
+            list @ (Value::List(_) | Value::Tuple(_)) => {
+                Value::Mesh(self.mesh_value_union(list, call.span)?)
+            }
+            other => other,
+        };
         let Value::Mesh(mut mesh) = value else {
             return Err(EvalError::new(
                 format!("`{}` needs a mesh before it (use `shape(...) | {}(...)`)", call.name, call.name),
@@ -1786,11 +1799,15 @@ impl Evaluator {
                 ops::align(&mut mesh.geometry, 2, "min", top as f64);
             }
             "add" => {
-                // Bob's add is a boolean union; bobeRS keeps its documented
-                // concatenation, so at= copies are simply appended.
-                let map = bind(call, &["mesh"], &["mesh", "at"])?;
-                for copy in self.placed_copies(&map, call.span)? {
-                    mesh.geometry.append(&copy.geometry);
+                // Bob's add is a boolean union; at= copies are unioned first.
+                // With no tool it just gives the part back (already merged).
+                if !call.args.is_empty() {
+                    let map = bind(call, &["mesh"], &["mesh", "at"])?;
+                    let tool = self.tool_at(&map, call.span)?;
+                    mesh.geometry =
+                        boolean::boolean(&mesh.geometry, &tool.geometry, BoolOp::Union).map_err(
+                            |error| EvalError::new(format!("`add` failed: {error}"), call.span),
+                        )?;
                 }
             }
             "cut" | "intersect" | "union" | "subtract" | "difference" => {
@@ -1806,9 +1823,11 @@ impl Evaluator {
                 )?;
             }
             "join" => {
-                let map = bind(call, &["mesh"], &["mesh"])?;
-                let other = self.mesh_arg(&map, "mesh", call.span)?;
-                mesh.geometry.append(&other.geometry);
+                if !call.args.is_empty() {
+                    let map = bind(call, &["mesh"], &["mesh"])?;
+                    let other = self.mesh_arg_concat(&map, "mesh", call.span)?;
+                    mesh.geometry.append(&other.geometry);
+                }
             }
             "smooth" => {
                 let map = bind(call, &["angle"], &["angle"])?;
@@ -1929,13 +1948,49 @@ impl Evaluator {
         let Some((expr, arg_span)) = map.get(name) else {
             return Err(EvalError::new(format!("missing argument `{name}`"), span));
         };
-        match self.eval_expr(expr)? {
-            Value::Mesh(mesh) => Ok(mesh),
-            other => Err(EvalError::new(
-                format!("`{name}` must be a mesh, found {}", other.type_name()),
+        let value = self.eval_expr(expr)?;
+        if !matches!(value, Value::Mesh(_) | Value::List(_) | Value::Tuple(_)) {
+            return Err(EvalError::new(
+                format!("`{name}` must be a mesh, found {}", value.type_name()),
                 *arg_span,
-            )),
+            ));
         }
+        self.mesh_value_union(value, *arg_span)
+    }
+
+    /// The mesh argument, concatenating a list of meshes instead of unioning
+    /// (Bob's `gather`, used by `join`).
+    fn mesh_arg_concat(
+        &mut self,
+        map: &HashMap<String, (&Expr, Span)>,
+        name: &str,
+        span: Span,
+    ) -> Result<MeshValue, EvalError> {
+        let Some((expr, arg_span)) = map.get(name) else {
+            return Err(EvalError::new(format!("missing argument `{name}`"), span));
+        };
+        let value = self.eval_expr(expr)?;
+        let mut joined: Option<MeshValue> = None;
+        gather_meshes(&value, &mut joined);
+        joined.ok_or_else(|| EvalError::new(format!("`{name}` must be a mesh"), *arg_span))
+    }
+
+    /// One part from a value: a mesh is itself, a list of meshes is merged by
+    /// boolean union (Bob's `to_mesh`).
+    fn mesh_value_union(&mut self, value: Value, span: Span) -> Result<MeshValue, EvalError> {
+        let mut parts: Vec<MeshValue> = Vec::new();
+        collect_meshes(&value, &mut parts);
+        let Some((first, rest)) = parts.split_first() else {
+            return Err(EvalError::new("expected a mesh", span));
+        };
+        let mut out = first.clone();
+        for part in rest {
+            out.geometry = boolean::boolean(&out.geometry, &part.geometry, BoolOp::Union)
+                .map_err(|error| {
+                    EvalError::new(format!("could not union the meshes: {error}"), span)
+                })?;
+        }
+        Ok(out)
     }
 
     fn profile_arg(
@@ -3081,6 +3136,19 @@ fn gather_meshes(value: &Value, out: &mut Option<MeshValue>) {
     }
 }
 
+/// Collect every mesh in `value` (lists included) as its own part.
+fn collect_meshes(value: &Value, out: &mut Vec<MeshValue>) {
+    match value {
+        Value::Mesh(mesh) => out.push(mesh.clone()),
+        Value::List(items) | Value::Tuple(items) => {
+            for item in items {
+                collect_meshes(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Bob's SplitMix64 mix, used by `rand(i, seed=)`.
 fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -3607,9 +3675,26 @@ mod tests {
     }
 
     #[test]
-    fn add_concatenates_meshes() {
+    fn add_unions_meshes() {
+        // Overlapping boxes fuse into one solid, as Bob's add does.
+        let out = eval_src("box(1,1,1) | add(box(1,1,1) | move(0,0,0.5))").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.shells, 1);
+        assert!((s.volume - 1.5).abs() < 1e-4, "volume {}", s.volume);
+        // Disjoint pieces stay separate shells.
         let out = eval_src("box(1,1,1) | add(box(1,1,1) | move(0,0,2))").unwrap();
-        assert_eq!(out.parts[0].geometry.triangle_count(), 24);
+        let s = out.parts[0].geometry.stats();
+        assert_eq!(s.shells, 2);
+        assert!((s.volume - 2.0).abs() < 1e-4, "volume {}", s.volume);
+        // A list of meshes assigned to a name merges into one part.
+        let out = eval_src("xs = [box(1,1,1), box(1,1,1) | move(0,0,0.5)]\nm = xs | add()").unwrap();
+        assert_eq!(out.parts.len(), 1);
+        let s = out.parts[0].geometry.stats();
+        assert_eq!(s.shells, 1);
+        assert!((s.volume - 1.5).abs() < 1e-4, "volume {}", s.volume);
+        // join still concatenates the same list.
+        let out = eval_src("xs = [box(1,1,1), box(1,1,1) | move(0,0,0.5)]\nm = xs | join()").unwrap();
         assert_eq!(out.parts[0].geometry.stats().shells, 2);
     }
 
@@ -3997,7 +4082,7 @@ mod tests {
         let out = eval_src("m = box(1, 1, 1, at=(5, 0, 0))").unwrap();
         let (min, _) = out.parts[0].geometry.bounds().unwrap();
         assert!((min.x - 4.5).abs() < 1e-5, "min {min:?}");
-        // add(at=) appends one copy per point.
+        // add(at=) unions one copy per point (the copies are disjoint here).
         let out = eval_src(
             "m = box(0.2, 0.2, 0.2) | add(box(0.2, 0.2, 0.2), at=[(1, 0, 0), (0, 1, 0)])",
         )

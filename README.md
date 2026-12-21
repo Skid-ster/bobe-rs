@@ -26,7 +26,7 @@ y4m), with the geometry checks Bob-style tools report.
   `text3d`, `gear`, `thread` and `plane`, with Bob's defaults, `axis=x|y|z`, `z0=`,
   `at=` and `rot=`. Sculta's shape names work too: `cube`, `uvsphere`, `lathe`, `ngon`,
   `tube_cyl`, `prism`, `text`, `helix`.
-- Operations: `move`, `rot`, `scale`, `add` (mesh concatenation), `union`, `cut`,
+- Operations: `move`, `rot`, `scale`, `add` (boolean union), `union`, `cut`,
   `intersect` (true booleans, all taking `at=`), `join` (plain merge), `bevel` (and `fillet`,
   the same cut with a rounded default), `shell`/`solidify`, `offset`, `deform` (bend, twist,
   taper, lattice, curve), `subsurf`, `mirror`, `array`, `radial`, `align`/`on`/`align_z0`,
@@ -138,7 +138,7 @@ shapes      box(w, d=w, h=d, z0=, at=, rot=)   centred in X/Y; z0= sets the bott
 operations  move(x, y, z)
             rot(x, y, z, deg=true)         rotate about X, then Y, then Z
             scale(s) | scale(x, y, z)
-            add(mesh)                     concatenate (not a boolean union)
+            add(mesh)                     boolean union (at= copies unioned first)
             union(mesh)                   boolean union
             cut(mesh)                     boolean difference: this shape minus mesh
             intersect(mesh)               boolean intersection with mesh
@@ -195,8 +195,8 @@ outward-facing surfaces. Profile corners sharper than ~60 degrees get split norm
 crisp while curved walls are smooth.
 
 Booleans need closed, oriented solids (every primitive here is one). They are computed by the
-`manifold-rust` kernel and the result is always watertight and manifold; `add` remains a plain
-concatenation for when you want overlapping shells.
+`manifold-rust` kernel and the result is always watertight and manifold; `join` remains a
+plain concatenation for when you want overlapping shells.
 
 `shell(t, open_top=true)` erodes the solid inward by `t` along the intersection of each
 vertex's face planes, then cuts the inner solid away - Bob's own approach (`ops.rt`). With the
@@ -258,11 +258,12 @@ scene renders something.
 
 ```
 saucer: V=130 F=256 WT=ok B=0 NM=0 s=1 bbox=[-0.550,-0.550,-0.030]..[0.550,0.550,0.000] vol=0.0285 g=0
-mug: V=538 F=1060 WT=ok B=0 NM=0 s=4 bbox=[-0.420,-0.420,0.004]..[0.560,0.420,0.624] vol=0.0568
+mug: V=560 F=1120 WT=ok B=0 NM=0 s=1 bbox=[-0.420,-0.420,0.004]..[0.560,0.420,0.624] vol=0.0562 g=1
 ```
 
-(`WT` watertight, `B` boundary edges, `NM` non-manifold edges, `s` shells, `g` genus. The mug has
-4 shells because `add` concatenates; use `union` for a real boolean union.)
+(`WT` watertight, `B` boundary edges, `NM` non-manifold edges, `s` shells, `g` genus. The mug is
+one shell of genus 1: `add` unions the handle onto the cup, so the handle's loop is a
+through-hole.)
 
 `examples/boolean.pipe` is the boolean milestone - a mug whose handle is attached with `union`
 and a block with a drilled hole made by `cut`:
@@ -763,9 +764,6 @@ The project itself is MIT licensed.
 
 ## Known limits (honest)
 
-- `add` is still concatenation, not a boolean union (Bob's `add` is a boolean): overlapping
-  shells stay separate, and the reported volume sums shells (so overlaps count twice). Use
-  `union` for a real union. `join` is a plain merge, as Bob's is.
 - One material per part: `add` and the booleans keep the left side's material, and the right
   side's is dropped (a cut's new inner surface is not given the cutter's material).
 - `mat` presets map onto colour/metallic/roughness/emission: transmission, ior, clearcoat,
@@ -827,9 +825,9 @@ The project itself is MIT licensed.
   as Bob reads both. Strings may span lines.
 - Booleans and tuples are bobeRS values; Bob has only numbers and lists. Comparisons and
   `not` return booleans here (Bob returns 1/0), and truthiness treats them the same.
-- A comprehension's iterable, `and`/`or` operands, and `def` bodies follow Bob, but bobeRS
-  does not yet merge a list of meshes assigned to a name into one part (Bob does); use
-  `join(...)` or `add(...)` for that.
+- A comprehension's iterable, `and`/`or` operands, and `def` bodies follow Bob; a list of
+  meshes assigned to a name merges into one part when used as a mesh (unioned, or
+  concatenated by `join`), as Bob's `to_mesh` does.
 - GLB uses unsigned-int indices and one primitive per part; no texture coordinates. Group
   nodes and inst sharing are GLB-only (OBJ writes flat objects).
 
