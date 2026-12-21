@@ -694,6 +694,19 @@ by `emitter_mis_strategies_agree_with_a_brute_force_emitter` (both strategies ag
 quadrature of one triangle's emission, for three material/view pairs) and
 `emitter_cdf_is_power_weighted`.
 
+- **Sky NEE**: the gradient sky joins the same selection CDF, with a 64-bin
+  luminance table over `z` (uniform azimuth) as its direction pdf, so a vertex
+  can aim a shadow ray at the sky and a BSDF ray that misses is MIS-weighted
+  against it (`sky_table_is_a_pdf_and_the_sampler_matches_it`,
+  `sky_mis_strategies_agree_with_a_brute_force_sky`). Measured on
+  `examples/sky.pipe` (a plaza where the sky is the only light): two-seed noise
+  RMS 0.0058 -> 0.0044 (**1.32x**) and PSNR against a 1024-spp reference 35.53
+  -> 37.70 dB (**+2.2 dB**) at 64 spp, mean luma preserved (0.16299 -> 0.16304).
+  On `character.pipe`, where the sun and the area lights dominate, it is
+  neutral (0.1203 -> 0.1214 at clamp=0, within the measurement's own spread),
+  and giving the sky a 16x larger share of the picks made it worse (0.1453), so
+  the selection weight stays conservative.
+
 `proof/character_render.png`: an explorer stands on a grassy hill - blue shirt, navy trousers,
 black boots with a soft sheen, a skin-toned head with a brown hair cap, two black eyes and a
 small mouth. The warm key light from the left models the shirt and face, the cool fill lifts the

@@ -1,7 +1,7 @@
 //! A small CPU path tracer: a BVH over the scene triangles, a perspective
 //! camera, cosine-weighted diffuse and GGX specular bounces chosen by Fresnel
-//! probability, point/area/sun lights and emissive triangles with next-event
-//! estimation in MIS with BSDF sampling, a gradient sky, Owen-scrambled Sobol
+//! probability, point/area/sun lights, emissive triangles and the gradient sky
+//! with next-event estimation in MIS with BSDF sampling, Owen-scrambled Sobol
 //! sampling and PNG output.
 //!
 //! This is the renderer behind the scene commands (`camera`, `light`, `sun`,
@@ -589,6 +589,9 @@ impl Default for AovSample {
     }
 }
 
+/// Bins of the sky's 1D direction table (over `z` in `[-1, 1]`).
+const SKY_BINS: usize = 64;
+
 struct Prepared {
     bvh: Bvh,
     materials: Vec<Material>,
@@ -596,12 +599,19 @@ struct Prepared {
     light_total: f32,
     /// Every emissive triangle, by emitted power.
     emitters: Vec<Emitter>,
-    /// The combined selection weight: analytic lights + emitters.
+    /// The combined selection weight: analytic lights + emitters + sky.
     select_total: f32,
     sky_top: Vec3,
     sky_horizon: Vec3,
     sky_bottom: Vec3,
     sky_strength: f32,
+    /// The sky's selection weight (`4π * ∫ luminance dω`), 0 when it is black.
+    sky_weight: f32,
+    /// Luminance per `z` bin (the bin centres) and its cumulative sum: the
+    /// direction-sampling CDF.
+    sky_l: [f32; SKY_BINS],
+    sky_l_total: f32,
+    sky_cdf: [f32; SKY_BINS],
     camera: PreparedCamera,
     width: usize,
     height: usize,
@@ -614,17 +624,62 @@ struct Prepared {
     capture_aovs: bool,
 }
 
+/// The three-band sky radiance along `dir`: horizon to top above the horizon,
+/// horizon to bottom below it. Depends only on the direction's `z`.
+fn sky_color(top: Vec3, horizon: Vec3, bottom: Vec3, dir: Vec3) -> Vec3 {
+    let d = dir.normalize_or_zero();
+    if d.z >= 0.0 {
+        horizon.lerp(top, smoothstep(d.z.powf(0.7)))
+    } else {
+        horizon.lerp(bottom, smoothstep((-d.z).powf(0.5)))
+    }
+}
+
 impl Prepared {
     fn sky(&self, dir: Vec3) -> Vec3 {
-        let d = dir.normalize_or_zero();
-        let color = if d.z >= 0.0 {
-            self.sky_horizon
-                .lerp(self.sky_top, smoothstep(d.z.powf(0.7)))
-        } else {
-            self.sky_horizon
-                .lerp(self.sky_bottom, smoothstep((-d.z).powf(0.5)))
-        };
-        color * self.sky_strength
+        sky_color(self.sky_top, self.sky_horizon, self.sky_bottom, dir) * self.sky_strength
+    }
+
+    /// A direction sampled proportionally to the sky's luminance, and its
+    /// solid-angle density. `u1` inverts the `z` CDF, `u2` is the azimuth.
+    fn sample_sky(&self, u1: f32, u2: f32) -> (Vec3, f32) {
+        let dz = 2.0 / SKY_BINS as f32;
+        let mut bin = 0;
+        while bin + 1 < SKY_BINS && self.sky_cdf[bin] < u1 {
+            bin += 1;
+        }
+        let before = if bin == 0 { 0.0 } else { self.sky_cdf[bin - 1] };
+        let width = self.sky_cdf[bin] - before;
+        let frac = if width > 0.0 { ((u1 - before) / width).clamp(0.0, 0.999_999) } else { 0.5 };
+        let z = -1.0 + (bin as f32 + frac) * dz;
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        let phi = TAU * u2;
+        let dir = Vec3::new(r * phi.cos(), r * phi.sin(), z);
+        (dir, self.sky_pdf_bin(bin))
+    }
+
+    /// The solid-angle density of [`Prepared::sample_sky`] at `dir` (the same
+    /// table the sampler inverts, so the MIS weights can never disagree).
+    fn sky_pdf(&self, dir: Vec3) -> f32 {
+        if self.sky_weight <= 0.0 {
+            return 0.0;
+        }
+        let z = dir.normalize_or_zero().z.clamp(-1.0, 1.0);
+        let bin = (((z + 1.0) * 0.5) * SKY_BINS as f32)
+            .floor()
+            .clamp(0.0, SKY_BINS as f32 - 1.0) as usize;
+        self.sky_pdf_bin(bin)
+    }
+
+    /// The density in `bin`: the bin's luminance over the table's total,
+    /// converted from a density over `z` to one over solid angle.
+    fn sky_pdf_bin(&self, bin: usize) -> f32 {
+        if self.sky_l_total <= 0.0 {
+            return 0.0;
+        }
+        let dz = 2.0 / SKY_BINS as f32;
+        let p_z = self.sky_l[bin] / (self.sky_l_total * dz);
+        p_z / TAU
     }
 
     fn bias(&self, p: Vec3) -> f32 {
@@ -756,7 +811,14 @@ impl Prepared {
                 }
             }
             let Some(hit) = geometry else {
-                radiance += throughput * self.sky(ray.dir);
+                // MIS against sky NEE (the same table density), except the
+                // camera ray, which is not part of any MIS pair.
+                let mut weight = 1.0;
+                if depth > 0 && bsdf_pdf > 0.0 && self.sky_weight > 0.0 {
+                    let select = self.sky_weight / self.select_total;
+                    weight = power_heuristic(bsdf_pdf, select * self.sky_pdf(ray.dir));
+                }
+                radiance += throughput * self.sky(ray.dir) * weight;
                 break;
             };
             let triangle = &self.bvh.triangles()[hit.triangle as usize];
@@ -893,7 +955,7 @@ impl Prepared {
                 }
             };
             (wi, li, distance, light_pdf, select)
-        } else {
+        } else if pick < self.select_total - self.sky_weight {
             // An emissive triangle, sampled uniformly by area. Its emission is
             // two-sided, exactly as a BSDF hit shades it.
             let pick = pick - self.light_total;
@@ -926,6 +988,12 @@ impl Prepared {
             let light_pdf = d2 / (cos_light * emitter.area);
             let emission = self.materials[triangle.material as usize].emission;
             (wi, emission / light_pdf, distance, light_pdf, select)
+        } else {
+            // The sky, sampled proportionally to its luminance.
+            let select = self.sky_weight / self.select_total;
+            let (wi, pdf) = self.sample_sky(u1, u2);
+            let li = self.sky(wi) / pdf.max(1e-9);
+            (wi, li, f32::INFINITY, pdf, select)
         };
         let cos_surface = n.dot(wi);
         if cos_surface <= 0.0 {
@@ -1167,17 +1235,46 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         );
     }
 
+    // The sky as a light: a 64-bin luminance table over z (uniform azimuth),
+    // so NEE can aim at it and MIS can weight the misses.
+    let sky_top = sampling::srgb_to_linear(scene.world.top);
+    let sky_horizon = sampling::srgb_to_linear(scene.world.horizon);
+    let sky_bottom = sampling::srgb_to_linear(scene.world.bottom);
+    let sky_strength = scene.world.strength.max(0.0);
+    let dz = 2.0 / SKY_BINS as f32;
+    let mut sky_l = [0.0f32; SKY_BINS];
+    for (bin, value) in sky_l.iter_mut().enumerate() {
+        let z = -1.0 + (bin as f32 + 0.5) * dz;
+        *value = luminance(
+            sky_color(sky_top, sky_horizon, sky_bottom, Vec3::new(0.0, 0.0, z)) * sky_strength,
+        );
+    }
+    let sky_l_total: f32 = sky_l.iter().sum();
+    let mut sky_cdf = [0.0f32; SKY_BINS];
+    let mut running = 0.0;
+    for (bin, value) in sky_l.iter().enumerate() {
+        running += value;
+        sky_cdf[bin] = if sky_l_total > 0.0 { running / sky_l_total } else { 0.0 };
+    }
+    // Selection weight: 4π * the sky's irradiance (∫L dω = 2π∫L dz), the
+    // sphere-power scale an analytic light's weight uses.
+    let sky_weight = sky_l_total * dz * TAU * TAU * 2.0;
+
     let prepared = Prepared {
         bvh: Bvh::new(triangles),
         materials,
         lights,
         light_total: total,
         emitters,
-        select_total: total + emitter_total,
-        sky_top: sampling::srgb_to_linear(scene.world.top),
-        sky_horizon: sampling::srgb_to_linear(scene.world.horizon),
-        sky_bottom: sampling::srgb_to_linear(scene.world.bottom),
-        sky_strength: scene.world.strength.max(0.0),
+        select_total: total + emitter_total + sky_weight,
+        sky_top,
+        sky_horizon,
+        sky_bottom,
+        sky_strength,
+        sky_weight,
+        sky_l,
+        sky_l_total,
+        sky_cdf,
         camera,
         width,
         height,
@@ -1651,6 +1748,8 @@ mod tests {
     fn mis_strategies_agree_with_a_brute_force_direct_light() {
         let mut scene = Scene::default();
         scene.settings.ground = false;
+        // A black sky: only the area light is under test.
+        scene.world.strength = 0.0;
         scene.lights.push(Light {
             kind: LightKind::Area,
             at: Vec3::new(0.0, 0.0, 2.0),
@@ -1794,6 +1893,8 @@ mod tests {
         let mut scene = Scene::default();
         scene.settings.ground = false;
         scene.settings.clamp = 0.0;
+        // A black sky: only the emissive triangle is under test.
+        scene.world.strength = 0.0;
         // A zero-power light keeps the default sun out of the scene.
         scene.lights.push(Light { kind: LightKind::Point, power: 0.0, ..Light::default() });
         let mut triangle = Geometry::new();
@@ -1920,6 +2021,165 @@ mod tests {
             let (nee_se, bsdf_se) = (se(nee, nee2), se(bsdf, bsdf2));
             println!(
                 "{label}: emitter NEE {nee_mean:.5} (quad {truth_nee:.5}), BSDF {bsdf_mean:.5} \
+                 (quad {truth_bsdf:.5}), sum {:.5} (quad {truth:.5})",
+                nee_mean + bsdf_mean
+            );
+            assert!(
+                (nee_mean - truth_nee).abs() < 4.0 * nee_se,
+                "{label}: NEE {nee_mean:.5} vs {truth_nee:.5} (se {nee_se})"
+            );
+            assert!(
+                (bsdf_mean - truth_bsdf).abs() < 4.0 * bsdf_se,
+                "{label}: BSDF {bsdf_mean:.5} vs {truth_bsdf:.5} (se {bsdf_se})"
+            );
+            let sigma = (nee_se * nee_se + bsdf_se * bsdf_se).sqrt();
+            assert!(
+                (nee_mean + bsdf_mean - truth).abs() < 4.0 * sigma,
+                "{label}: MIS total {:.5} vs {truth:.5}",
+                nee_mean + bsdf_mean
+            );
+        }
+    }
+
+    /// The sky direction table is a pdf and the sampler inverts it: the bins
+    /// integrate to one, and the sampled directions carry the table's density
+    /// (checked by re-weighting samples back to a uniform mean).
+    #[test]
+    fn sky_table_is_a_pdf_and_the_sampler_matches_it() {
+        let scene = Scene::default();
+        let prepared = prepare_scene(&scene, &[]);
+        assert!(prepared.sky_weight > 0.0);
+        let dz = 2.0 / SKY_BINS as f32;
+        let integral: f32 =
+            (0..SKY_BINS).map(|bin| prepared.sky_pdf_bin(bin) * dz * TAU).sum();
+        assert!((integral - 1.0).abs() < 1e-4, "pdf integrates to {integral}");
+
+        // Inversion: z-samples stratified over the bins must land in the same
+        // bin, and their density must be the table's.
+        let mut rng = Rng::new(41);
+        let count = 200_000;
+        let mut hist = [0usize; SKY_BINS];
+        for _ in 0..count {
+            let (dir, pdf) = prepared.sample_sky(rng.f32(), rng.f32());
+            assert!((dir.length() - 1.0).abs() < 1e-4);
+            let z = dir.z.clamp(-1.0, 1.0);
+            let bin = (((z + 1.0) * 0.5) * SKY_BINS as f32)
+                .floor()
+                .clamp(0.0, SKY_BINS as f32 - 1.0) as usize;
+            hist[bin] += 1;
+            // The sample reports the same density the table gives at its bin.
+            assert!((pdf - prepared.sky_pdf(dir)).abs() < 1e-5);
+        }
+        for bin in 0..SKY_BINS {
+            let expected = prepared.sky_cdf[bin]
+                - if bin == 0 { 0.0 } else { prepared.sky_cdf[bin - 1] };
+            let measured = hist[bin] as f32 / count as f32;
+            assert!(
+                (measured - expected).abs() < 0.01,
+                "bin {bin}: {measured} vs {expected}"
+            );
+        }
+    }
+
+    /// One point under the sky: the sky NEE strategy, the BSDF-miss strategy
+    /// and their MIS sum must each estimate the analytic sky integral (or its
+    /// MIS share). Catches a wrong table density or a missing weight.
+    #[test]
+    fn sky_mis_strategies_agree_with_a_brute_force_sky() {
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.settings.clamp = 0.0;
+        scene.world.top = [0.3, 0.45, 0.8];
+        scene.world.horizon = [0.8, 0.82, 0.86];
+        scene.world.bottom = [0.2, 0.18, 0.16];
+        scene.world.strength = 0.9;
+        // A zero-power light keeps the default sun out of the scene.
+        scene.lights.push(Light { kind: LightKind::Point, power: 0.0, ..Light::default() });
+        let prepared = prepare_scene(&scene, &[]);
+        let select = prepared.sky_weight / prepared.select_total;
+        assert!((select - 1.0).abs() < 1e-6, "the sky is the only light: {select}");
+
+        let p = Vec3::ZERO;
+        let n = Vec3::Z;
+        for (label, surface, v) in [
+            (
+                "rough dielectric",
+                Surface { color: [0.6, 0.5, 0.4], roughness: 0.35, ..Surface::default() },
+                Vec3::Z,
+            ),
+            (
+                // A smooth metal's lobe is narrower than the quadrature grid
+                // resolves; the analytic-light test covers that case.
+                "glossy metal",
+                Surface {
+                    color: [0.9, 0.8, 0.5],
+                    metallic: 1.0,
+                    roughness: 0.4,
+                    ..Surface::default()
+                },
+                Vec3::Z,
+            ),
+            (
+                "rough metal grazing",
+                Surface {
+                    color: [0.6, 0.6, 0.6],
+                    metallic: 1.0,
+                    roughness: 0.5,
+                    ..Surface::default()
+                },
+                Vec3::new(0.5, 0.5, 0.707).normalize(),
+            ),
+        ] {
+            let material = Material::prepare(&surface);
+            // Brute force: quadrature over the hemisphere, split by MIS weight.
+            let steps = 160;
+            let (mut truth, mut truth_nee, mut truth_bsdf) = (0.0f64, 0.0f64, 0.0f64);
+            for i in 0..steps {
+                let theta = (i as f32 + 0.5) / steps as f32 * (PI * 0.5);
+                let (sin, cos) = (theta.sin(), theta.cos());
+                for j in 0..steps {
+                    let phi = (j as f32 + 0.5) / steps as f32 * TAU;
+                    let l = Vec3::new(sin * phi.cos(), sin * phi.sin(), cos);
+                    let dw = sin * (PI * 0.5 / steps as f32) * (TAU / steps as f32);
+                    let f = luma(material.eval(n, v, l) * prepared.sky(l) * cos) as f64
+                        * dw as f64;
+                    truth += f;
+                    let p_light = select * prepared.sky_pdf(l);
+                    let p_bsdf = material.bsdf_pdf(n, v, l);
+                    truth_nee += f * power_heuristic(p_light, p_bsdf) as f64;
+                    truth_bsdf += f * power_heuristic(p_bsdf, p_light) as f64;
+                }
+            }
+
+            let mut rng = Rng::new(43);
+            let count = 200_000;
+            let (mut nee, mut nee2, mut bsdf, mut bsdf2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for _ in 0..count {
+                // The sky strategy, as direct() runs it.
+                let x = luma(prepared.direct(p, n, v, &material, 1e-4, &mut rng)) as f64;
+                nee += x;
+                nee2 += x * x;
+                // The BSDF strategy: sample the mixture, miss the (empty)
+                // scene, weight the sky against the table density.
+                let u_lobe = rng.f32();
+                let (u1, u2) = rng.pair();
+                let mut y = 0.0f64;
+                if let Some((l, weight, pdf)) = material.sample(n, v, u_lobe, u1, u2) {
+                    if n.dot(l) > 0.0 {
+                        let w = power_heuristic(pdf, select * prepared.sky_pdf(l));
+                        y = luma(weight * prepared.sky(l) * w) as f64;
+                    }
+                }
+                bsdf += y;
+                bsdf2 += y * y;
+            }
+            let count = count as f64;
+            let (nee_mean, bsdf_mean) = (nee / count, bsdf / count);
+            let se =
+                |sum: f64, sum2: f64| ((sum2 / count - (sum / count).powi(2)) / count).sqrt();
+            let (nee_se, bsdf_se) = (se(nee, nee2), se(bsdf, bsdf2));
+            println!(
+                "{label}: sky NEE {nee_mean:.5} (quad {truth_nee:.5}), BSDF {bsdf_mean:.5} \
                  (quad {truth_bsdf:.5}), sum {:.5} (quad {truth:.5})",
                 nee_mean + bsdf_mean
             );
