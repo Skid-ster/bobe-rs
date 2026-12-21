@@ -14,6 +14,7 @@ pub mod eval;
 pub mod export;
 pub mod geom;
 pub mod lexer;
+pub mod mcp;
 pub mod ops;
 pub mod parser;
 pub mod render;

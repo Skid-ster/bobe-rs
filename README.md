@@ -647,6 +647,38 @@ Reproduce the Blender side with:
   --python proof\r6_anim_proof.py -- proof\r6_wave_walk_idle.json proof\r6_anim
 ```
 
+### MCP server
+
+`bobers-mcp` is a stdio Model Context Protocol server (the official Rust SDK, `rmcp`), so an agent can drive the rig and animation surface directly:
+
+| Tool | What it does |
+|---|---|
+| `rig_info` | a rig's joints (motors, parents, C0/C1 frames) and body parts, in Roblox studs |
+| `pose_clip` | builds a clip from pose keys, markers, `CurveAnimation` curves and face tracks; returns `KeyframeSequence` JSON, or writes it to `path` |
+| `write_rig_glb` | exports the rig as a skinned GLB with smooth weights |
+
+`cargo run --bin bobers-mcp` serves it on stdin/stdout. In OpenCode:
+
+```sh
+opencode mcp add bobers -- cargo run --bin bobers-mcp
+```
+
+or, in `opencode.jsonc`:
+
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "bobers": { "type": "local", "command": ["cargo", "run", "--bin", "bobers-mcp"] }
+    }
+  }
+}
+```
+
+`tests/mcp.rs` spawns the binary and speaks the protocol over stdio: the 2026-07-28 `server/discover` probe followed by requests without `initialize`, and the legacy `initialize` handshake followed by `tools/list` and a `tools/call` of all three tools.
+
+The server does not talk to Roblox Studio itself. Driving Studio needs a Studio-side bridge - a plugin inside Studio that receives the clip - and this crate does not ship one. The `KeyframeSequence` JSON `pose_clip` writes is exactly what such a bridge (the Studio R6 bridge) reads.
+
 ## Path tracer proof
 
 The built-in CPU path tracer rendered two scenes at 720x1280 with 64 samples per pixel
@@ -961,7 +993,9 @@ The project itself is MIT licensed.
   sides), as do its joint names and part tree. The `partScale` default is
   0.5 m/stud, the scale the Studio R6 export uses. Easing is stored per pose (Roblox's
   `Pose.EasingStyle`/`EasingDirection`) and sampled by bobeRS; the Blender bridge bakes linear
-  interpolation and ignores it.
+  interpolation and ignores it. The `bobers-mcp` binary serves the rig and clip tools over
+  MCP, but driving Studio directly still needs a Studio-side bridge (a plugin receiving the
+  clip), which this crate does not ship.
 - Shell is Bob's offset approach (least-squares vertex offset + boolean), so a solid with a face
   narrower than the wall is refused rather than folded. `solidify` hollows a closed solid
   (Bob's closed shell) but thickens an open sheet, which Bob's own solidify (a shell) cannot do.
@@ -1005,8 +1039,9 @@ The project itself is MIT licensed.
    per-part material warnings on `add`, and sRGB tuple/hex parity everywhere.
 2. **Renderer depth**: solid-angle light sampling, contribution-aware light selection,
    spot lights, transparent RGBA output, and Bob's physical sky.
-3. **Animation, deeper**: an MCP server so agents can drive Studio directly. IK and physics
-   have no Bob counterpart to port (his animation is the `@anim` frame sweep), so they are
-   not planned as parity work.
+3. **Animation, deeper**: the Studio-side bridge (a Studio plugin) that lets `bobers-mcp`
+   drive Studio directly - the server itself ships now. IK and physics have no Bob
+   counterpart to port (his animation is the `@anim` frame sweep), so they are not planned
+   as parity work.
 4. **CLI parity, remaining**: `inspect`, strict outline validation, and the JSON fields the
    base has no data for (`warnings`, `log`, `open_at`, `surface_area`, material names).
