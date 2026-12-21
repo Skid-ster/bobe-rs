@@ -329,61 +329,74 @@ impl Rig {
         }
     }
 
-    /// The fifteen-motor R15 rig. Proportions are a blocky approximation of
-    /// Roblox's avatar; the joint names and the part tree are the real ones.
+    /// The fifteen-motor R15 rig, with Roblox's real part sizes and joint
+    /// frames: the numbers come from Studio's own R15 rig
+    /// (`content/avatar/morpherEditorR15.rbxmx`), rounded to 1e-4 studs.
+    /// The morph left sub-millistud asymmetries between the left and right
+    /// sides, so the left joint values are used for both.
     pub fn r15() -> Self {
         let head = [0.96, 0.80, 0.19];
         let torso = [0.05, 0.41, 0.67];
         let leg = [0.29, 0.59, 0.29];
         let foot = [0.30, 0.22, 0.12];
-        let parts = vec![
-            part("LowerTorso", [2.0, 1.2, 1.0], [0.0, 0.0, 0.0], torso),
-            part("UpperTorso", [2.0, 1.2, 1.0], [0.0, 1.2, 0.0], torso),
-            part("Head", [1.4, 1.0, 1.0], [0.0, 2.3, 0.0], head),
-            part("LeftUpperArm", [1.0, 1.0, 1.0], [-1.4, 1.6, 0.0], head),
-            part("LeftLowerArm", [1.0, 1.0, 1.0], [-1.4, 0.6, 0.0], head),
-            part("LeftHand", [0.8, 0.4, 0.8], [-1.4, -0.3, 0.0], head),
-            part("RightUpperArm", [1.0, 1.0, 1.0], [1.4, 1.6, 0.0], head),
-            part("RightLowerArm", [1.0, 1.0, 1.0], [1.4, 0.6, 0.0], head),
-            part("RightHand", [0.8, 0.4, 0.8], [1.4, -0.3, 0.0], head),
-            part("LeftUpperLeg", [1.0, 1.2, 1.0], [-0.5, -1.2, 0.0], leg),
-            part("LeftLowerLeg", [1.0, 1.2, 1.0], [-0.5, -2.4, 0.0], leg),
-            part("LeftFoot", [1.0, 0.4, 1.6], [-0.5, -3.2, -0.3], foot),
-            part("RightUpperLeg", [1.0, 1.2, 1.0], [0.5, -1.2, 0.0], leg),
-            part("RightLowerLeg", [1.0, 1.2, 1.0], [0.5, -2.4, 0.0], leg),
-            part("RightFoot", [1.0, 0.4, 1.6], [0.5, -3.2, -0.3], foot),
+        // Motor6D frames, Roblox studs: (name, part0, part1, parent, C0, C1).
+        let joints = vec![
+            joint("Root", "HumanoidRootPart", "LowerTorso", None, [0.0, -0.343, 0.0], IDENT_ROT, [0.0, -0.196, 0.0]),
+            joint("Waist", "LowerTorso", "UpperTorso", Some("Root"), [0.0, 0.196, 0.0], IDENT_ROT, [0.0, -0.784, 0.0]),
+            joint("Neck", "UpperTorso", "Head", Some("Waist"), [0.0, 0.784, 0.0], IDENT_ROT, [0.0, -0.5, 0.0]),
+            joint("LeftShoulder", "UpperTorso", "LeftUpperArm", Some("Waist"), [-1.0, 0.5518, 0.0], IDENT_ROT, [0.5, 0.3864, 0.0]),
+            joint("LeftElbow", "LeftUpperArm", "LeftLowerArm", Some("LeftShoulder"), [0.0, -0.3274, 0.0], IDENT_ROT, [0.0, 0.2535, 0.0]),
+            joint("LeftWrist", "LeftLowerArm", "LeftHand", Some("LeftElbow"), [0.0, -0.4909, 0.0], IDENT_ROT, [0.0, 0.1225, 0.0]),
+            joint("RightShoulder", "UpperTorso", "RightUpperArm", Some("Waist"), [1.0, 0.5518, 0.0], IDENT_ROT, [-0.5, 0.3864, 0.0]),
+            joint("RightElbow", "RightUpperArm", "RightLowerArm", Some("RightShoulder"), [0.0, -0.3274, 0.0], IDENT_ROT, [0.0, 0.2535, 0.0]),
+            joint("RightWrist", "RightLowerArm", "RightHand", Some("RightElbow"), [0.0, -0.4909, 0.0], IDENT_ROT, [0.0, 0.1225, 0.0]),
+            joint("LeftHip", "LowerTorso", "LeftUpperLeg", Some("Root"), [-0.5, -0.196, 0.0], IDENT_ROT, [0.0, 0.4124, 0.0]),
+            joint("LeftKnee", "LeftUpperLeg", "LeftLowerLeg", Some("LeftHip"), [0.0, -0.3931, 0.0], IDENT_ROT, [0.0, 0.3714, 0.0]),
+            joint("LeftAnkle", "LeftLowerLeg", "LeftFoot", Some("LeftKnee"), [0.0, -0.5362, 0.0], IDENT_ROT, [0.0, 0.0999, 0.0]),
+            joint("RightHip", "LowerTorso", "RightUpperLeg", Some("Root"), [0.5, -0.196, 0.0], IDENT_ROT, [0.0, 0.4124, 0.0]),
+            joint("RightKnee", "RightUpperLeg", "RightLowerLeg", Some("RightHip"), [0.0, -0.3931, 0.0], IDENT_ROT, [0.0, 0.3714, 0.0]),
+            joint("RightAnkle", "RightLowerLeg", "RightFoot", Some("RightKnee"), [0.0, -0.5362, 0.0], IDENT_ROT, [0.0, 0.0999, 0.0]),
         ];
-        let mut joints = vec![
-            joint("Root", "HumanoidRootPart", "LowerTorso", None, [0.0, 0.0, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("Waist", "LowerTorso", "UpperTorso", Some("Root"), [0.0, 0.6, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("Neck", "UpperTorso", "Head", Some("Waist"), [0.0, 0.6, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("LeftShoulder", "UpperTorso", "LeftUpperArm", Some("Waist"), [-1.0, 0.4, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("LeftElbow", "LeftUpperArm", "LeftLowerArm", Some("LeftShoulder"), [0.0, -1.0, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("LeftWrist", "LeftLowerArm", "LeftHand", Some("LeftElbow"), [0.0, -1.0, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("RightShoulder", "UpperTorso", "RightUpperArm", Some("Waist"), [1.0, 0.4, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("RightElbow", "RightUpperArm", "RightLowerArm", Some("RightShoulder"), [0.0, -1.0, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("RightWrist", "RightLowerArm", "RightHand", Some("RightElbow"), [0.0, -1.0, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("LeftHip", "LowerTorso", "LeftUpperLeg", Some("Root"), [-0.5, -0.6, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("LeftKnee", "LeftUpperLeg", "LeftLowerLeg", Some("LeftHip"), [0.0, -1.2, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("LeftAnkle", "LeftLowerLeg", "LeftFoot", Some("LeftKnee"), [0.0, -1.2, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("RightHip", "LowerTorso", "RightUpperLeg", Some("Root"), [0.5, -0.6, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("RightKnee", "RightUpperLeg", "RightLowerLeg", Some("RightHip"), [0.0, -1.2, 0.0], IDENT_ROT, [0.0; 3]),
-            joint("RightAnkle", "RightLowerLeg", "RightFoot", Some("RightKnee"), [0.0, -1.2, 0.0], IDENT_ROT, [0.0; 3]),
+        // The rest centres follow from the joint chain
+        // (`centre(part1) = centre(part0) + C0 - C1`), so sizes and joint
+        // frames stay one consistent set of real numbers.
+        let sizes: [(&str, [f64; 3], [f32; 3]); 15] = [
+            ("LowerTorso", [2.0, 0.3921, 1.0], torso),
+            ("UpperTorso", [2.0, 1.568, 1.0], torso),
+            ("Head", [2.0, 1.0, 1.0], head),
+            ("LeftUpperArm", [1.0, 1.1453, 1.0], head),
+            ("LeftLowerArm", [1.0, 1.0309, 1.0], head),
+            ("LeftHand", [1.0, 0.294, 1.0], head),
+            ("RightUpperArm", [1.0, 1.1453, 1.0], head),
+            ("RightLowerArm", [1.0, 1.0309, 1.0], head),
+            ("RightHand", [1.0, 0.294, 1.0], head),
+            ("LeftUpperLeg", [1.0, 1.1922, 1.0], leg),
+            ("LeftLowerLeg", [1.0, 1.1692, 1.0], leg),
+            ("LeftFoot", [1.0, 0.294, 1.0], foot),
+            ("RightUpperLeg", [1.0, 1.1922, 1.0], leg),
+            ("RightLowerLeg", [1.0, 1.1692, 1.0], leg),
+            ("RightFoot", [1.0, 0.294, 1.0], foot),
         ];
-        // C1 is the joint position in the child's space, so the child's rest
-        // centre lands where the parts table puts it.
-        for j in &mut joints {
-            let centre = |name: &str| {
-                parts.iter().find(|p| p.name == name).map(|p| p.center).unwrap_or([0.0; 3])
-            };
-            let child = centre(&j.part1);
-            let parent = centre(&j.part0);
-            j.c1_pos = [
-                j.c0_pos[0] - (child[0] - parent[0]),
-                j.c0_pos[1] - (child[1] - parent[1]),
-                j.c0_pos[2] - (child[2] - parent[2]),
-            ];
+        let mut centre: HashMap<String, [f64; 3]> = HashMap::new();
+        centre.insert("HumanoidRootPart".into(), [0.0; 3]);
+        for j in &joints {
+            if let Some(base) = centre.get(&j.part0).copied() {
+                centre.insert(
+                    j.part1.clone(),
+                    [
+                        base[0] + j.c0_pos[0] - j.c1_pos[0],
+                        base[1] + j.c0_pos[1] - j.c1_pos[1],
+                        base[2] + j.c0_pos[2] - j.c1_pos[2],
+                    ],
+                );
+            }
         }
+        let parts = sizes
+            .iter()
+            .map(|(name, size, color)| {
+                part(name, *size, centre.get(*name).copied().unwrap_or([0.0; 3]), *color)
+            })
+            .collect();
         Self { name: "R15".into(), joints, parts }
     }
 
@@ -1047,6 +1060,40 @@ mod tests {
         let mut count = 0;
         rig.pose_tree().walk(&mut |_| count += 1);
         assert_eq!(count, 16);
+    }
+
+    #[test]
+    fn r15_carries_the_real_avatar_proportions() {
+        // From Studio's own R15 rig (morpherEditorR15.rbxmx), to 1e-4 studs.
+        let rig = Rig::r15();
+        let find = |name: &str| rig.parts.iter().find(|p| p.name == name).unwrap();
+        assert_eq!(find("Head").size, [2.0, 1.0, 1.0]);
+        assert_eq!(find("UpperTorso").size, [2.0, 1.568, 1.0]);
+        assert_eq!(find("LowerTorso").size, [2.0, 0.3921, 1.0]);
+        assert_eq!(find("LeftUpperArm").size, [1.0, 1.1453, 1.0]);
+        assert_eq!(find("LeftHand").size, [1.0, 0.294, 1.0]);
+        let close = |a: [f64; 3], b: [f64; 3]| {
+            (0..3).all(|i| (a[i] - b[i]).abs() < 1e-4)
+        };
+        assert!(close(find("Head").center, [0.0, 2.117, 0.0]), "{:?}", find("Head").center);
+        assert!(close(find("LeftUpperArm").center, [-1.5, 0.9983, 0.0]));
+        assert!(close(find("LeftFoot").center, [-0.5, -2.156, 0.0]));
+        // The parts meet: UpperTorso's bottom is LowerTorso's top.
+        let waist = find("LowerTorso").center[1] + find("LowerTorso").size[1] / 2.0;
+        let torso_bottom = find("UpperTorso").center[1] - find("UpperTorso").size[1] / 2.0;
+        assert!((waist - torso_bottom).abs() < 1e-3, "{waist} != {torso_bottom}");
+        // The real R15 is about as tall as R6: 4.92 studs, head top to feet.
+        let top = find("Head").center[1] + find("Head").size[1] / 2.0;
+        let bottom = find("LeftFoot").center[1] - find("LeftFoot").size[1] / 2.0;
+        assert!((top - bottom - 4.92).abs() < 1e-3, "height {}", top - bottom);
+        // The tree is Studio's: torso chain in the middle, limbs off it.
+        let tree = rig.pose_tree();
+        let lower = tree.find("LowerTorso").unwrap();
+        let children: Vec<&str> = lower.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(children, ["UpperTorso", "LeftUpperLeg", "RightUpperLeg"]);
+        let upper = tree.find("UpperTorso").unwrap();
+        let children: Vec<&str> = upper.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(children, ["Head", "LeftUpperArm", "RightUpperArm"]);
     }
 
     #[test]

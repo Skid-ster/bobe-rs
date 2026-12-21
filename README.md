@@ -769,8 +769,9 @@ The project itself is MIT licensed.
 - Animation is the R6/R15 slice: no IK, physics, face tracks, `CurveAnimation` (quaternion
   curves) or marker events, no per-key translation on the pose tree (positions export and
   round-trip but `pose()` keys rotations), and no armature in the GLB (joint group nodes and
-  pivots only - the Blender bridge builds its own bones). R15 proportions are an
-  approximation; its joint names and part tree are the real ones. The `partScale` default is
+  pivots only - the Blender bridge builds its own bones). R15 uses Studio's real part sizes and
+  joint frames (`morpherEditorR15.rbxmx`, rounded to 1e-4 studs, left values on both sides),
+  as do its joint names and part tree. The `partScale` default is
   0.5 m/stud, the scale the Studio R6 export uses. Easing is stored per pose (Roblox's
   `Pose.EasingStyle`/`EasingDirection`) and sampled by bobeRS; the Blender bridge bakes linear
   interpolation and ignores it.
@@ -810,7 +811,7 @@ The project itself is MIT licensed.
 4. **More modelling**: sweep, loft, sheet, gear, thread, text3d, and `extrude2d` holes.
 5. **Renderer depth**: MIS and emissive-mesh light sampling, textures and HDRI,
    depth of field, glass, bloom and lens effects, and Bob's physical sky.
-6. **Animation, deeper**: R15 joint data from real avatar descriptions, IK, physics,
+6. **Animation, deeper**: IK, physics,
    `CurveAnimation`, face tracks, an MCP server so agents can drive Studio directly, and
    armature/skin export in the GLB.
 7. **CLI parity**: batch `--out-dir`, `--ext`, `--json` field-for-field parity with Bob.
