@@ -512,20 +512,22 @@ delta 0, well under the 1e-6 bound).
 `examples/r6_rig.pipe` exported with `--out proof\r6_rig.glb --scene` and imported headless:
 
 ```
-IMPORT_OK meshes=6 empties=8
-  joint='HumanoidRootPart' parent='R6'
+IMPORT_OK meshes=6 armature='R6' bones=7
+  joint='HumanoidRootPart' parent=None
   joint='Torso' parent='HumanoidRootPart'
   joint='Head' parent='Torso'
   ...
 PIVOTS_OK
-HIERARCHY_OK
+  part='Torso' skinned=armature groups=7
+  part='Head' skinned=armature groups=7
+  ...
+SKIN_OK
 BOUNDS min=(-1.0, -0.25, -1.5) max=(1.0, 0.25, 1.0) size=3.240
+ENGINE BLENDER_EEVEE
 RENDER_OK proof/r6_rig_render.png
 ```
 
-Each joint is a group node at its pivot (Head 0.5 m above Torso, shoulders +/-0.5 m at 0.25 m,
-hips at -0.5 m), each body part is a child of its joint, and the pivots are checked numerically.
-The render at `proof/r6_rig_render.png` is the blocky R6 character.
+The GLB now carries a real glTF skin: the rig's joint nodes are the armature's joints (with inverse bind matrices), so Blender imports a 7-bone armature whose bone parentage is the Motor6D tree, and every body part is a skinned mesh with an armature modifier and one vertex group per joint. The pivots are checked numerically (Head 0.5 m above Torso, shoulders +/-0.5 m at 0.25 m, hips at -0.5 m). The render at `proof/r6_rig_render.png` is the blocky R6 character.
 
 ### R6 animation proof
 
@@ -768,10 +770,10 @@ The project itself is MIT licensed.
   still-frame values otherwise.
 - Animation is the R6/R15 slice: no IK, physics, face tracks, `CurveAnimation` (quaternion
   curves) or marker events, no per-key translation on the pose tree (positions export and
-  round-trip but `pose()` keys rotations), and no armature in the GLB (joint group nodes and
-  pivots only - the Blender bridge builds its own bones). R15 uses Studio's real part sizes and
-  joint frames (`morpherEditorR15.rbxmx`, rounded to 1e-4 studs, left values on both sides),
-  as do its joint names and part tree. The `partScale` default is
+  round-trip but `pose()` keys rotations), and the GLB armature is a rigid skin (one joint per
+  body part, weight 1 - no smooth skin weights across joints). R15 uses Studio's real part
+  sizes and joint frames (`morpherEditorR15.rbxmx`, rounded to 1e-4 studs, left values on both
+  sides), as do its joint names and part tree. The `partScale` default is
   0.5 m/stud, the scale the Studio R6 export uses. Easing is stored per pose (Roblox's
   `Pose.EasingStyle`/`EasingDirection`) and sampled by bobeRS; the Blender bridge bakes linear
   interpolation and ignores it.
@@ -812,6 +814,6 @@ The project itself is MIT licensed.
 5. **Renderer depth**: MIS and emissive-mesh light sampling, textures and HDRI,
    depth of field, glass, bloom and lens effects, and Bob's physical sky.
 6. **Animation, deeper**: IK, physics,
-   `CurveAnimation`, face tracks, an MCP server so agents can drive Studio directly, and
-   armature/skin export in the GLB.
+   `CurveAnimation`, face tracks, smooth skin weights, and an MCP server so agents can drive
+   Studio directly.
 7. **CLI parity**: batch `--out-dir`, `--ext`, `--json` field-for-field parity with Bob.

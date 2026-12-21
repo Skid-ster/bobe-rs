@@ -482,6 +482,37 @@ impl Rig {
     }
 }
 
+/// The skinned armature of a rig GLB export: the joint group paths and the
+/// body part each joint drives. The GLB writer turns this into a glTF skin
+/// (a joint list, inverse bind matrices and per-vertex joint/weight
+/// attributes) so Blender imports a real armature instead of loose pivots.
+#[derive(Clone, Debug, Default)]
+pub struct Skin {
+    /// The root joint's group path; every joint path starts with it.
+    pub root: String,
+    /// Every joint's group path in pose-tree order, parents first.
+    pub joints: Vec<String>,
+    /// Body part name -> the joint group path driving it.
+    pub parts: Vec<(String, String)>,
+}
+
+impl Skin {
+    /// The skin over the group paths `Rig::group_paths` made: each path is a
+    /// joint and its leaf names the body part it drives.
+    pub fn from_paths(paths: &[(String, String)]) -> Self {
+        Self {
+            root: paths.first().map(|(path, _)| path.clone()).unwrap_or_default(),
+            joints: paths.iter().map(|(path, _)| path.clone()).collect(),
+            parts: paths.iter().map(|(path, part)| (part.clone(), path.clone())).collect(),
+        }
+    }
+
+    /// The joint group path driving `part`, if any.
+    pub fn joint_of(&self, part: &str) -> Option<&str> {
+        self.parts.iter().find(|(name, _)| name == part).map(|(_, path)| path.as_str())
+    }
+}
+
 fn affine(rotation: &[[f64; 3]; 3], position: [f64; 3]) -> Mat4 {
     // `rotation` is row-major; a Mat4 column is one rotated basis vector.
     Mat4::from_cols(

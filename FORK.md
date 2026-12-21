@@ -84,9 +84,10 @@ steps" sections are the full list; the biggest items are:
 - The path tracer is a subset of Bob's renderer: no textures or HDRI, no denoiser, no
   glass/transmission, no depth of field, bloom, lens effects or spot lights, no MIS, and
   emissive materials do not light the scene. The sky is a gradient, not Bob's physical sky.
-  Animation is the R6/R15 slice: no IK, physics, face tracks or `CurveAnimation`, no
-  armature in the GLB (joint group nodes and pivots only), approximate R15 proportions, and
-  the Blender bridge ignores bobeRS easing when it bakes frames. There is no MCP server.
+  Animation is the R6/R15 slice: no IK, physics, face tracks or `CurveAnimation`; the GLB
+  armature is a rigid skin (one joint per part, no smooth weights); R15 uses Studio's real
+  proportions; and the Blender bridge ignores bobeRS easing when it bakes frames. There is no
+  MCP server.
 - Bevel only handles convex solids; Bob's boolean-cutter path for non-convex meshes is not
   implemented, so such parts are refused with an error.
 - One material per part: booleans and `add` keep the left side's material, and `mat` presets

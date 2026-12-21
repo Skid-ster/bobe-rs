@@ -337,6 +337,8 @@ pub struct EvalOutput {
     pub scene: crate::render::Scene,
     /// The animation clip `pose(...)` recorded, if any keys were made.
     pub clip: Option<Clip>,
+    /// The skinned armature a `rig(...)` built, for a GLB export.
+    pub skin: Option<crate::anim::Skin>,
 }
 
 /// A user function made by `def`.
@@ -400,6 +402,7 @@ fn eval_on_this_thread(program: &Program, frame: Frame) -> Result<EvalOutput, Ev
         rig: None,
         clip: Clip::new(),
         rig_parts: Vec::new(),
+        skin: None,
     };
     for stmt in &program.stmts {
         match stmt {
@@ -454,6 +457,7 @@ fn eval_on_this_thread(program: &Program, frame: Frame) -> Result<EvalOutput, Ev
         group_pivots: evaluator.group_pivots,
         scene: evaluator.scene,
         clip,
+        skin: evaluator.skin,
     })
 }
 
@@ -490,6 +494,8 @@ struct Evaluator {
     clip: Clip,
     /// Indices in `parts` of the rig's blocky body parts.
     rig_parts: Vec<usize>,
+    /// The skinned armature of the last `rig(...)`, for a GLB export.
+    skin: Option<anim::Skin>,
 }
 
 impl Evaluator {
@@ -2171,8 +2177,7 @@ impl Evaluator {
         // (bob metres): the GLB then imports as a joint hierarchy.
         let paths = rig.group_paths();
         for (path, part) in &paths {
-            let pivot = match rig.joint_driving(part) {
-                Some(joint) => {
+            let pivot = match rig.joint_driving(part) {                Some(joint) => {
                     let parent = rest.get(&joint.part0).copied().unwrap_or(Mat4::IDENTITY);
                     let point = parent.transform_point3(Vec3::new(
                         joint.c0_pos[0] as f32,
@@ -2185,6 +2190,8 @@ impl Evaluator {
             };
             self.group_pivots.push((path.clone(), pivot));
         }
+        // The same pose tree, as the armature a skinned GLB export writes.
+        self.skin = Some(anim::Skin::from_paths(&paths));
 
         for body in &rig.parts {
             let [sx, sy, sz] = body.size;

@@ -351,7 +351,11 @@ fn eval_command(args: &[String]) -> Result<(), String> {
                     } else {
                         fs::write(
                             &out_path,
-                            glb::export_glb_scene(&selected, &output.group_pivots),
+                            glb::export_glb_scene_with_skin(
+                                &selected,
+                                &output.group_pivots,
+                                output.skin.as_ref(),
+                            ),
                         )
                         .map_err(|e| format!("{out_path}: {e}"))?;
                     }

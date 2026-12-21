@@ -276,7 +276,8 @@ fn rig_glb_exports_the_joint_hierarchy() {
     let program = parser::parse_program(&lexer::tokenize(&source).unwrap()).unwrap();
     let output = eval::eval(&program).unwrap();
     assert_eq!(output.parts.len(), 6);
-    let glb_bytes = glb::export_glb_scene(&output.parts, &output.group_pivots);
+    let skin = output.skin.as_ref().expect("a rig export carries a skin");
+    let glb_bytes = glb::export_glb_scene_with_skin(&output.parts, &output.group_pivots, Some(skin));
     let json_len = u32::from_le_bytes(glb_bytes[12..16].try_into().unwrap()) as usize;
     let document: serde_json::Value = serde_json::from_slice(&glb_bytes[20..20 + json_len]).unwrap();
     let nodes = document["nodes"].as_array().unwrap();
@@ -304,6 +305,33 @@ fn rig_glb_exports_the_joint_hierarchy() {
     let translation: Vec<f64> =
         group("Head")["translation"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
     assert_eq!(translation, [0.0, 0.5, 0.0]);
+
+    // The rig is also a real skin: 7 joints (HRP + 6 parts), the root first,
+    // and every body part is a skinned scene root.
+    let skins = document["skins"].as_array().unwrap();
+    assert_eq!(skins.len(), 1);
+    let joints: Vec<u64> =
+        skins[0]["joints"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    assert_eq!(joints.len(), 7);
+    assert_eq!(skins[0]["skeleton"].as_u64(), Some(joints[0]));
+    assert_eq!(skins[0]["name"].as_str(), Some("R6"));
+    let head_joint = joints.iter().position(|j| *j == index("Head")).unwrap();
+    assert_eq!(head_joint, 2, "the joints are in pose-tree order");
+    // Inverse bind matrix 2 translates the head by -0.5 in glTF Y.
+    let accessor = skins[0]["inverseBindMatrices"].as_u64().unwrap() as usize;
+    let bin_header = 20 + json_len + 8;
+    let view = &document["bufferViews"][document["accessors"][accessor]["bufferView"].as_u64().unwrap() as usize];
+    let offset = bin_header + view["byteOffset"].as_u64().unwrap() as usize;
+    let read = |i: usize| f32::from_le_bytes(glb_bytes[offset + 4 * i..offset + 4 * i + 4].try_into().unwrap());
+    let matrix = 16 * head_joint;
+    assert_eq!([read(matrix + 12), read(matrix + 13), read(matrix + 14)], [0.0, -0.5, 0.0]);
+    let roots: Vec<u64> =
+        document["scenes"][0]["nodes"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    for part in ["Torso", "Head", "Left Arm", "Right Arm", "Left Leg", "Right Leg"] {
+        let node = nodes.iter().position(|n| n["name"] == part && n.get("mesh").is_some()).unwrap() as u64;
+        assert_eq!(nodes[node as usize]["skin"].as_u64(), Some(0), "{part}");
+        assert!(roots.contains(&node), "{part} must be a skinned root, not a joint child");
+    }
 }
 
 /// The render milestone: a scene traced on the CPU writes a real PNG, and the
