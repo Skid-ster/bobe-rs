@@ -59,7 +59,7 @@ There is no C++ toolchain or cmake involved. The project itself is MIT licensed.
 
 ## How it is checked
 
-- Unit and property tests plus end-to-end tests: 293 total (261 lib, 5 main, 11 cli,
+- Unit and property tests plus end-to-end tests: 294 total (262 lib, 5 main, 11 cli,
   2 corpus, 14 e2e), run by `cargo test`.
 - Corpus tests over real Bob scripts: eight upstream `.pipe` files checked in under
   `tests/corpus/` with their upstream paths, URLs and sha256 sums in `MANIFEST.md`. Two of
@@ -88,8 +88,10 @@ steps" sections are the full list; the biggest items are:
   `transmission=`/`ior=` glass, depth of field, bloom and lens effects, and approximate
   clearcoat/sheen.
   Animation is the R6/R15 slice: no IK or physics; markers, `CurveAnimation` curves and face
-  tracks are bobeRS clip-JSON data, not Roblox `AnimationClip` assets; the GLB armature is a
-  rigid skin (one joint per part, no smooth weights); R15 uses Studio's real proportions; and
+  tracks are bobeRS clip-JSON data, not Roblox `AnimationClip` assets; the GLB armature is
+  skinned with smooth weights across joints (a seam vertex blends the two joints, proven in
+  the r6_rig Blender proof by posing the neck: the seam stays closed where a rigid head
+  would separate by 0.42 m); R15 uses Studio's real proportions; and
   the Blender bridge ignores bobeRS easing when it bakes frames. There is no MCP server:
   driving Studio needs a Studio-side bridge plus an MCP service, which this crate does not
   ship.

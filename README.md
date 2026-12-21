@@ -601,12 +601,14 @@ PIVOTS_OK
   part='Head' skinned=armature groups=7
   ...
 SKIN_OK
-BOUNDS min=(-1.0, -0.25, -1.5) max=(1.0, 0.25, 1.0) size=3.240
+WEIGHTS_OK blended={'Torso': 24, 'Head': 12, 'Left Arm': 12, 'Right Arm': 12, 'Left Leg': 12, 'Right Leg': 12}
+DEFORM_OK smooth_gap=0.000000 rigid_gap=0.422618
+BOUNDS min=(-1.0, -0.775, -1.5) max=(1.0, 0.342, 1.204) size=3.544
 ENGINE BLENDER_EEVEE
 RENDER_OK proof/r6_rig_render.png
 ```
 
-The GLB now carries a real glTF skin: the rig's joint nodes are the armature's joints (with inverse bind matrices), so Blender imports a 7-bone armature whose bone parentage is the Motor6D tree, and every body part is a skinned mesh with an armature modifier and one vertex group per joint. The pivots are checked numerically (Head 0.5 m above Torso, shoulders +/-0.5 m at 0.25 m, hips at -0.5 m). The render at `proof/r6_rig_render.png` is the blocky R6 character.
+The GLB now carries a real glTF skin: the rig's joint nodes are the armature's joints (with inverse bind matrices), so Blender imports a 7-bone armature whose bone parentage is the Motor6D tree, and every body part is a skinned mesh with an armature modifier and one vertex group per joint. The pivots are checked numerically (Head 0.5 m above Torso, shoulders +/-0.5 m at 0.25 m, hips at -0.5 m). The weights are smooth, not rigid: each vertex blends between its part's joint and the joint across a seam by signed distance to the seam plane, every vertex's weights sum to 1, and the seam rings carry two joints at half weight each (the Head's whole bottom ring blends with Torso). The proof then poses the neck 50 degrees: the head's bottom ring stays on the torso's top ring (gap 0.000000 m) where a rigid head would separate them by 0.422618 m. The render at `proof/r6_rig_render.png` is the blocky R6 character with the neck turned and the left arm raised, the seams bending smoothly.
 
 ### R6 animation proof
 
@@ -948,8 +950,11 @@ The project itself is MIT licensed.
   still-frame values otherwise.
 - Animation is the R6/R15 slice: no IK or physics, and marker events, `CurveAnimation`
   quaternion/vector curves and face-control tracks live in bobeRS's own clip JSON rather than
-  being loaded as Roblox `AnimationClip` assets. The GLB armature is a rigid skin (one joint
-  per body part, weight 1 - no smooth skin weights across joints). R15 uses Studio's real part
+  being loaded as Roblox `AnimationClip` assets. The GLB armature has smooth skin weights
+  across joints: a vertex blends between its part's joint and the neighbouring joint (parent
+  or child) by signed distance to the seam plane, so a bent joint deforms instead of
+  splitting (the proof poses the neck and keeps the seam gap at 0 where a rigid head would
+  separate by 0.42 m). R15 uses Studio's real part
   sizes and joint frames (`morpherEditorR15.rbxmx`, rounded to 1e-4 studs, left values on both
   sides), as do its joint names and part tree. The `partScale` default is
   0.5 m/stud, the scale the Studio R6 export uses. Easing is stored per pose (Roblox's
@@ -998,7 +1003,7 @@ The project itself is MIT licensed.
    per-part material warnings on `add`, and sRGB tuple/hex parity everywhere.
 2. **Renderer depth**: solid-angle light sampling, contribution-aware light selection,
    spot lights, transparent RGBA output, and Bob's physical sky.
-3. **Animation, deeper**: IK, physics, smooth skin weights, and an MCP server so agents can
+3. **Animation, deeper**: IK, physics, and an MCP server so agents can
    drive Studio directly.
 4. **CLI parity, remaining**: `inspect`, strict outline validation, and the JSON fields the
    base has no data for (`warnings`, `log`, `open_at`, `surface_area`, material names).

@@ -87,6 +87,80 @@ for part in ("Torso", "Head", "Left Arm", "Right Arm", "Left Leg", "Right Leg"):
     print(f"  part={mesh.name!r} skinned=armature groups={len(groups)}")
 print("SKIN_OK")
 
+# Smooth weights: every vertex's weights sum to 1, and the seam rings blend
+# two joints instead of following one rigidly.
+def weights_of(mesh):
+    return [
+        {mesh.vertex_groups[g.group].name: g.weight for g in v.groups if g.weight > 1e-6}
+        for v in mesh.data.vertices
+    ]
+
+blended = {}
+for part in ("Torso", "Head", "Left Arm", "Right Arm", "Left Leg", "Right Leg"):
+    mesh = next(o for o in meshes if o.name.startswith(part))
+    for i, row in enumerate(weights_of(mesh)):
+        total = sum(row.values())
+        if abs(total - 1.0) > 1e-4:
+            raise SystemExit(f"{mesh.name}[{i}]: weights sum to {total}")
+        if len(row) > 1:
+            blended[part] = blended.get(part, 0) + 1
+if blended.get("Head", 0) < 4:
+    raise SystemExit(f"the neck seam does not blend: {blended}")
+print(f"WEIGHTS_OK blended={blended}")
+
+# Deformation: pose the neck and check the head's bottom ring stays on the
+# torso's top ring (a rigid skin would separate them by the whole rotation).
+import math
+
+head_mesh = next(o for o in meshes if o.name.startswith("Head"))
+torso_mesh = next(o for o in meshes if o.name.startswith("Torso"))
+
+def world_verts(obj, depsgraph):
+    evaluated = obj.evaluated_get(depsgraph)
+    data = evaluated.to_mesh()
+    try:
+        return [evaluated.matrix_world @ v.co for v in data.vertices]
+    finally:
+        evaluated.to_mesh_clear()
+
+rest_depsgraph = bpy.context.evaluated_depsgraph_get()
+rest_head = world_verts(head_mesh, rest_depsgraph)
+rest_torso = world_verts(torso_mesh, rest_depsgraph)
+head_bottom = min(v.z for v in rest_head)
+torso_top = max(v.z for v in rest_torso)
+head_ring = [i for i, v in enumerate(rest_head) if v.z < head_bottom + 1e-5]
+torso_ring = [i for i, v in enumerate(rest_torso) if v.z > torso_top - 1e-5]
+if len(head_ring) < 4 or len(torso_ring) < 4:
+    raise SystemExit(f"seam rings too small: {len(head_ring)} head, {len(torso_ring)} torso")
+
+neck = armature.pose.bones["Head"]
+neck.rotation_mode = "XYZ"
+neck.rotation_euler = (0.0, 0.0, math.radians(50))
+bpy.context.view_layer.update()
+posed_depsgraph = bpy.context.evaluated_depsgraph_get()
+posed_head = world_verts(head_mesh, posed_depsgraph)
+posed_torso = world_verts(torso_mesh, posed_depsgraph)
+
+def ring_gap(head_points, torso_points):
+    return max(min((h - t).length for t in torso_points) for h in head_points)
+
+gap_smooth = ring_gap([posed_head[i] for i in head_ring], [posed_torso[i] for i in torso_ring])
+# What a rigid head would do: the neck bone's deform matrix on the same ring.
+bone = armature.data.bones["Head"]
+rigid = armature.matrix_world @ neck.matrix @ bone.matrix_local.inverted() @ armature.matrix_world.inverted()
+gap_rigid = ring_gap([rigid @ rest_head[i] for i in head_ring], [rest_torso[i] for i in torso_ring])
+print(f"DEFORM_OK smooth_gap={gap_smooth:.6f} rigid_gap={gap_rigid:.6f}")
+if gap_smooth > 1e-4:
+    raise SystemExit(f"the blended seam separated by {gap_smooth}")
+if gap_rigid < 0.05:
+    raise SystemExit(f"the rigid comparison is too small to prove anything: {gap_rigid}")
+
+# Keep a visible pose for the render: the neck turned, the left arm raised.
+left = armature.pose.bones["Left Arm"]
+left.rotation_mode = "XYZ"
+left.rotation_euler = (math.radians(-60), 0.0, 0.0)
+bpy.context.view_layer.update()
+
 # World-space bounds of everything imported.
 points = [o.matrix_world @ Vector(corner) for o in meshes for corner in o.bound_box]
 min_v = Vector((min(p.x for p in points), min(p.y for p in points), min(p.z for p in points)))

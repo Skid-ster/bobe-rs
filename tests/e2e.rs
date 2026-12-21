@@ -335,6 +335,57 @@ fn rig_glb_exports_the_joint_hierarchy() {
         assert_eq!(nodes[node as usize]["skin"].as_u64(), Some(0), "{part}");
         assert!(roots.contains(&node), "{part} must be a skinned root, not a joint child");
     }
+
+    // The skin is smooth, not rigid: the head's bottom ring (the neck seam)
+    // blends half Torso and half Head, and every vertex's weights sum to 1.
+    let bin_header = 20 + json_len + 8;
+    let accessor_range = |accessor: usize| {
+        let view = &document["bufferViews"]
+            [document["accessors"][accessor]["bufferView"].as_u64().unwrap() as usize];
+        (
+            bin_header + view["byteOffset"].as_u64().unwrap() as usize,
+            document["accessors"][accessor]["count"].as_u64().unwrap() as usize,
+        )
+    };
+    let head_mesh = nodes.iter().position(|n| n["name"] == "Head" && n.get("mesh").is_some()).unwrap();
+    let mesh = nodes[head_mesh]["mesh"].as_u64().unwrap() as usize;
+    let attributes = &document["meshes"][mesh]["primitives"][0]["attributes"];
+    let joints_accessor = attributes["JOINTS_0"].as_u64().unwrap() as usize;
+    let weights_accessor = attributes["WEIGHTS_0"].as_u64().unwrap() as usize;
+    let (joints_at, count) = accessor_range(joints_accessor);
+    let (weights_at, weights_count) = accessor_range(weights_accessor);
+    assert_eq!(count, weights_count);
+    let torso_joint = joints.iter().position(|j| *j == index("Torso")).unwrap();
+    let mut blended = 0;
+    for i in 0..count {
+        let mut sum = 0.0f32;
+        let mut entries: Vec<(usize, f32)> = Vec::new();
+        for k in 0..4 {
+            let joint = u16::from_le_bytes(
+                glb_bytes[joints_at + 8 * i + 2 * k..joints_at + 8 * i + 2 * k + 2]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            let weight = f32::from_le_bytes(
+                glb_bytes[weights_at + 16 * i + 4 * k..weights_at + 16 * i + 4 * k + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            sum += weight;
+            if weight > 1e-6 {
+                entries.push((joint, weight));
+            }
+        }
+        assert!((sum - 1.0).abs() < 1e-5, "vertex {i} weights sum to {sum}");
+        if entries.len() == 2 {
+            blended += 1;
+            let mut slots: Vec<usize> = entries.iter().map(|(slot, _)| *slot).collect();
+            slots.sort();
+            assert_eq!(slots, vec![torso_joint, head_joint], "vertex {i}");
+            assert!((entries[0].1 - 0.5).abs() < 1e-5, "vertex {i}: {:?}", entries);
+        }
+    }
+    assert!(blended >= 4, "the neck seam should blend, got {blended} vertices");
 }
 
 /// The render milestone: a scene traced on the CPU writes a real PNG, and the
