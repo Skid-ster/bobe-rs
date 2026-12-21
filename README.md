@@ -271,8 +271,9 @@ limits). `--quiet`/`-q` silences a run (files are still written; as in Bob it al
 and the exit code is 1 if any failed. `--out` is refused in a batch, as in Bob.
 `--size` takes `WxH` or one number for a square. A script path of `-` reads stdin, `bobers
 spec TOPIC` prints one section of the spec, and `bobers version` prints the version.
-`--strict`/`--no-strict` are accepted, but bobeRS does not validate outlines strictly yet, so
-they change nothing. `--set name=value` replaces the expression of the script's first top-level
+`--strict` (the default, as in Bob) rejects a self-crossing `extrude2d` outline or hole, or a
+`revolve` profile that crosses itself (an open profile is checked with its ends joined to the
+axis); `--no-strict` builds it with a warning instead. `--set name=value` replaces the expression of the script's first top-level
 `name = ...` and `--variant "a=1;b=2"` is one more run on top of `--set` (with `--out`,
 variant k goes to `<stem>_<k>.<ext>`, as in Bob's batch mode). Parts are every top-level
 statement that produces a mesh, so helper assignments count too - keep knobs as numbers and
@@ -987,9 +988,9 @@ The project itself is MIT licensed.
   concatenated by `join`), as Bob's `to_mesh` does.
 - GLB uses unsigned-int indices and one primitive per part; no texture coordinates. Group
   nodes and inst sharing are GLB-only (OBJ writes flat objects).
-- CLI parity is partial. `--strict`/`--no-strict` are accepted but bobeRS has no strict
-  outline validation to switch, and a `--variant` with `--out` keeps bobeRS's numbered
-  outputs instead of Bob's batch error. `inspect` reads OBJ and STL only (no GLB/3MF/STEP).
+- CLI parity is partial. A `--variant` with `--out` keeps bobeRS's numbered
+  outputs instead of Bob's batch error, and `inspect` reads OBJ and STL only
+  (no GLB/3MF/STEP).
   The JSON has no `warnings`, `log`, `open_at` (where a leak is), `surface_area` or material
   name (`material` is a bobeRS object of colour/metallic/roughness), and its numbers are
   full-precision serde_json while Bob's compact form rounds to 4 significant digits
@@ -1003,5 +1004,5 @@ The project itself is MIT licensed.
    spot lights, transparent RGBA output, and Bob's physical sky.
 3. **Animation, deeper**: IK, physics, smooth skin weights, and an MCP server so agents can
    drive Studio directly.
-4. **CLI parity, remaining**: strict outline validation, and the JSON fields the
+4. **CLI parity, remaining**: the JSON fields the
    base has no data for (`warnings`, `log`, `open_at`, `surface_area`, material names).

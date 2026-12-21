@@ -352,6 +352,9 @@ pub struct EvalOutput {
     pub clip: Option<Clip>,
     /// The skinned armature a `rig(...)` built, for a GLB export.
     pub skin: Option<crate::anim::Skin>,
+    /// Warnings the run collected (a self-crossing outline built with
+    /// `--no-strict`, a dropped material on `add`, ...), in order.
+    pub warnings: Vec<String>,
 }
 
 /// A user function made by `def`.
@@ -387,19 +390,34 @@ pub struct Frame {
 /// `fps` are live while it runs, so a script can be swept over a clip.
 /// `Frame::default()` is a still: `t = 0`, frame 0 of 1 at the scene's fps.
 pub fn eval_at(program: &Program, frame: Frame) -> Result<EvalOutput, EvalError> {
+    eval_at_with(program, frame, None)
+}
+
+/// `eval_at` with the strictness switch: `strict` is Bob's `--strict`
+/// (`Some(true)`, the default) or `--no-strict` (`Some(false)`), which builds
+/// a self-crossing outline with a warning instead of an error.
+pub fn eval_at_with(
+    program: &Program,
+    frame: Frame,
+    strict: Option<bool>,
+) -> Result<EvalOutput, EvalError> {
     const EVAL_STACK: usize = 16 * 1024 * 1024;
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("bobers eval".into())
             .stack_size(EVAL_STACK)
-            .spawn_scoped(scope, || eval_on_this_thread(program, frame))
+            .spawn_scoped(scope, || eval_on_this_thread(program, frame, strict.unwrap_or(true)))
             .expect("spawn the evaluator thread")
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
 }
 
-fn eval_on_this_thread(program: &Program, frame: Frame) -> Result<EvalOutput, EvalError> {
+fn eval_on_this_thread(
+    program: &Program,
+    frame: Frame,
+    strict: bool,
+) -> Result<EvalOutput, EvalError> {
     let mut evaluator = Evaluator {
         vars: Vec::new(),
         funcs: Vec::new(),
@@ -416,6 +434,8 @@ fn eval_on_this_thread(program: &Program, frame: Frame) -> Result<EvalOutput, Ev
         clip: Clip::new(),
         rig_parts: Vec::new(),
         skin: None,
+        strict,
+        warnings: Vec::new(),
     };
     for stmt in &program.stmts {
         match stmt {
@@ -471,6 +491,7 @@ fn eval_on_this_thread(program: &Program, frame: Frame) -> Result<EvalOutput, Ev
         scene: evaluator.scene,
         clip,
         skin: evaluator.skin,
+        warnings: evaluator.warnings,
     })
 }
 
@@ -509,6 +530,12 @@ struct Evaluator {
     rig_parts: Vec<usize>,
     /// The skinned armature of the last `rig(...)`, for a GLB export.
     skin: Option<anim::Skin>,
+    /// Whether a self-crossing outline is an error (the default, Bob's strict
+    /// mode) or a warning that the surface passes through itself.
+    strict: bool,
+    /// Warnings the run collected: self-crossing outlines built with
+    /// `--no-strict`, and the like. They go to stderr and the JSON's `warnings`.
+    warnings: Vec<String>,
 }
 
 impl Evaluator {
@@ -913,6 +940,7 @@ impl Evaluator {
             "revolve" | "lathe" => {
                 let map = bind(call, &["profile", "segs"], &["profile", "segs", "z0", "at", "rot"])?;
                 let profile = self.profile_arg(&map, call.span)?;
+                let profile = self.rev_profile(profile, call.span)?;
                 let segs = self
                     .num_optional(&map, "segs")?
                     .map_or(Ok(32), |value| segment_count(value, call.span))?;
@@ -964,6 +992,7 @@ impl Evaluator {
                 if z0 == z1 {
                     return Err(EvalError::new("extrude2d: z0 and z1 must differ", call.span));
                 }
+                self.no_crossing("extrude2d", "outline", &profile, call.span)?;
                 let mut geometry = geom::prism_mesh(&profile, z0, z1);
                 if geometry.triangle_count() == 0 {
                     return Err(EvalError::new(
@@ -988,6 +1017,7 @@ impl Evaluator {
                                 *span,
                             ));
                         }
+                        self.no_crossing("extrude2d", "hole", &hole_profile, *span)?;
                         let d = (z1 - z0).abs();
                         let cutter = geom::prism_mesh(
                             &hole_profile,
@@ -2120,6 +2150,67 @@ impl Evaluator {
             return Err(EvalError::new("`profile` needs at least two points", *arg_span));
         }
         Ok(profile)
+    }
+
+    /// As in Sculta, a loop that crosses itself is an error: the surface built from
+    /// it would pass through itself. With `--no-strict` it is built with a warning.
+    fn no_crossing(
+        &mut self,
+        shape: &str,
+        what: &str,
+        loop_pts: &[(f64, f64)],
+        span: Span,
+    ) -> Result<(), EvalError> {
+        if ops::crosses(loop_pts) {
+            if self.strict {
+                return Err(EvalError::new(
+                    format!(
+                        "{shape}: the {what} crosses itself, so the surface would pass through itself"
+                    ),
+                    span,
+                ));
+            }
+            self.warnings.push(format!(
+                "line {}: {shape}: the {what} crosses itself, so the surface passes through itself (built: --no-strict)",
+                span.line
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bob's revolve profile: repeated points go, then the profile is checked
+    /// for self-crossing as Sculta does - a ring as it is, an open profile
+    /// with its ends joined to the axis (r = 0).
+    fn rev_profile(
+        &mut self,
+        profile: Vec<(f64, f64)>,
+        span: Span,
+    ) -> Result<Vec<(f64, f64)>, EvalError> {
+        let mut p: Vec<(f64, f64)> = Vec::new();
+        for q in profile {
+            if p.last().is_none_or(|l: &(f64, f64)| (l.0 - q.0).abs() + (l.1 - q.1).abs() >= 1e-9) {
+                p.push(q);
+            }
+        }
+        let n = p.len();
+        if n < 2 {
+            return Ok(p);
+        }
+        let (f, e) = (p[0], p[n - 1]);
+        let mut check = p.clone();
+        if n > 3 && (f.0 - e.0).abs() + (f.1 - e.1).abs() < 1e-7 {
+            // A ring: checked without its repeated last point.
+            check.pop();
+        } else {
+            if e.0 > 1e-7 {
+                check.push((0.0, e.1));
+            }
+            if f.0 > 1e-7 {
+                check.insert(0, (0.0, f.1));
+            }
+        }
+        self.no_crossing("revolve", "profile", &check, span)?;
+        Ok(p)
     }
 
     // ------------------------------------------------ shapes, placement, math
@@ -5141,8 +5232,7 @@ mod tests {
     }
 
     #[test]
-    fn load_reads_a_mesh_file_and_turns_y_up() {
-        let dir = std::env::temp_dir().join(format!("bobe-rs-eval-load-{}", std::process::id()));
+    fn load_reads_a_mesh_file_and_turns_y_up() {        let dir = std::env::temp_dir().join(format!("bobe-rs-eval-load-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tri.obj");
         std::fs::write(&path, "v 0 0 0\nv 0 1 0\nv 1 0 0\nf 1 2 3\n").unwrap();
@@ -5164,5 +5254,59 @@ mod tests {
         let err = eval_src("m = load(\"nope.obj\")").unwrap_err();
         assert!(err.to_string().contains("reading nope.obj"), "{err}");
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn eval_strict(source: &str, strict: bool) -> Result<EvalOutput, EvalError> {
+        let tokens = tokenize(source).unwrap();
+        let program = parse_program(&tokens).unwrap();
+        eval_at_with(&program, Frame::default(), Some(strict))
+    }
+
+    #[test]
+    fn strict_rejects_a_self_crossing_outline_and_no_strict_warns() {
+        // A bowtie outline crosses itself.
+        let bowtie = "m = extrude2d([(0, 0), (1, 1), (1, 0), (0, 1)], z0=0, z1=0.5)";
+        let err = eval_strict(bowtie, true).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("extrude2d: the outline crosses itself"), "{text}");
+        // Strict is the default.
+        assert!(eval_src(bowtie).is_err());
+        // --no-strict builds it, with a warning that says so.
+        let out = eval_strict(bowtie, false).unwrap();
+        assert_eq!(out.parts.len(), 1);
+        assert_eq!(out.warnings.len(), 1);
+        assert!(out.warnings[0].contains("crosses itself"), "{:?}", out.warnings);
+        assert!(out.warnings[0].contains("(built: --no-strict)"), "{:?}", out.warnings);
+        assert!(out.warnings[0].contains("line 1:"), "{:?}", out.warnings);
+
+        // A hole is checked too.
+        let holed = "m = extrude2d([(0, 0), (2, 0), (2, 2), (0, 2)], holes=[[(0.5, 0.5), (1.5, 1.5), (1.5, 0.5), (0.5, 1.5)]])";
+        let err = eval_strict(holed, true).unwrap_err();
+        assert!(err.to_string().contains("the hole crosses itself"), "{err}");
+        assert_eq!(eval_strict(holed, false).unwrap().warnings.len(), 1);
+
+        // A clean outline and a clean ring are fine either way.
+        let clean = "m = extrude2d([(0, 0), (2, 0), (2, 1), (1, 1), (1, 2), (0, 2)])";
+        assert!(eval_strict(clean, true).unwrap().warnings.is_empty());
+        let ring = "m = revolve([(1, 0), (2, 0), (2, 1), (1, 1), (1, 0)])";
+        assert!(eval_strict(ring, true).unwrap().warnings.is_empty());
+    }
+
+    #[test]
+    fn strict_checks_a_revolve_profile_with_its_ends_on_the_axis() {
+        // The open profile is checked with its ends joined to the axis: this Z
+        // outline crosses itself there.
+        let crossed = "m = revolve([(1, 0), (0, 1), (1, 1), (0, 0)])";
+        let err = eval_strict(crossed, true).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("revolve: the profile crosses itself"), "{text}");
+        let out = eval_strict(crossed, false).unwrap();
+        assert_eq!(out.warnings.len(), 1);
+        // A profile that runs up the axis cleanly is accepted.
+        let mug = "m = revolve([(0, 0), (0.4, 0), (0.4, 0.5), (0, 0.5)])";
+        assert!(eval_strict(mug, true).is_ok());
+        // Repeated points are dropped before the check, as Bob does.
+        let repeated = "m = revolve([(0, 0), (0.4, 0), (0.4, 0), (0.4, 0.5), (0, 0.5)])";
+        assert!(eval_strict(repeated, true).is_ok());
     }
 }

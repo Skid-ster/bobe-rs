@@ -153,6 +153,8 @@ cli         bobers eval script.pipe                    build and print part chec
             bobers eval script.pipe --render frames.gif       the frames as a GIF (or .y4m)
             bobers eval script.pipe --frames 12 --fps 12      override render(frames=, fps=)
             bobers eval script.pipe --json             checks as JSON (--full: every field)
+            --strict (default) / --no-strict           reject / build (with a warning)
+                                                       a self-crossing extrude2d or revolve outline
             bobers eval script.pipe --set w=2          replace the script's top-level w
             bobers eval script.pipe --variant "a=1;b=2"  one more run per variant (out_0,
                                           out_1, ... with --out)
@@ -268,10 +270,12 @@ struct Options {
     fps: Option<f64>,
     sets: Vec<String>,
     variants: Vec<String>,
+    /// Bob's strict mode (the default): a self-crossing outline is an error.
+    strict: bool,
 }
 
 fn parse_options(args: &[String]) -> Result<Options, String> {
-    let mut o = Options::default();
+    let mut o = Options { strict: true, ..Options::default() };
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -308,8 +312,8 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                 o.full = true;
             }
             "--quiet" | "-q" => o.quiet = true,
-            // bobeRS has no strictness switch yet: outlines are not validated either way.
-            "--strict" | "--no-strict" => {}
+            "--strict" => o.strict = true,
+            "--no-strict" => o.strict = false,
             "--spp" => {
                 i += 1;
                 let value = args.get(i).ok_or("`--spp` needs a number")?;
@@ -492,7 +496,8 @@ fn eval_run(plan: &Plan, o: &Options, source: &Result<String, String>) -> Result
     }
 
     let eval_started = std::time::Instant::now();
-    let output = eval::eval(&program).map_err(|e| format!("{}: {e}", plan.script))?;
+    let output = eval::eval_at_with(&program, eval::Frame::default(), Some(o.strict))
+        .map_err(|e| format!("{}: {e}", plan.script))?;
     let eval_ms = eval_started.elapsed().as_secs_f64() * 1000.0;
 
     if !plan.quiet && !plan.json {
@@ -504,6 +509,11 @@ fn eval_run(plan: &Plan, o: &Options, source: &Result<String, String>) -> Result
         }
         if output.units != "m" {
             println!("units: {}", output.units);
+        }
+    }
+    if !plan.quiet && !plan.json {
+        for warning in &output.warnings {
+            eprintln!("warning: {warning}");
         }
     }
 
@@ -710,6 +720,7 @@ fn render_outputs(
         o.size,
         o.spp,
         o.denoise,
+        o.strict,
         plan.quiet || plan.json,
         written,
     )?;
@@ -729,6 +740,7 @@ fn render_frames(
     size: Option<(usize, usize)>,
     spp: Option<usize>,
     denoise: bool,
+    strict: bool,
     quiet: bool,
     written: &mut Vec<String>,
 ) -> Result<String, String> {
@@ -747,9 +759,10 @@ fn render_frames(
     let mut look = (0.0f32, render::Tonemap::Aces);
     for frame in 0..frames {
         let time = frame as f64 / fps;
-        let output = eval::eval_at(
+        let output = eval::eval_at_with(
             program,
             eval::Frame { time: Some(time), fps: Some(fps), frames: Some(frames) },
+            Some(strict),
         )
         .map_err(|e| format!("frame {frame}: {e}"))?;
         let mut scene = output.scene.clone();
@@ -1016,6 +1029,9 @@ fn output_json(
     if !written.is_empty() || plan.full {
         map.insert("written".into(), serde_json::json!(written));
     }
+    if !output.warnings.is_empty() || plan.full {
+        map.insert("warnings".into(), serde_json::json!(output.warnings));
+    }
     if let Some(summary) = render_summary {
         map.insert("render".into(), summary.into());
     }
@@ -1125,5 +1141,26 @@ mod tests {
         assert!(run(&args).is_err());
         let args = ["inspect".to_string()];
         assert!(run(&args).is_err());
+    }
+
+    #[test]
+    fn strict_flags_switch_outline_validation() {
+        // Strict is the default, as in Bob.
+        assert!(parse_options(&[]).unwrap().strict);
+        assert!(!parse_options(&["--no-strict".to_string()]).unwrap().strict);
+        assert!(parse_options(&["--strict".to_string()]).unwrap().strict);
+
+        let dir = std::env::temp_dir().join(format!("bobe-rs-main-strict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("bowtie.pipe");
+        std::fs::write(&script, "m = extrude2d([(0, 0), (1, 1), (1, 0), (0, 1)])\n").unwrap();
+        let args = ["eval".to_string(), script.to_string_lossy().into_owned()];
+        // A self-crossing outline is an error by default...
+        assert!(run(&args).is_err());
+        // ...and builds, with a warning, under --no-strict.
+        let mut args = args.to_vec();
+        args.push("--no-strict".to_string());
+        assert!(run(&args).is_ok());
+        std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -1345,6 +1345,52 @@ pub fn gear(
     Ok(g)
 }
 
+/// 2D cross product of the turns (a - o) x (b - o).
+fn cross2(o: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+}
+
+/// Whether segments a-b and c-d properly cross (each straddles the other's line).
+pub fn seg_cross(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    let d1 = cross2(a, b, c);
+    let d2 = cross2(a, b, d);
+    let d3 = cross2(c, d, a);
+    let d4 = cross2(c, d, b);
+    ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
+        && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+}
+
+/// Whether two sides of a ring cross, or one doubles back along the side before it
+/// (Bob's `crosses`; the strict outline check uses it).
+pub fn crosses(p: &[(f64, f64)]) -> bool {
+    let n = p.len();
+    if n < 3 {
+        return false;
+    }
+    for i in 0..n {
+        let a = p[(i + n - 1) % n];
+        let b = p[i];
+        let c = p[(i + 1) % n];
+        let (x1, y1, x2, y2) = (a.0 - b.0, a.1 - b.1, c.0 - b.0, c.1 - b.1);
+        let (l1, l2) = ((x1 * x1 + y1 * y1).sqrt(), (x2 * x2 + y2 * y2).sqrt());
+        if l1 > 0.0 && l2 > 0.0 {
+            let (u1, u2) = ((x1 / l1, y1 / l1), (x2 / l2, y2 / l2));
+            if (u1.0 * u2.1 - u1.1 * u2.0).abs() < 1e-12 && u1.0 * u2.0 + u1.1 * u2.1 > 0.0 {
+                return true;
+            }
+        }
+        // Sides two apart on: adjacent sides share an end, and side n-1 is next to side 0.
+        for j in i + 2..n {
+            if (i > 0 || j + 1 < n)
+                && seg_cross(p[i], p[(i + 1) % n], p[j], p[(j + 1) % n])
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1762,5 +1808,22 @@ mod tests {
                 4.0 * solid_volume
             );
         }
+    }
+
+    #[test]
+    fn crosses_catches_bowties_spikes_and_clean_rings() {
+        // A square is simple, in either winding.
+        let square = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        assert!(!crosses(&square));
+        assert!(!crosses(&square.iter().rev().copied().collect::<Vec<_>>()));
+        // A bowtie: side 0-1 crosses side 2-3.
+        let bowtie = [(0.0, 0.0), (1.0, 1.0), (1.0, 0.0), (0.0, 1.0)];
+        assert!(crosses(&bowtie));
+        // A spike doubling back on itself.
+        let spike = [(0.0, 0.0), (1.0, 0.0), (0.5, 0.0), (0.5, 1.0)];
+        assert!(crosses(&spike));
+        // A concave but simple L.
+        let l = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0), (1.0, 2.0), (0.0, 2.0)];
+        assert!(!crosses(&l));
     }
 }
