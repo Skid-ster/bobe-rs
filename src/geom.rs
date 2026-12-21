@@ -199,31 +199,24 @@ impl Geometry {
 
         let mut boundary_edges = 0;
         let mut non_manifold_edges = 0;
-        // Bob's open_at: the middle of the first open or non-manifold edge in
-        // sorted (u, v) order, so a leak can be pointed at.
-        let mut first_bad: Option<(u32, u32)> = None;
+        // The first open or non-manifold edge (by welded vertex ids), for where a leak is.
+        let mut open_edge: Option<(u32, u32)> = None;
         for (&(u, v), &(forward, backward)) in &edges {
             let total = forward + backward;
-            let bad = if total == 1 {
+            let bad = total == 1 || !(forward == 1 && backward == 1);
+            if bad && open_edge.is_none_or(|(a, b)| (u, v) < (a, b)) {
+                open_edge = Some((u, v));
+            }
+            if total == 1 {
                 boundary_edges += 1;
-                true
             } else if !(forward == 1 && backward == 1) {
                 // More than two faces, or two faces running the same way.
                 non_manifold_edges += 1;
-                true
-            } else {
-                false
-            };
-            if bad && first_bad.is_none_or(|key| (u, v) < key) {
-                first_bad = Some((u, v));
             }
         }
-        let open_at = match first_bad {
-            Some((u, v)) => {
-                (welded_positions[u as usize] + welded_positions[v as usize]) * 0.5
-            }
-            None => Vec3::ZERO,
-        };
+        let open_at = open_edge.map(|(u, v)| {
+            (welded_positions[u as usize] + welded_positions[v as usize]) * 0.5
+        });
 
         let mut roots = std::collections::HashSet::new();
         for (vertex, is_used) in used.iter().enumerate() {
@@ -235,28 +228,18 @@ impl Geometry {
         // Only vertices a triangle references are part of the surface.
         let used_vertices = used.iter().filter(|is_used| **is_used).count();
 
-        let volume: f64 = self
-            .indices
-            .chunks_exact(3)
-            .map(|triangle| {
-                let a = self.positions[triangle[0] as usize].as_dvec3();
-                let b = self.positions[triangle[1] as usize].as_dvec3();
-                let c = self.positions[triangle[2] as usize].as_dvec3();
-                a.dot(b.cross(c)) / 6.0
-            })
-            .sum();
+        let mut volume = 0.0;
+        let mut surface_area = 0.0;
+        for triangle in self.indices.chunks_exact(3) {
+            let a = self.positions[triangle[0] as usize].as_dvec3();
+            let b = self.positions[triangle[1] as usize].as_dvec3();
+            let c = self.positions[triangle[2] as usize].as_dvec3();
+            volume += a.dot(b.cross(c)) / 6.0;
+            surface_area += (b - a).cross(c - a).length() * 0.5;
+        }
 
-        // Bob's `area`: the sum of the triangle areas, in square metres.
-        let surface_area: f64 = self
-            .indices
-            .chunks_exact(3)
-            .map(|triangle| {
-                let a = self.positions[triangle[0] as usize].as_dvec3();
-                let b = self.positions[triangle[1] as usize].as_dvec3();
-                let c = self.positions[triangle[2] as usize].as_dvec3();
-                (b - a).cross(c - a).length() / 2.0
-            })
-            .sum();
+        // Bob's `area`: the sum of the triangle areas, in square metres, is
+        // accumulated with the volume above.
 
         let (bbox_min, bbox_max) = self.bounds().unwrap_or_default();
 
@@ -296,15 +279,15 @@ pub struct Stats {
     pub shells: usize,
     /// Signed volume; the sum over shells, so overlapping shells count twice.
     pub volume: f64,
-    /// The total triangle area in square metres (Bob's `area`).
+    /// The total triangle area in square metres (Bob's `surface_area`).
     pub surface_area: f64,
     pub bbox_min: Vec3,
     pub bbox_max: Vec3,
+    /// The middle of the first open or non-manifold edge, to say where a leak
+    /// is (Bob's `open_at`); `None` when the mesh is watertight.
+    pub open_at: Option<Vec3>,
     /// Euler-characteristic genus when watertight and a single shell.
     pub genus: Option<i64>,
-    /// The middle of the first open or non-manifold edge, to say where a leak
-    /// is (Bob's `open_at`); zero when the mesh is watertight.
-    pub open_at: Vec3,
 }
 
 impl Stats {
@@ -606,8 +589,7 @@ pub fn polygon_mesh(n: usize, r: f64, h: f64) -> Geometry {
 
 /// Triangulate a simple polygon (counter-clockwise) by ear clipping, returning
 /// index triples. A degenerate outline falls back to a fan.
-pub(crate) fn triangulate_polygon(points: &[(f64, f64)]) -> Vec<[usize; 3]> {
-    let n = points.len();
+pub(crate) fn triangulate_polygon(points: &[(f64, f64)]) -> Vec<[usize; 3]> {    let n = points.len();
     let mut out = Vec::new();
     if n < 3 {
         return out;
@@ -662,6 +644,71 @@ pub(crate) fn triangulate_polygon(points: &[(f64, f64)]) -> Vec<[usize; 3]> {
         }
     }
     out
+}
+
+/// Triangulate a face given as indices into `positions` by ear clipping in its
+/// dominant plane; the triangles keep the face's winding.
+pub(crate) fn triangulate_face(positions: &[Vec3], face: &[u32], out: &mut Vec<[u32; 3]>) {
+    if face.len() == 3 {
+        out.push([face[0], face[1], face[2]]);
+        return;
+    }
+    if face.len() < 3 {
+        return;
+    }
+    // Newell's normal, as Mesh::face_normal takes it.
+    let mut n = Vec3::ZERO;
+    for i in 0..face.len() {
+        let a = positions[face[i] as usize];
+        let b = positions[face[(i + 1) % face.len()] as usize];
+        n.x += (a.y - b.y) * (a.z + b.z);
+        n.y += (a.z - b.z) * (a.x + b.x);
+        n.z += (a.x - b.x) * (a.y + b.y);
+    }
+    // Project onto the plane that keeps orientation: (u, v) with u x v along
+    // the dominant normal axis, so a face wound around n keeps its sign.
+    let (u, v) = if n.x.abs() >= n.y.abs() && n.x.abs() >= n.z.abs() {
+        (1, 2)
+    } else if n.y.abs() >= n.z.abs() {
+        (2, 0)
+    } else {
+        (0, 1)
+    };
+    let axis = |p: Vec3, a: usize| if a == 0 { p.x } else if a == 1 { p.y } else { p.z };
+    let flat: Vec<(f64, f64)> = face
+        .iter()
+        .map(|&i| {
+            let p = positions[i as usize];
+            (axis(p, u) as f64, axis(p, v) as f64)
+        })
+        .collect();
+    let area: f64 = (0..flat.len())
+        .map(|i| {
+            let a = flat[i];
+            let b = flat[(i + 1) % flat.len()];
+            a.0 * b.1 - b.0 * a.1
+        })
+        .sum();
+    // Ear clipping wants counter-clockwise input; reverse a clockwise face and
+    // flip its triangles back.
+    let reversed = area < 0.0;
+    let order: Vec<usize> = if reversed {
+        (0..face.len()).rev().collect()
+    } else {
+        (0..face.len()).collect()
+    };
+    let ordered: Vec<(f64, f64)> = order.iter().map(|&i| flat[i]).collect();
+    for triangle in triangulate_polygon(&ordered) {
+        let mut mapped = [
+            face[order[triangle[0]]],
+            face[order[triangle[1]]],
+            face[order[triangle[2]]],
+        ];
+        if reversed {
+            mapped.swap(1, 2);
+        }
+        out.push(mapped);
+    }
 }
 
 /// Extrude a simple 2D outline from z0 to z1 (Bob's `extrude2d`/`prism`).
@@ -1465,6 +1512,187 @@ pub fn text3d_mesh(text: &str, size: f64, depth: f64) -> Geometry {
     out
 }
 
+// ---------------------------------------------------------------- terrain
+
+/// A hash of a lattice point to 0..1 (Bob's `hash3`).
+fn hash3(x: i64, y: i64, z: i64) -> f64 {
+    let mut h =
+        (x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663) ^ z.wrapping_mul(83492791)) as u64;
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^= h >> 33;
+    (h & 0xFF_FFFF) as f64 / 16_777_216.0
+}
+
+fn smooth_t(t: f64) -> f64 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Value noise and its gradient at p (Bob's `value_noise`).
+fn value_noise(p: Vec3) -> (f64, Vec3) {
+    let (px, py, pz) = (p.x as f64, p.y as f64, p.z as f64);
+    let (xi, yi, zi) = (px.floor(), py.floor(), pz.floor());
+    let (tx, ty, tz) = (px - xi, py - yi, pz - zi);
+    let (fx, fy, fz) = (smooth_t(tx), smooth_t(ty), smooth_t(tz));
+    let (x, y, z) = (xi as i64, yi as i64, zi as i64);
+    let c000 = hash3(x, y, z);
+    let c100 = hash3(x + 1, y, z);
+    let c010 = hash3(x, y + 1, z);
+    let c110 = hash3(x + 1, y + 1, z);
+    let c001 = hash3(x, y, z + 1);
+    let c101 = hash3(x + 1, y, z + 1);
+    let c011 = hash3(x, y + 1, z + 1);
+    let c111 = hash3(x + 1, y + 1, z + 1);
+    let k1 = c100 - c000;
+    let k2 = c010 - c000;
+    let k3 = c001 - c000;
+    let k4 = c110 - c010 - k1;
+    let k5 = c011 - c001 - k2;
+    let k6 = c101 - c001 - k1;
+    let k7 = c111 - c011 - c101 + c001 - k4;
+    let v = c000
+        + k1 * fx
+        + k2 * fy
+        + k3 * fz
+        + k4 * fx * fy
+        + k5 * fy * fz
+        + k6 * fz * fx
+        + k7 * fx * fy * fz;
+    let g = Vec3::new(
+        (6.0 * tx * (1.0 - tx) * (k1 + k4 * fy + k6 * fz + k7 * fy * fz)) as f32,
+        (6.0 * ty * (1.0 - ty) * (k2 + k4 * fx + k5 * fz + k7 * fx * fz)) as f32,
+        (6.0 * tz * (1.0 - tz) * (k3 + k5 * fy + k6 * fx + k7 * fx * fy)) as f32,
+    );
+    (v, g)
+}
+
+/// Heightfield value at (x, y) in noise units: eroded fbm (slopes damp the
+/// finer octaves, as in Quilez's terrain) or a ridged multifractal.
+fn terrain_h(x: f64, y: f64, z: f64, oct: usize, ridged: f64) -> f64 {
+    let (mut s, mut a, mut w) = (0.0, 0.5, 1.0);
+    let mut g = Vec3::ZERO;
+    let (mut px, mut py) = (x, y);
+    for _ in 0..oct {
+        let (n, dn) = value_noise(Vec3::new(px as f32, py as f32, z as f32));
+        let r = 1.0 - (2.0 * n - 1.0).abs();
+        let r = r * r * w;
+        w = (r * 2.0).clamp(0.0, 1.0);
+        g += dn * a as f32;
+        s += a * (ridged * r
+            + (1.0 - ridged) * (2.0 * n - 1.0) / (1.0 + (g.x * g.x + g.y * g.y) as f64));
+        let qx = px * 1.6 - py * 1.2 + 3.1;
+        py = px * 1.2 + py * 1.6 + 7.7;
+        px = qx;
+        a *= 0.5;
+    }
+    s
+}
+
+fn smooth_step(a: f64, b: f64, x: f64) -> f64 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Watertight heightfield solid over [-sx/2, sx/2] x [-sy/2, sy/2], peaks at
+/// `height`, flat ground at z = 0 and a thin base below. `falloff` (fraction of
+/// the size) fades the relief to flat ground at the edges; `flat` = (x, y, r)
+/// carves a shallow basin. `feature` is the noise feature size (0: 30% of the
+/// long side). `res` is the grid resolution along the long side.
+#[allow(clippy::too_many_arguments)]
+pub fn terrain_mesh(
+    sx: f64,
+    sy: f64,
+    height: f64,
+    res: usize,
+    seed: f64,
+    oct: usize,
+    ridged: f64,
+    falloff: f64,
+    feature: f64,
+    flat: Vec3,
+) -> Geometry {
+    let long = sx.max(sy);
+    let nx = ((res as f64 * sx / long).round() as usize).max(2);
+    let ny = ((res as f64 * sy / long).round() as usize).max(2);
+    let f = if feature > 0.0 { feature } else { long * 0.3 };
+    let dip = if flat.z as f64 > 0.0 { height * 0.03 } else { 0.0 };
+    let zb = -dip - height * 0.005;
+    let w = nx + 3;
+    let mut verts: Vec<Vec3> = Vec::with_capacity(w * (ny + 1));
+    let (mut lo, mut hi) = (1e300f64, -1e300f64);
+    for k in 0..w * (ny + 1) {
+        let i = k % w;
+        // The two points past the profile close the row's loop at the base.
+        let ix = if i > nx {
+            if i == nx + 1 { nx } else { 0 }
+        } else {
+            i
+        };
+        let x = sx * (ix as f64 / nx as f64 - 0.5);
+        let y = sy * ((k / w) as f64 / ny as f64 - 0.5);
+        let h = if i > nx {
+            zb
+        } else {
+            terrain_h(x / f + 0.37, y / f + 0.61, seed * 3.71 + 0.5, oct, ridged)
+        };
+        if i <= nx {
+            lo = lo.min(h);
+            hi = hi.max(h);
+        }
+        verts.push(Vec3::new(x as f32, y as f32, h as f32));
+    }
+    for k in 0..verts.len() {
+        if k % w <= nx {
+            let p = verts[k];
+            let mut h = ((p.z as f64 - lo) / (hi - lo).max(1e-9)).max(0.0);
+            h = h * h.sqrt() * height;
+            let d = (sx * 0.5 - p.x.abs() as f64).min(sy * 0.5 - p.y.abs() as f64)
+                / (falloff * long).max(1e-12);
+            h *= smooth_step(0.0, 1.0, d);
+            let d = (((p.x - flat.x) as f64).powi(2) + ((p.y - flat.y) as f64).powi(2)).sqrt()
+                / (flat.z as f64).max(1e-12);
+            let b = dip * (1.0 - d * d).max(0.0);
+            verts[k].z = ((h + b) * smooth_step(1.0, 2.0, d) - b) as f32;
+        }
+    }
+    let mut faces: Vec<Vec<u32>> = Vec::new();
+    for k in 0..w {
+        for j in 0..ny {
+            let a = (j * w + k) as u32;
+            let b = (j * w + (k + 1) % w) as u32;
+            faces.push(vec![a, b, b + w as u32, a + w as u32]);
+        }
+    }
+    // The two end caps: each row's closed loop as one polygon.
+    let top = (ny * w) as u32;
+    let mut first: Vec<u32> = Vec::with_capacity(w);
+    let mut last: Vec<u32> = Vec::with_capacity(w);
+    for k in 0..w {
+        first.push((w - 1 - k) as u32);
+        last.push(top + k as u32);
+    }
+    faces.push(first);
+    faces.push(last);
+
+    let mut geometry = Geometry::new();
+    for p in &verts {
+        geometry.positions.push(*p);
+        geometry.normals.push(Vec3::ZERO);
+    }
+    let mut triangles: Vec<[u32; 3]> = Vec::new();
+    for face in &faces {
+        triangulate_face(&geometry.positions, face, &mut triangles);
+    }
+    for t in triangles {
+        geometry.indices.extend_from_slice(&t);
+    }
+    geometry.flat_normals();
+    geometry.smooth_normals(70.0);
+    geometry
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1488,7 +1716,10 @@ mod tests {
         // A 2x4x6 box: 2*(2*4 + 2*6 + 4*6) = 88 square metres, no leak.
         let s = box_mesh(2.0, 4.0, 6.0, None).stats();
         assert!((s.surface_area - 88.0).abs() < 1e-5, "area {}", s.surface_area);
-        assert_eq!(s.open_at, Vec3::ZERO);
+        // The merged API is `open_at: Option<Vec3>` (the model lane's type):
+        // `None` says watertight, so there is no zero sentinel to confuse with
+        // a real leak at the origin.
+        assert_eq!(s.open_at, None);
 
         // One triangle: half a square metre, three boundary edges, and the
         // leak sits on the first edge in sorted order, (0, 1).
@@ -1499,7 +1730,7 @@ mod tests {
         let s = g.stats();
         assert!((s.surface_area - 0.5).abs() < 1e-6, "area {}", s.surface_area);
         assert_eq!(s.boundary_edges, 3);
-        assert_eq!(s.open_at, Vec3::new(0.5, 0.0, 0.0));
+        assert_eq!(s.open_at, Some(Vec3::new(0.5, 0.0, 0.0)));
     }
 
     #[test]
@@ -1507,6 +1738,75 @@ mod tests {
         let s = box_mesh(1.0, 1.0, 2.0, Some(0.5)).stats();
         assert!((s.bbox_min.z - 0.5).abs() < 1e-6);
         assert!((s.bbox_max.z - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stats_report_surface_area() {
+        // A 2 x 4 x 6 box: 2 * (8 + 12 + 24).
+        let s = box_mesh(2.0, 4.0, 6.0, None).stats();
+        assert!((s.surface_area - 88.0).abs() < 1e-4, "{}", s.surface_area);
+        // A faceted unit sphere is close to 4 pi.
+        let sphere = sphere_mesh(1.0, 32, None).stats();
+        let expected = 4.0 * std::f64::consts::PI;
+        assert!(
+            (sphere.surface_area - expected).abs() / expected < 0.05,
+            "sphere area {}",
+            sphere.surface_area
+        );
+        // Scaling by 2 scales the area by 4.
+        let mut g = box_mesh(1.0, 1.0, 1.0, None);
+        g.transform(Mat4::from_scale(Vec3::splat(2.0)));
+        assert!((g.stats().surface_area - 24.0).abs() < 1e-4, "{}", g.stats().surface_area);
+    }
+
+    #[test]
+    fn terrain_is_a_watertight_heightfield() {
+        let g = terrain_mesh(10.0, 6.0, 1.0, 32, 0.0, 6, 0.0, 0.1, 0.0, Vec3::ZERO);
+        let s = g.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.shells, 1);
+        assert_eq!(s.genus, Some(0));
+        assert!(s.volume > 0.0, "volume {}", s.volume);
+        // It spans the requested footprint, peaks near `height` and keeps a base.
+        assert!((s.bbox_min.x + 5.0).abs() < 1e-4 && (s.bbox_max.x - 5.0).abs() < 1e-4, "{s:?}");
+        assert!((s.bbox_min.y + 3.0).abs() < 1e-4 && (s.bbox_max.y - 3.0).abs() < 1e-4, "{s:?}");
+        assert!(s.bbox_max.z > 0.5 && s.bbox_max.z <= 1.0 + 1e-4, "{s:?}");
+        assert!(s.bbox_min.z < 0.0);
+        // The highest point sits on the surface, and the same seed gives the same shape.
+        let again = terrain_mesh(10.0, 6.0, 1.0, 32, 0.0, 6, 0.0, 0.1, 0.0, Vec3::ZERO);
+        assert_eq!(g.stats().volume, again.stats().volume);
+        // A flat basin carves a dip below the ground at its centre.
+        let centre_z = |g: &Geometry| {
+            let mut best = (f32::MAX, 0.0f32);
+            for p in &g.positions {
+                let d = p.x * p.x + p.y * p.y;
+                if d < best.0 {
+                    best = (d, p.z);
+                }
+            }
+            best.1
+        };
+        let plain = centre_z(&g);
+        assert!(plain >= 0.0, "{plain}");
+        let basin = terrain_mesh(10.0, 6.0, 1.0, 32, 0.0, 6, 0.0, 0.1, 0.0, Vec3::new(0.0, 0.0, 2.0));
+        assert!(centre_z(&basin) < 0.0, "{}", centre_z(&basin));
+        assert!(basin.stats().watertight());
+    }
+
+    #[test]
+    fn stats_point_at_where_a_mesh_is_open() {
+        // A single triangle: three boundary edges, so it is open, and the leak
+        // location is the middle of its first edge.
+        let g = Geometry {
+            positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            normals: vec![Vec3::Z; 3],
+            indices: vec![0, 1, 2],
+        };
+        let s = g.stats();
+        assert!(!s.watertight());
+        assert_eq!(s.open_at, Some(Vec3::new(0.5, 0.0, 0.0)));
+        // A closed box has none.
+        assert_eq!(box_mesh(1.0, 1.0, 1.0, None).stats().open_at, None);
     }
 
     #[test]

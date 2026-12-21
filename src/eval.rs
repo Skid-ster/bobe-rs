@@ -22,9 +22,13 @@ use crate::render;
 /// A simple surface material. Colour is sRGB, 0..1, as Bob and CSS use it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Material {
-    /// Bob's material name: `"default"` until `mat("...")` names one.
+    /// The material's name: a preset's ("gold"), a colour string's ("#cc2222"),
+    /// or "default". Bob warns by name when a boolean drops one.
     pub name: String,
     pub color: [f32; 3],
+    /// Opacity 0..1 (Bob's `alpha`), carried for RGBA output; bobeRS renders
+    /// opaque pictures today.
+    pub alpha: f32,
     pub metallic: f32,
     pub roughness: f32,
     /// Emissive colour (sRGB) and strength: added to the radiance when a
@@ -38,8 +42,14 @@ pub struct Material {
     pub ior: f32,
     /// A smooth glossy coat over the base: 0 none, 1 a full coat.
     pub clearcoat: f32,
+    /// The coat layer's own roughness (a true coat lobe needs one; the renderer
+    /// lane owns how it shades).
+    pub clearcoat_roughness: f32,
     /// A grazing-angle fabric sheen: 0 none, 1 a full sheen.
     pub sheen: f32,
+    /// The sheen lobe's roughness and tint (sRGB), for a true sheen BRDF.
+    pub sheen_roughness: f32,
+    pub sheen_color: [f32; 3],
 }
 
 impl Default for Material {
@@ -49,6 +59,7 @@ impl Default for Material {
             // Bob's default colour is linear light (0.8); bobeRS stores sRGB and
             // the renderer/exporter convert it back, so it is encoded here.
             color: crate::render::sampling::linear_to_srgb(Vec3::splat(0.8)),
+            alpha: 1.0,
             metallic: 0.0,
             roughness: 0.5,
             emissive: [0.0, 0.0, 0.0],
@@ -56,7 +67,10 @@ impl Default for Material {
             transmission: 0.0,
             ior: 1.5,
             clearcoat: 0.0,
+            clearcoat_roughness: 0.03,
             sheen: 0.0,
+            sheen_roughness: 0.5,
+            sheen_color: [1.0, 1.0, 1.0],
         }
     }
 }
@@ -357,10 +371,11 @@ pub struct EvalOutput {
     pub clip: Option<Clip>,
     /// The skinned armature a `rig(...)` built, for a GLB export.
     pub skin: Option<crate::anim::Skin>,
-    /// Warnings the run collected (Bob's `warnings`): a dropped material, a
-    /// cut that missed, parts that almost touch, ...
+    /// Warnings the run collected (Bob's `warnings`): a dropped material on
+    /// `add`, a cut that missed, parts that almost touch, a self-crossing
+    /// outline built with `--no-strict`, ...
     pub warnings: Vec<String>,
-    /// Lines `print(...)` and `clearance(...)` wrote (Bob's `log`).
+    /// Lines `print`, `section` and `clearance` wrote (Bob's `log`).
     pub log: Vec<String>,
 }
 
@@ -397,19 +412,34 @@ pub struct Frame {
 /// `fps` are live while it runs, so a script can be swept over a clip.
 /// `Frame::default()` is a still: `t = 0`, frame 0 of 1 at the scene's fps.
 pub fn eval_at(program: &Program, frame: Frame) -> Result<EvalOutput, EvalError> {
+    eval_at_with(program, frame, None)
+}
+
+/// `eval_at` with the strictness switch: `strict` is Bob's `--strict`
+/// (`Some(true)`, the default) or `--no-strict` (`Some(false)`), which builds
+/// a self-crossing outline with a warning instead of an error.
+pub fn eval_at_with(
+    program: &Program,
+    frame: Frame,
+    strict: Option<bool>,
+) -> Result<EvalOutput, EvalError> {
     const EVAL_STACK: usize = 16 * 1024 * 1024;
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("bobers eval".into())
             .stack_size(EVAL_STACK)
-            .spawn_scoped(scope, || eval_on_this_thread(program, frame))
+            .spawn_scoped(scope, || eval_on_this_thread(program, frame, strict.unwrap_or(true)))
             .expect("spawn the evaluator thread")
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
 }
 
-fn eval_on_this_thread(program: &Program, frame: Frame) -> Result<EvalOutput, EvalError> {
+fn eval_on_this_thread(
+    program: &Program,
+    frame: Frame,
+    strict: bool,
+) -> Result<EvalOutput, EvalError> {
     let mut evaluator = Evaluator {
         vars: Vec::new(),
         funcs: Vec::new(),
@@ -426,6 +456,7 @@ fn eval_on_this_thread(program: &Program, frame: Frame) -> Result<EvalOutput, Ev
         clip: Clip::new(),
         rig_parts: Vec::new(),
         skin: None,
+        strict,
         warnings: Vec::new(),
         log: Vec::new(),
     };
@@ -524,9 +555,13 @@ struct Evaluator {
     rig_parts: Vec<usize>,
     /// The skinned armature of the last `rig(...)`, for a GLB export.
     skin: Option<anim::Skin>,
-    /// Warnings collected while running (Bob's `scene.warn`).
+    /// Whether a self-crossing outline is an error (the default, Bob's strict
+    /// mode) or a warning that the surface passes through itself.
+    strict: bool,
+    /// Warnings collected while running (Bob's `scene.warn`): self-crossing
+    /// outlines built with `--no-strict`, dropped materials, and the like.
     warnings: Vec<String>,
-    /// Lines `print(...)` and `clearance(...)` logged (Bob's `scene.log`).
+    /// Lines `print`, `section` and `clearance` logged (Bob's `scene.log`).
     log: Vec<String>,
 }
 
@@ -934,9 +969,52 @@ impl Evaluator {
                 let closed = self.bool_optional(&map, "closed")?.unwrap_or(false);
                 self.placed(geom::tube_mesh(&path, &radii, segs, closed), &map, call.span)
             }
+            "arc_tube" => {
+                // Sculta's arc_tube(center, rx, rz=rx, start=-90, end=90, r=0.08):
+                // a tube along an elliptical arc. Its at= is its center, as in
+                // Bob, so at= is accepted and ignored.
+                let map = bind(
+                    call,
+                    &["center", "rx", "rz", "start", "end", "r", "segs"],
+                    &["center", "rx", "rz", "start", "end", "r", "segs", "at", "z0", "rot"],
+                )?;
+                let center = match self.vec3_optional(&map, "center")? {
+                    Some(center) => center,
+                    None => Vec3::ZERO,
+                };
+                let rx = self.num_optional(&map, "rx")?.unwrap_or(0.5);
+                let rz = self.num_optional(&map, "rz")?.unwrap_or(rx as f64) as f32;
+                let start = self.num_optional(&map, "start")?.unwrap_or(-90.0);
+                let end = self.num_optional(&map, "end")?.unwrap_or(90.0);
+                let r = self.num_optional(&map, "r")?.unwrap_or(0.08);
+                positive(r, "r", call.span)?;
+                let segs = match self.num_optional(&map, "segs")? {
+                    Some(value) => count_of(value, 4.0, 4096.0, call.span)?,
+                    None => 24,
+                };
+                let mut path = Vec::with_capacity(segs + 1);
+                for i in 0..=segs {
+                    let t = (start + (end - start) * i as f64 / segs as f64).to_radians();
+                    path.push(Vec3::new(
+                        center.x + rx as f32 * t.cos() as f32,
+                        center.y,
+                        center.z + rz * t.sin() as f32,
+                    ));
+                }
+                let mut geometry = geom::tube_mesh(&path, &[r], 12, false);
+                if let Some(rot) = self.vec3_optional(&map, "rot")? {
+                    geometry.transform(euler_matrix(rot));
+                }
+                if let (Some(z0), Some((min, _))) = (self.num_optional(&map, "z0")?, geometry.bounds()) {
+                    geometry
+                        .transform(Mat4::from_translation(Vec3::new(0.0, 0.0, z0 as f32 - min.z)));
+                }
+                Ok(Value::Mesh(MeshValue::new(geometry, Material::default())))
+            }
             "revolve" | "lathe" => {
                 let map = bind(call, &["profile", "segs"], &["profile", "segs", "z0", "at", "rot"])?;
                 let profile = self.profile_arg(&map, call.span)?;
+                let profile = self.rev_profile(profile, call.span)?;
                 let segs = self
                     .num_optional(&map, "segs")?
                     .map_or(Ok(32), |value| segment_count(value, call.span))?;
@@ -988,6 +1066,7 @@ impl Evaluator {
                 if z0 == z1 {
                     return Err(EvalError::new("extrude2d: z0 and z1 must differ", call.span));
                 }
+                self.no_crossing("extrude2d", "outline", &profile, call.span)?;
                 let mut geometry = geom::prism_mesh(&profile, z0, z1);
                 if geometry.triangle_count() == 0 {
                     return Err(EvalError::new(
@@ -1012,6 +1091,7 @@ impl Evaluator {
                                 *span,
                             ));
                         }
+                        self.no_crossing("extrude2d", "hole", &hole_profile, *span)?;
                         let d = (z1 - z0).abs();
                         let cutter = geom::prism_mesh(
                             &hole_profile,
@@ -1042,6 +1122,65 @@ impl Evaluator {
                 positive(sy, "sy", call.span)?;
                 positive(t, "t", call.span)?;
                 self.placed(geom::box_mesh(sx, sy, t, None), &map, call.span)
+            }
+            "load" | "import" => {
+                // Bob's load("file.obj|.stl", yup=): an OBJ or STL mesh from disk.
+                let map = bind(call, &["path"], &["path", "file", "yup", "z0", "at", "rot"])?;
+                let Some((expr, span)) = map.get("path").or_else(|| map.get("file")) else {
+                    return Err(EvalError::new("load: missing path string", call.span));
+                };
+                let value = self.eval_expr(expr)?;
+                let path = match &value {
+                    Value::Str(path) | Value::Sym(path) => path.clone(),
+                    other => {
+                        return Err(EvalError::new(
+                            format!("load: path must be a string, found {}", other.type_name()),
+                            *span,
+                        ))
+                    }
+                };
+                let mut geometry =
+                    crate::import::load_mesh(&path).map_err(|error| EvalError::new(error, *span))?;
+                if self.bool_optional(&map, "yup")?.unwrap_or(false) {
+                    // Y-up to Z-up as Bob's load(yup=true) does: (x, y, z) -> (x, -z, y).
+                    geometry.transform(Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2));
+                }
+                self.placed(geometry, &map, call.span)
+            }
+            "terrain" => {
+                // Sculta's terrain: a heightfield solid from value-noise fbm.
+                let map = bind(
+                    call,
+                    &["sx", "sy", "height"],
+                    &[
+                        "sx", "sy", "height", "res", "seed", "octaves", "ridged", "falloff",
+                        "scale", "flat", "z0", "at", "rot",
+                    ],
+                )?;
+                let sx = self.num_optional(&map, "sx")?.unwrap_or(10.0);
+                let sy = self.num_optional(&map, "sy")?.unwrap_or(sx);
+                let height = self.num_optional(&map, "height")?.unwrap_or(sx * 0.2);
+                let res = self.num_optional(&map, "res")?.unwrap_or(128.0);
+                if !(sx > 0.0 && sy > 0.0 && height > 0.0 && (2.0..=2048.0).contains(&res)) {
+                    return Err(EvalError::new(
+                        "terrain: sizes and height must be positive, res 2..2048",
+                        call.span,
+                    ));
+                }
+                let octaves =
+                    self.num_optional(&map, "octaves")?.unwrap_or(6.0).clamp(1.0, 12.0) as usize;
+                let ridged = self.num_optional(&map, "ridged")?.unwrap_or(0.0);
+                let falloff = self.num_optional(&map, "falloff")?.unwrap_or(0.0);
+                let feature = self.num_optional(&map, "scale")?.unwrap_or(0.0);
+                let seed = self.num_optional(&map, "seed")?.unwrap_or(0.0);
+                let flat = self.vec3_optional(&map, "flat")?.unwrap_or(Vec3::ZERO);
+                self.placed(
+                    geom::terrain_mesh(
+                        sx, sy, height, res as usize, seed, octaves, ridged, falloff, feature, flat,
+                    ),
+                    &map,
+                    call.span,
+                )
             }
             "sweep" => {
                 let map = bind(
@@ -1296,6 +1435,17 @@ impl Evaluator {
                 }
                 Ok(Value::None)
             }
+            "volume" => {
+                let map = bind(call, &["part"], &["part"])?;
+                let part = self.mesh_arg(&map, "part", call.span)?;
+                Ok(Value::Num(part.geometry.stats().volume))
+            }
+            "bbox" => {
+                let map = bind(call, &["part"], &["part"])?;
+                let part = self.mesh_arg(&map, "part", call.span)?;
+                let (lo, hi) = part.geometry.bounds().unwrap_or_default();
+                Ok(Value::List(vec![point_value(lo), point_value(hi)]))
+            }
             "print" => {
                 // Bob's print: each value shown, then a space, one log line.
                 let mut line = String::new();
@@ -1318,14 +1468,23 @@ impl Evaluator {
                 self.log.push(line);
                 Ok(Value::None)
             }
+            "section" => {
+                let map = bind(call, &["part", "z"], &["part", "z"])?;
+                let part = self.mesh_arg(&map, "part", call.span)?;
+                let z = self.num_optional(&map, "z")?.unwrap_or(0.0);
+                let (area, loops) = ops::section(&part.geometry, z);
+                self.log
+                    .push(format!("section z={}: area={:.4} loops={}", fmt_num(z), area, loops));
+                Ok(Value::List(vec![Value::Num(area), Value::Num(loops as f64)]))
+            }
             "clearance" => {
                 // The smallest gap between two meshes, logged as Bob does.
                 let map = bind(call, &["a", "b"], &["a", "b"])?;
                 let a = self.mesh_arg(&map, "a", call.span)?;
                 let b = self.mesh_arg(&map, "b", call.span)?;
-                let distance = clearance(&a.geometry, &b.geometry, f64::INFINITY);
-                self.log.push(format!("clearance: {distance:.4}"));
-                Ok(Value::Num(distance))
+                let d = ops::clearance(&a.geometry, &b.geometry, 1e300);
+                self.log.push(format!("clearance: {d:.4}"));
+                Ok(Value::Num(d))
             }
             // ------------------------------------------------------ animation
             "rig" => self.make_rig(call),
@@ -1657,7 +1816,7 @@ impl Evaluator {
                 self.mesh_value_union(value.clone(), call.span).map(Value::Mesh)
             }
             "move" | "translate" | "rot" | "rotate" | "scale" | "add" | "cut" | "subtract"
-            | "difference" | "intersect" | "union" | "mat" | "material" | "bevel" | "fillet"
+            | "difference" | "intersect" | "union" | "mat" | "material" | "color" | "bevel" | "fillet"
             | "chamfer" | "mirror" | "array" | "radial" | "shell" | "solidify" | "hollow"
             | "subsurf" | "subdivide" | "align" | "align_z0" | "on" | "offset" | "deform" => {
                 Err(EvalError::new(
@@ -1912,6 +2071,7 @@ impl Evaluator {
                 if !call.args.is_empty() {
                     let map = bind(call, &["mesh"], &["mesh", "at"])?;
                     let tool = self.tool_at(&map, call.span)?;
+                    self.warn_lost_material(&mesh.material, &tool.material, call.span);
                     mesh.geometry =
                         boolean::boolean(&mesh.geometry, &tool.geometry, BoolOp::Union).map_err(
                             |error| EvalError::new(format!("`add` failed: {error}"), call.span),
@@ -1950,6 +2110,9 @@ impl Evaluator {
                         }
                     }
                 }
+                if matches!(op, BoolOp::Union) {
+                    self.warn_lost_material(&mesh.material, &other.material, call.span);
+                }
                 mesh.geometry = boolean::boolean(&mesh.geometry, &other.geometry, op).map_err(
                     |error| EvalError::new(format!("`{}` failed: {error}", call.name), call.span),
                 )?;
@@ -1977,14 +2140,15 @@ impl Evaluator {
                     call,
                     &["name"],
                     &[
-                        "name", "color", "metallic", "roughness", // stored
+                        "name", "color", "alpha", "metallic", "roughness", // stored
                         "emission", "emissive", "transmission", "ior", "clearcoat", "sheen",
-                        "scale", "alpha", "depth", "shader", "color2", "bump", "faces", // checked, not stored
+                        "clearcoat_roughness", "sheen_roughness", "sheen_color",
+                        "scale", "depth", "shader", "color2", "bump", "faces", // checked, not stored
                     ],
                 )?;
                 // These material fields are evaluated (so errors still surface)
                 // but have no effect yet.
-                for key in ["scale", "alpha", "depth", "shader", "color2", "bump", "faces"] {
+                for key in ["scale", "depth", "shader", "color2", "bump", "faces"] {
                     if let Some((expr, _)) = map.get(key) {
                         let _ = self.eval_expr(expr)?;
                     }
@@ -2048,8 +2212,21 @@ impl Evaluator {
                 if let Some(clearcoat) = self.num_optional(&map, "clearcoat")? {
                     mesh.material.clearcoat = clearcoat.clamp(0.0, 1.0) as f32;
                 }
+                if let Some(roughness) = self.num_optional(&map, "clearcoat_roughness")? {
+                    mesh.material.clearcoat_roughness = roughness.clamp(0.0, 1.0) as f32;
+                }
                 if let Some(sheen) = self.num_optional(&map, "sheen")? {
                     mesh.material.sheen = sheen.clamp(0.0, 1.0) as f32;
+                }
+                if let Some(roughness) = self.num_optional(&map, "sheen_roughness")? {
+                    mesh.material.sheen_roughness = roughness.clamp(0.0, 1.0) as f32;
+                }
+                if let Some((expr, span)) = map.get("sheen_color") {
+                    let value = self.eval_expr(expr)?;
+                    mesh.material.sheen_color = parse_color(&value, *span)?;
+                }
+                if let Some(alpha) = self.num_optional(&map, "alpha")? {
+                    mesh.material.alpha = alpha.clamp(0.0, 1.0) as f32;
                 }
                 // Bob warns when a material name resolved to nothing and no
                 // keyword argument gave the material anything: it will look plain.
@@ -2061,6 +2238,37 @@ impl Evaluator {
                             mesh.material.name
                         ),
                     );
+                }
+            }
+            "color" => {
+                // Sculta's color(r,g,b,a): sets only the colour (and alpha),
+                // leaving the rest of the material as it is.
+                let map = bind(call, &["r", "g", "b", "a"], &["r", "g", "b", "a", "alpha"])?;
+                let color = match map.get("r") {
+                    Some((expr, span)) => {
+                        let value = self.eval_expr(expr)?;
+                        match &value {
+                            Value::Num(_) => {
+                                let r = as_num(&value).unwrap();
+                                let g = self.num_optional(&map, "g")?.unwrap_or(0.8);
+                                let b = self.num_optional(&map, "b")?.unwrap_or(0.8);
+                                parse_color(
+                                    &Value::Tuple(vec![
+                                        Value::Num(r),
+                                        Value::Num(g),
+                                        Value::Num(b),
+                                    ]),
+                                    *span,
+                                )?
+                            }
+                            other => parse_color(other, *span)?,
+                        }
+                    }
+                    None => [0.8, 0.8, 0.8],
+                };
+                mesh.material.color = color;
+                if let Some(alpha) = self.num_optional(&map, "a")?.or(self.num_optional(&map, "alpha")?) {
+                    mesh.material.alpha = alpha.clamp(0.0, 1.0) as f32;
                 }
             }
             other => {
@@ -2201,6 +2409,82 @@ impl Evaluator {
             return Err(EvalError::new("`profile` needs at least two points", *arg_span));
         }
         Ok(profile)
+    }
+
+    /// Bob's warning when a boolean keeps only the left material: say the
+    /// tool's was dropped, once per run.
+    fn warn_lost_material(&mut self, base: &Material, tool: &Material, span: Span) {
+        if tool.name == "default" || tool.name == base.name {
+            return;
+        }
+        let warning = format!(
+            "line {}: add: mat \"{}\" lost, the union keeps \"{}\"",
+            span.line, tool.name, base.name
+        );
+        if !self.warnings.iter().any(|w| *w == warning) {
+            self.warnings.push(warning);
+        }
+    }
+
+    /// As in Sculta, a loop that crosses itself is an error: the surface built from
+    /// it would pass through itself. With `--no-strict` it is built with a warning.
+    fn no_crossing(
+        &mut self,
+        shape: &str,
+        what: &str,
+        loop_pts: &[(f64, f64)],
+        span: Span,
+    ) -> Result<(), EvalError> {
+        if ops::crosses(loop_pts) {
+            if self.strict {
+                return Err(EvalError::new(
+                    format!(
+                        "{shape}: the {what} crosses itself, so the surface would pass through itself"
+                    ),
+                    span,
+                ));
+            }
+            self.warnings.push(format!(
+                "line {}: {shape}: the {what} crosses itself, so the surface passes through itself (built: --no-strict)",
+                span.line
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bob's revolve profile: repeated points go, then the profile is checked
+    /// for self-crossing as Sculta does - a ring as it is, an open profile
+    /// with its ends joined to the axis (r = 0).
+    fn rev_profile(
+        &mut self,
+        profile: Vec<(f64, f64)>,
+        span: Span,
+    ) -> Result<Vec<(f64, f64)>, EvalError> {
+        let mut p: Vec<(f64, f64)> = Vec::new();
+        for q in profile {
+            if p.last().is_none_or(|l: &(f64, f64)| (l.0 - q.0).abs() + (l.1 - q.1).abs() >= 1e-9) {
+                p.push(q);
+            }
+        }
+        let n = p.len();
+        if n < 2 {
+            return Ok(p);
+        }
+        let (f, e) = (p[0], p[n - 1]);
+        let mut check = p.clone();
+        if n > 3 && (f.0 - e.0).abs() + (f.1 - e.1).abs() < 1e-7 {
+            // A ring: checked without its repeated last point.
+            check.pop();
+        } else {
+            if e.0 > 1e-7 {
+                check.push((0.0, e.1));
+            }
+            if f.0 > 1e-7 {
+                check.insert(0, (0.0, f.1));
+            }
+        }
+        self.no_crossing("revolve", "profile", &check, span)?;
+        Ok(p)
     }
 
     // ------------------------------------------------ shapes, placement, math
@@ -3078,7 +3362,7 @@ impl Evaluator {
             "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "floor",
             "ceil", "round", "radians", "rad", "degrees", "deg", "exp", "log", "pow", "rand",
             "int", "float", "lerp", "ease", "clamp", "min", "max", "len", "sum", "range",
-            "linspace", "resample", "spline", "str", "zip",
+            "linspace", "resample", "spline", "bezier", "str", "zip",
         ];
         if !NAMES.contains(&call.name.as_str()) {
             return Ok(None);
@@ -3245,6 +3529,31 @@ impl Evaluator {
                 let closed = args.named.get("closed").is_some_and(truthy);
                 let out = spline_path(&points, n, closed);
                 return Ok(Some(Value::List(out.iter().map(|p| point_value(*p)).collect())));
+            }
+            "bezier" => {
+                // A Bezier curve through the control points, de Casteljau at
+                // each of segs + 1 parameters.
+                let Some(control) = args.get(0, "points").and_then(to_pts3) else {
+                    return Err(EvalError::new("bezier: needs 2 or more control points", span));
+                };
+                if control.len() < 2 {
+                    return Err(EvalError::new("bezier: needs 2 or more control points", span));
+                }
+                let n = count_of(args.opt_num(1, "segs", span)?.unwrap_or(24.0), 4.0, 128.0, span)?;
+                let mut out = Vec::with_capacity(n + 1);
+                for i in 0..=n {
+                    let t = i as f32 / n as f32;
+                    let mut work = control.clone();
+                    let mut k = work.len();
+                    while k > 1 {
+                        for j in 0..k - 1 {
+                            work[j] = work[j].lerp(work[j + 1], t);
+                        }
+                        k -= 1;
+                    }
+                    out.push(point_value(work[0]));
+                }
+                return Ok(Some(Value::List(out)));
             }
             "str" => Value::Str(args.pos.first().map(show).unwrap_or_else(|| "none".into())),
             "zip" => match (args.pos.first(), args.pos.get(1)) {
@@ -5526,5 +5835,309 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.clip.unwrap().keys.len(), 2);
+    }
+
+    #[test]
+    fn load_reads_a_mesh_file_and_turns_y_up() {
+        let dir = std::env::temp_dir().join(format!("bobe-rs-eval-load-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tri.obj");
+        std::fs::write(&path, "v 0 0 0\nv 0 1 0\nv 1 0 0\nf 1 2 3\n").unwrap();
+        let script_path = path.to_string_lossy().replace('\\', "/");
+        let out = eval_src(&format!("m = load(\"{script_path}\")")).unwrap();
+        let (min, max) = out.parts[0].geometry.bounds().unwrap();
+        assert_eq!((min, max), (Vec3::ZERO, Vec3::new(1.0, 1.0, 0.0)));
+        // yup turns Y-up into Z-up: the y extent becomes the z extent.
+        let out = eval_src(&format!("m = import(\"{script_path}\", yup=true)")).unwrap();
+        let (min, max) = out.parts[0].geometry.bounds().unwrap();
+        assert!(min.length() < 1e-6, "{min:?}");
+        assert!((max - Vec3::new(1.0, 0.0, 1.0)).length() < 1e-6, "{max:?}");
+        // Placement keywords apply as they do to every shape.
+        let out = eval_src(&format!("m = load(\"{script_path}\", z0=2)")).unwrap();
+        assert_eq!(out.parts[0].geometry.bounds().unwrap().0.z, 2.0);
+        // A path that is not a string, and a file that is not there.
+        let err = eval_src("m = load(1)").unwrap_err();
+        assert!(err.to_string().contains("path must be a string"), "{err}");
+        let err = eval_src("m = load(\"nope.obj\")").unwrap_err();
+        assert!(err.to_string().contains("reading nope.obj"), "{err}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn eval_strict(source: &str, strict: bool) -> Result<EvalOutput, EvalError> {
+        let tokens = tokenize(source).unwrap();
+        let program = parse_program(&tokens).unwrap();
+        eval_at_with(&program, Frame::default(), Some(strict))
+    }
+
+    #[test]
+    fn strict_rejects_a_self_crossing_outline_and_no_strict_warns() {
+        // A bowtie outline crosses itself.
+        let bowtie = "m = extrude2d([(0, 0), (1, 1), (1, 0), (0, 1)], z0=0, z1=0.5)";
+        let err = eval_strict(bowtie, true).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("extrude2d: the outline crosses itself"), "{text}");
+        // Strict is the default.
+        assert!(eval_src(bowtie).is_err());
+        // --no-strict builds it, with a warning that says so.
+        let out = eval_strict(bowtie, false).unwrap();
+        assert_eq!(out.parts.len(), 1);
+        assert_eq!(out.warnings.len(), 1);
+        assert!(out.warnings[0].contains("crosses itself"), "{:?}", out.warnings);
+        assert!(out.warnings[0].contains("(built: --no-strict)"), "{:?}", out.warnings);
+        assert!(out.warnings[0].contains("line 1:"), "{:?}", out.warnings);
+
+        // A hole is checked too.
+        let holed = "m = extrude2d([(0, 0), (2, 0), (2, 2), (0, 2)], holes=[[(0.5, 0.5), (1.5, 1.5), (1.5, 0.5), (0.5, 1.5)]])";
+        let err = eval_strict(holed, true).unwrap_err();
+        assert!(err.to_string().contains("the hole crosses itself"), "{err}");
+        assert_eq!(eval_strict(holed, false).unwrap().warnings.len(), 1);
+
+        // A clean outline and a clean ring are fine either way.
+        let clean = "m = extrude2d([(0, 0), (2, 0), (2, 1), (1, 1), (1, 2), (0, 2)])";
+        assert!(eval_strict(clean, true).unwrap().warnings.is_empty());
+        let ring = "m = revolve([(1, 0), (2, 0), (2, 1), (1, 1), (1, 0)])";
+        assert!(eval_strict(ring, true).unwrap().warnings.is_empty());
+    }
+
+    #[test]
+    fn strict_checks_a_revolve_profile_with_its_ends_on_the_axis() {
+        // The open profile is checked with its ends joined to the axis: this Z
+        // outline crosses itself there.
+        let crossed = "m = revolve([(1, 0), (0, 1), (1, 1), (0, 0)])";
+        let err = eval_strict(crossed, true).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("revolve: the profile crosses itself"), "{text}");
+        let out = eval_strict(crossed, false).unwrap();
+        assert_eq!(out.warnings.len(), 1);
+        // A profile that runs up the axis cleanly is accepted.
+        let mug = "m = revolve([(0, 0), (0.4, 0), (0.4, 0.5), (0, 0.5)])";
+        assert!(eval_strict(mug, true).is_ok());
+        // Repeated points are dropped before the check, as Bob does.
+        let repeated = "m = revolve([(0, 0), (0.4, 0), (0.4, 0), (0.4, 0.5), (0, 0.5)])";
+        assert!(eval_strict(repeated, true).is_ok());
+    }
+
+    #[test]
+    fn add_warns_when_the_tool_material_is_dropped() {
+        let out =
+            eval_src("box(1,1,1) | add(box(1,1,1) | move(0,0,0.5) | mat(\"gold\"))").unwrap();
+        assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+        assert_eq!(
+            out.warnings[0],
+            "line 1: add: mat \"gold\" lost, the union keeps \"default\""
+        );
+        // The base's name is the one kept.
+        let out = eval_src(
+            "box(1,1,1) | mat(\"steel\") | add(box(1,1,1) | move(0,0,0.5) | mat(\"gold\"))",
+        )
+        .unwrap();
+        assert_eq!(
+            out.warnings[0],
+            "line 1: add: mat \"gold\" lost, the union keeps \"steel\""
+        );
+        // Same name, or a plain tool: nothing was lost.
+        let out = eval_src(
+            "box(1,1,1) | mat(\"gold\") | add(box(1,1,1) | move(0,0,0.5) | mat(\"gold\"))",
+        )
+        .unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        let out = eval_src("box(1,1,1) | add(box(1,1,1) | move(0,0,0.5))").unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        // union() is the same operation, and the warning is once per run.
+        let out = eval_src(
+            "box(1,1,1) | union(box(1,1,1) | move(0,0,0.5) | mat(\"gold\")) | union(box(1,1,1) | move(0,0,0.25) | mat(\"gold\"))",
+        )
+        .unwrap();
+        assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+        // A cut keeps the base material silently, as in Bob.
+        let out = eval_src("box(1,1,1) | cut(box(1,1,1) | move(0,0,0.5) | mat(\"gold\"))").unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    }
+
+    #[test]
+    fn material_names_come_from_strings_only() {
+        let out = eval_src(
+            "a = box(1,1,1) | mat(\"steel\")\nb = box(1,1,1) | mat(\"#ff0000\")\nc = box(1,1,1) | mat(color=(1,0,0))\nd = box(1,1,1) | mat((1,0,0))\ne = box(1,1,1)",
+        )
+        .unwrap();
+        assert_eq!(out.parts[0].material.name, "steel");
+        assert_eq!(out.parts[1].material.name, "#ff0000");
+        assert_eq!(out.parts[2].material.name, "default");
+        assert_eq!(out.parts[3].material.name, "default");
+        assert_eq!(out.parts[4].material.name, "default");
+        // dark_steel keeps the name given, while the preset sets the look.
+        let out = eval_src("a = box(1,1,1) | mat(\"dark_steel\")").unwrap();
+        assert_eq!(out.parts[0].material.name, "dark_steel");
+        assert_eq!(out.parts[0].material.metallic, 1.0);
+    }
+
+    #[test]
+    fn srgb_tuples_and_hex_agree_for_material_colours() {
+        // One funnel for every colour: a tuple is clamped to 0..1 and kept as
+        // sRGB, a hex string is its 8-bit sRGB, exactly as in CSS.
+        let span = Span::default();
+        let hex = |text: &str| parse_color_str(text).unwrap();
+        let tuple = |rgb: [f64; 3]| {
+            parse_color(
+                &Value::Tuple(rgb.iter().map(|x| Value::Num(*x)).collect()),
+                span,
+            )
+            .unwrap()
+        };
+        for (rgb, code) in [
+            ([0.8, 0.1, 0.1], "#cc1a1a"),
+            ([0.5, 0.5, 0.5], "#808080"),
+            ([1.0, 0.0, 0.5], "#ff0080"),
+            ([0.0, 0.0, 0.0], "#000000"),
+            ([1.0, 1.0, 1.0], "#ffffff"),
+        ] {
+            let a = tuple(rgb);
+            let b = hex(code);
+            for (x, y) in a.iter().zip(b) {
+                assert!((x - y).abs() <= 1.0 / 255.0 + 1e-7, "{rgb:?} vs {code}: {a:?} {b:?}");
+            }
+        }
+        // Out-of-range tuple channels clamp like CSS; hex has no range to break.
+        assert_eq!(tuple([2.0, -1.0, 0.5]), [1.0, 0.0, 0.5]);
+        // Short hex is the CSS #rgb shorthand; named colours stay sRGB.
+        assert_eq!(hex("#f00"), hex("#ff0000"));
+        assert_eq!(hex("red"), [0.8, 0.1, 0.1]);
+        // A colour is never linearised on the way in: the renderer does that.
+        assert_eq!(hex("#808080"), [128.0 / 255.0; 3]);
+        // Through mat: the tuple and hex forms land in the same field.
+        let out = eval_src(
+            "a = box(1,1,1) | mat(color=(0.5, 0.25, 0.75))\nb = box(1,1,1) | mat(color=\"#8040bf\")",
+        )
+        .unwrap();
+        for (x, y) in out.parts[0].material.color.iter().zip(out.parts[1].material.color) {
+            assert!((x - y).abs() <= 1.0 / 255.0 + 1e-7);
+        }
+        // As are the scene colours (a light's and the world's).
+        let out = eval_src(
+            "light(\"point\", at=(1,1,1), color=(1, 0.5, 0.25))\nworld(top=(0.2, 0.4, 0.6))\nbox(1,1,1)",
+        )
+        .unwrap();
+        assert_eq!(out.scene.lights[0].color, [1.0, 0.5, 0.25]);
+        assert_eq!(out.scene.world.top, [0.2, 0.4, 0.6]);
+    }
+
+    #[test]
+    fn coat_and_sheen_parameters_are_material_data() {
+        let out = eval_src(
+            "a = box(1,1,1) | mat(clearcoat=1, clearcoat_roughness=0.2, sheen=1, sheen_roughness=0.8, sheen_color=\"#ff8000\")",
+        )
+        .unwrap();
+        let m = &out.parts[0].material;
+        assert_eq!(m.clearcoat, 1.0);
+        assert!((m.clearcoat_roughness - 0.2).abs() < 1e-6);
+        assert_eq!(m.sheen, 1.0);
+        assert!((m.sheen_roughness - 0.8).abs() < 1e-6);
+        assert!((m.sheen_color[0] - 1.0).abs() < 1e-6);
+        assert!((m.sheen_color[1] - 128.0 / 255.0).abs() < 1e-6);
+        assert_eq!(m.sheen_color[2], 0.0);
+        // Out of range values clamp.
+        let out = eval_src("a = box(1,1,1) | mat(clearcoat_roughness=2, sheen_roughness=-1)").unwrap();
+        assert_eq!(out.parts[0].material.clearcoat_roughness, 1.0);
+        assert_eq!(out.parts[0].material.sheen_roughness, 0.0);
+        // The defaults: a sharp coat and a mid sheen, white.
+        let out = eval_src("a = box(1,1,1)").unwrap();
+        assert_eq!(out.parts[0].material.clearcoat_roughness, 0.03);
+        assert_eq!(out.parts[0].material.sheen_roughness, 0.5);
+        assert_eq!(out.parts[0].material.sheen_color, [1.0, 1.0, 1.0]);
+        // A bad value is an error naming the option.
+        let err = eval_src("a = box(1,1,1) | mat(sheen_color=1)").unwrap_err();
+        assert!(err.to_string().contains("colour must be"), "{err}");
+    }
+
+    #[test]
+    fn color_sets_only_the_colour() {
+        let out = eval_src("a = box(1,1,1) | mat(\"gold\") | color(1, 0, 0)").unwrap();
+        assert_eq!(out.parts[0].material.color, [1.0, 0.0, 0.0]);
+        // The preset's look stays: color only touches the colour.
+        assert_eq!(out.parts[0].material.metallic, 1.0);
+        let out = eval_src("a = box(1,1,1) | color(\"#00ff00\", alpha=0.5)").unwrap();
+        assert_eq!(out.parts[0].material.color, [0.0, 1.0, 0.0]);
+        assert_eq!(out.parts[0].material.alpha, 0.5);
+        let out = eval_src("a = box(1,1,1) | color((0, 0, 1))").unwrap();
+        assert_eq!(out.parts[0].material.color, [0.0, 0.0, 1.0]);
+        // A tuple and a hex string agree here as everywhere.
+        let out = eval_src("a = box(1,1,1) | color((0.5, 0.25, 1))\nb = box(1,1,1) | color(\"#8040ff\")").unwrap();
+        for (x, y) in out.parts[0].material.color.iter().zip(out.parts[1].material.color) {
+            assert!((x - y).abs() <= 1.0 / 255.0 + 1e-7);
+        }
+    }
+
+    #[test]
+    fn geometry_queries_and_the_log() {
+        let out = eval_src(
+            "m = box(1, 2, 3)\n\
+             v = volume(m)\n\
+             e = bbox(m)\n\
+             print(\"hello\", 2)\n\
+             s = section(m, 0)\n\
+             d = clearance(m, box(1, 2, 3) | move(4, 0, 0))",
+        )
+        .unwrap();
+        assert!((var_num(&out, "v") - 6.0).abs() < 1e-6);
+        let Value::List(extent) = out.vars.get("e").unwrap() else {
+            panic!("bbox is a list of two points")
+        };
+        assert_eq!(extent.len(), 2);
+        let Value::Tuple(lo) = &extent[0] else { panic!("a point") };
+        assert_eq!(lo.iter().map(|x| as_num(x).unwrap()).collect::<Vec<_>>(), [-0.5, -1.0, -1.5]);
+        // The 1 x 2 footprint at z = 0, one loop.
+        let Value::List(s) = out.vars.get("s").unwrap() else { panic!("section is a list") };
+        assert!((as_num(&s[0]).unwrap() - 2.0).abs() < 1e-5);
+        assert_eq!(as_num(&s[1]).unwrap(), 1.0);
+        // The 3 m gap between the boxes (x 0.5 to 3.5).
+        assert!((var_num(&out, "d") - 3.0).abs() < 1e-4);
+        // print and the query lines are the log, in order.
+        assert_eq!(out.log.len(), 3, "{:?}", out.log);
+        assert_eq!(out.log[0], "hello 2 ");
+        assert_eq!(out.log[1], "section z=0: area=2.0000 loops=1");
+        assert!(out.log[2].starts_with("clearance: 3"), "{:?}", out.log);
+    }
+
+    #[test]
+    fn arc_tube_follows_an_arc_and_bezier_curves_through_its_controls() {
+        // A half circle arc from (1, 0) over the top to (-1, 0): a tube whose box
+        // spans x -1..1 and z 0..1 plus the tube radius.
+        let out = eval_src("a = arc_tube((0, 0, 0), 1, start=0, end=180, r=0.1, segs=16)").unwrap();
+        let (lo, hi) = out.parts[0].geometry.bounds().unwrap();
+        assert!(lo.x < -1.0 && hi.x > 1.0, "{lo:?} {hi:?}");
+        assert!((hi.z - 1.1).abs() < 1e-3, "{hi:?}");
+        assert!(out.parts[0].geometry.stats().watertight());
+        // bezier runs through the control points at its ends, within the hull.
+        let out = eval_src(
+            "p = bezier([(0, 0, 0), (1, 2, 0), (2, 0, 0)], segs=8)\nfirst = p[0]\nlast = p[-1]\ncount = len(p)",
+        )
+        .unwrap();
+        assert_eq!(var_num(&out, "count"), 9.0);
+        let first = &out.vars.get("first").unwrap();
+        let Value::Tuple(first) = first else { panic!("a point") };
+        assert!(as_num(&first[0]).unwrap().abs() < 1e-6 && as_num(&first[1]).unwrap().abs() < 1e-6);
+        let Value::Tuple(last) = out.vars.get("last").unwrap() else { panic!("a point") };
+        assert!((as_num(&last[0]).unwrap() - 2.0).abs() < 1e-6);
+        // The midpoint of a symmetric curve is its average height (0.5 * 2).
+        let out = eval_src("p = bezier([(0, 0, 0), (1, 2, 0), (2, 0, 0)], segs=4)\nmid = p[2]").unwrap();
+        let Value::Tuple(mid) = out.vars.get("mid").unwrap() else { panic!("a point") };
+        assert!((as_num(&mid[1]).unwrap() - 1.0).abs() < 1e-6, "{mid:?}");
+    }
+
+    #[test]
+    fn terrain_builds_a_heightfield_part() {
+        let out = eval_src("t = terrain(4, 4, 0.5, res=12)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.shells, 1);
+        assert!(s.triangles > 100, "{s:?}");
+        // The default height is a fifth of sx, and bad sizes are refused.
+        let big = eval_src("t = terrain(10, 4)").unwrap();
+        let hi = big.parts[0].geometry.bounds().unwrap().1.z;
+        assert!((hi - 2.0).abs() < 1e-3, "default height {}", hi);
+        let err = eval_src("t = terrain(0, 4)").unwrap_err();
+        assert!(err.to_string().contains("terrain"), "{err}");
+        let err = eval_src("t = terrain(4, 4, 1, res=1)").unwrap_err();
+        assert!(err.to_string().contains("res 2..2048"), "{err}");
     }
 }

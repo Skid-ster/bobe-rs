@@ -1345,6 +1345,202 @@ pub fn gear(
     Ok(g)
 }
 
+/// Whether boxes [alo, ahi] and [blo, bhi] come within `pad` of each other.
+pub fn boxes_overlap(alo: Vec3, ahi: Vec3, blo: Vec3, bhi: Vec3, pad: f64) -> bool {
+    let pad = pad as f32;
+    !(ahi.x < blo.x - pad
+        || bhi.x < alo.x - pad
+        || ahi.y < blo.y - pad
+        || bhi.y < alo.y - pad
+        || ahi.z < blo.z - pad
+        || bhi.z < alo.z - pad)
+}
+
+/// The distance from point p to triangle a b c (Ericson, Real-Time Collision Detection).
+pub fn point_tri_dist(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return ap.length() as f64;
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return bp.length() as f64;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return (p - (a + ab * v)).length() as f64;
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return cp.length() as f64;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return (p - (a + ac * w)).length() as f64;
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return (p - (b + (c - b) * w)).length() as f64;
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    (p - (a + ab * v + ac * w)).length() as f64
+}
+
+/// The smallest distance from a vertex of either mesh to a triangle of the other,
+/// or `cap` if none is smaller (Bob's `clearance`).
+pub fn clearance(a: &Geometry, b: &Geometry, cap: f64) -> f64 {
+    let (va, ta) = weld(a);
+    let (vb, tb) = weld(b);
+    let (alo, ahi) = bounds(&va);
+    let (blo, bhi) = bounds(&vb);
+    let mut best = cap;
+    for p in &va {
+        if boxes_overlap(*p, *p, blo, bhi, best) {
+            for t in &tb {
+                let d = point_tri_dist(*p, vb[t[0] as usize], vb[t[1] as usize], vb[t[2] as usize]);
+                if d < best {
+                    best = d;
+                }
+            }
+        }
+    }
+    for p in &vb {
+        if boxes_overlap(*p, *p, alo, ahi, best) {
+            for t in &ta {
+                let d = point_tri_dist(*p, va[t[0] as usize], va[t[1] as usize], va[t[2] as usize]);
+                if d < best {
+                    best = d;
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Cross-section of a mesh at height z: total enclosed area and loop count
+/// (Bob's `section`).
+pub fn section(mesh: &Geometry, z: f64) -> (f64, usize) {
+    let (positions, triangles) = weld(mesh);
+    let mut segments: Vec<(Vec3, Vec3)> = Vec::new();
+    for t in &triangles {
+        let p = [
+            positions[t[0] as usize],
+            positions[t[1] as usize],
+            positions[t[2] as usize],
+        ];
+        let mut pts: Vec<Vec3> = Vec::new();
+        for i in 0..3 {
+            let a = p[i];
+            let b = p[(i + 1) % 3];
+            if (a.z as f64 - z) * (b.z as f64 - z) < 0.0 {
+                let s = ((z - a.z as f64) / (b.z as f64 - a.z as f64)) as f32;
+                pts.push(a.lerp(b, s));
+            }
+        }
+        if pts.len() == 2 {
+            let n = (p[1] - p[0]).cross(p[2] - p[0]);
+            let d = pts[1] - pts[0];
+            if d.cross(Vec3::Z).dot(n) >= 0.0 {
+                segments.push((pts[0], pts[1]));
+            } else {
+                segments.push((pts[1], pts[0]));
+            }
+        }
+    }
+    // Signed area via the divergence theorem on the cut.
+    let mut area = 0.0f64;
+    for (a, b) in &segments {
+        area += a.x as f64 * b.y as f64 - b.x as f64 * a.y as f64;
+    }
+    // Loops: connected components of segment endpoints.
+    fn root(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            x = parent[x];
+        }
+        x
+    }
+    let mut parent: Vec<usize> = (0..segments.len()).collect();
+    for i in 0..segments.len() {
+        for j in i + 1..segments.len() {
+            let a = segments[i];
+            let b = segments[j];
+            let close = |p: Vec3, q: Vec3| (p - q).length() < 1e-7;
+            if close(a.0, b.0) || close(a.0, b.1) || close(a.1, b.0) || close(a.1, b.1) {
+                let ri = root(&mut parent, i);
+                let rj = root(&mut parent, j);
+                if ri != rj {
+                    parent[ri] = rj;
+                }
+            }
+        }
+    }
+    let mut loops = 0;
+    for i in 0..segments.len() {
+        if root(&mut parent, i) == i {
+            loops += 1;
+        }
+    }
+    ((area * 0.5).abs(), loops)
+}
+
+/// 2D cross product of the turns (a - o) x (b - o).
+fn cross2(o: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {    (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+}
+
+/// Whether segments a-b and c-d properly cross (each straddles the other's line).
+pub fn seg_cross(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    let d1 = cross2(a, b, c);
+    let d2 = cross2(a, b, d);
+    let d3 = cross2(c, d, a);
+    let d4 = cross2(c, d, b);
+    ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
+        && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+}
+
+/// Whether two sides of a ring cross, or one doubles back along the side before it
+/// (Bob's `crosses`; the strict outline check uses it).
+pub fn crosses(p: &[(f64, f64)]) -> bool {
+    let n = p.len();
+    if n < 3 {
+        return false;
+    }
+    for i in 0..n {
+        let a = p[(i + n - 1) % n];
+        let b = p[i];
+        let c = p[(i + 1) % n];
+        let (x1, y1, x2, y2) = (a.0 - b.0, a.1 - b.1, c.0 - b.0, c.1 - b.1);
+        let (l1, l2) = ((x1 * x1 + y1 * y1).sqrt(), (x2 * x2 + y2 * y2).sqrt());
+        if l1 > 0.0 && l2 > 0.0 {
+            let (u1, u2) = ((x1 / l1, y1 / l1), (x2 / l2, y2 / l2));
+            if (u1.0 * u2.1 - u1.1 * u2.0).abs() < 1e-12 && u1.0 * u2.0 + u1.1 * u2.1 > 0.0 {
+                return true;
+            }
+        }
+        // Sides two apart on: adjacent sides share an end, and side n-1 is next to side 0.
+        for j in i + 2..n {
+            if (i > 0 || j + 1 < n)
+                && seg_cross(p[i], p[(i + 1) % n], p[j], p[(j + 1) % n])
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1762,5 +1958,22 @@ mod tests {
                 4.0 * solid_volume
             );
         }
+    }
+
+    #[test]
+    fn crosses_catches_bowties_spikes_and_clean_rings() {
+        // A square is simple, in either winding.
+        let square = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        assert!(!crosses(&square));
+        assert!(!crosses(&square.iter().rev().copied().collect::<Vec<_>>()));
+        // A bowtie: side 0-1 crosses side 2-3.
+        let bowtie = [(0.0, 0.0), (1.0, 1.0), (1.0, 0.0), (0.0, 1.0)];
+        assert!(crosses(&bowtie));
+        // A spike doubling back on itself.
+        let spike = [(0.0, 0.0), (1.0, 0.0), (0.5, 0.0), (0.5, 1.0)];
+        assert!(crosses(&spike));
+        // A concave but simple L.
+        let l = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0), (1.0, 2.0), (0.0, 2.0)];
+        assert!(!crosses(&l));
     }
 }

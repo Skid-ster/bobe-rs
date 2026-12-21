@@ -13,6 +13,7 @@ pub mod boolean;
 pub mod eval;
 pub mod export;
 pub mod geom;
+pub mod import;
 pub mod lexer;
 pub mod mcp;
 pub mod ops;

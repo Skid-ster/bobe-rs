@@ -61,6 +61,11 @@ shapes      box(w, d=w, h=d, z0=, at=, rot=)   centred in X/Y; z0= sets the bott
             thread(r_minor, r_major=1.15*r_minor, pitch=0.3*r_minor, turns=4, segs=28)
                                           screw thread, also spelled helix
             plane(sx=1, sy=sx, t=0.001)    thin slab
+            load(path, yup=false)          an OBJ or STL mesh from disk; also import
+            arc_tube(center, rx, rz=rx, start=-90, end=90, r=0.08, segs=)
+                                          a tube along an elliptical arc
+            terrain(sx=10, sy=sx, height=sx*0.2, res=128, seed=, octaves=6,
+                    ridged=, falloff=, scale=, flat=)   noise heightfield solid
             every shape takes z0=, at=(x,y,z)|[points] and rot=(rx,ry,rz)
 
 operations  move(x, y, z)                  translate
@@ -92,7 +97,9 @@ operations  move(x, y, z)                  translate
             group("a/b", [names], pivot=)  GLB node hierarchy over the named parts
             smooth(angle=35) / flat()      shading; with no mesh they set the default
             mat(name|color=, metallic=, roughness=, emissive=, emission=,
-                transmission=, ior=, clearcoat=, sheen=)
+                transmission=, ior=, clearcoat=, clearcoat_roughness=, sheen=,
+                sheen_roughness=, sheen_color=)
+            color(r, g, b, alpha=)          set only the colour (a tuple or "#rrggbb")
                                           presets: steel gold copper glass ceramic wood ...
             inst(part, at=, rot=, scale=, name=)   copies as name_0, name_1, ... (a count)
             units("m"|"cm"|"mm"|"um"|"in"|"ft")   the scene's unit name (geometry stays metres)
@@ -132,7 +139,12 @@ scene       light("point"|"area"|"sun", at=, look=|dir=, color=, power=, size=, 
 
 math        sqrt sin cos tan asin acos atan atan2 abs floor ceil round radians degrees
             exp log pow int float min max len sum range linspace clamp lerp ease
-            rand(i, seed=0) spline(pts, n=8) resample(pts, segs=24)
+            rand(i, seed=0) spline(pts, n=8) bezier(pts, segs=24) resample(pts, segs=24)
+
+checks      volume(part) bbox(part)     the solid's volume; its [min, max] corner points
+            section(part, z)           [area, loops] where the plane z cuts it
+            clearance(a, b)            the nearest distance between two parts
+            print(...)                 section, clearance and print write lines to the log
 
 units       metres, Z up, degrees
 
@@ -152,6 +164,8 @@ cli         bobers eval script.pipe                    build and print part chec
             bobers eval script.pipe --render frames.gif       the frames as a GIF (or .y4m)
             bobers eval script.pipe --frames 12 --fps 12      override render(frames=, fps=)
             bobers eval script.pipe --json             checks as JSON (--full: every field)
+            --strict (default) / --no-strict           reject / build (with a warning)
+                                                       a self-crossing extrude2d or revolve outline
             bobers eval script.pipe --set w=2          replace the script's top-level w
             bobers eval script.pipe --variant "a=1;b=2"  one more run per variant (out_0,
                                           out_1, ... with --out)
@@ -160,6 +174,7 @@ cli         bobers eval script.pipe                    build and print part chec
             bobers eval script.pipe --out-dir out --variant "w=2"   out/script_0.glb
             bobers render script.pipe --out out.png   eval that needs a picture output
             print(...) clearance(a, b)                write to the JSON "log"
+            bobers inspect file.obj|file.stl           load a mesh and print its checks
             bobers spec [topic]                        this text, or one section
 "##;
 
@@ -190,6 +205,21 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("{}", spec_text(topic)?);
             Ok(())
         }
+        "inspect" => {
+            let Some(path) = args.get(1) else {
+                return Err("inspect needs a file".into());
+            };
+            let geometry = bobe_rs::import::load_mesh(path)?;
+            let part = Part {
+                name: Some(path.clone()),
+                geometry,
+                material: Material::default(),
+                group: None,
+                shared: None,
+            };
+            println!("{}", part_summary(&part, 0));
+            Ok(())
+        }
         "help" | "-h" | "--help" => {
             print_help();
             Ok(())
@@ -208,6 +238,7 @@ fn print_help() {
     println!("usage:");
     println!("  bobers eval <script.pipe>... [options]");
     println!("  bobers render <script.pipe>... --out out.png [options]");
+    println!("  bobers inspect <file.obj|file.stl>   load a mesh and print its checks");
     println!("  bobers spec [topic]   print the supported subset grammar");
     println!("  bobers help           this text");
     println!();
@@ -227,6 +258,7 @@ fn print_help() {
     println!("  --fps N               override render(fps=) (a whole number, as in Bob)");
     println!("  --set name=value      replace the script's first top-level `name = ...`");
     println!("  --variant \"a=1;b=2\"   one more run per variant");
+    println!("  --strict/--no-strict  reject (default) or build with a warning a self-crossing outline");
 }
 
 /// Everything `eval` and `render` take, parsed once.
@@ -251,10 +283,12 @@ struct Options {
     fps: Option<f64>,
     sets: Vec<String>,
     variants: Vec<String>,
+    /// Bob's strict mode (the default): a self-crossing outline is an error.
+    strict: bool,
 }
 
 fn parse_options(args: &[String]) -> Result<Options, String> {
-    let mut o = Options::default();
+    let mut o = Options { strict: true, ..Options::default() };
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -291,8 +325,8 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                 o.full = true;
             }
             "--quiet" | "-q" => o.quiet = true,
-            // bobeRS has no strictness switch yet: outlines are not validated either way.
-            "--strict" | "--no-strict" => {}
+            "--strict" => o.strict = true,
+            "--no-strict" => o.strict = false,
             "--spp" => {
                 i += 1;
                 let value = args.get(i).ok_or("`--spp` needs a number")?;
@@ -478,7 +512,8 @@ fn eval_run(plan: &Plan, o: &Options, source: &Result<String, String>) -> Result
     }
 
     let eval_started = std::time::Instant::now();
-    let output = eval::eval(&program).map_err(|e| format!("{}: {e}", plan.script))?;
+    let output = eval::eval_at_with(&program, eval::Frame::default(), Some(o.strict))
+        .map_err(|e| format!("{}: {e}", plan.script))?;
     let eval_ms = eval_started.elapsed().as_secs_f64() * 1000.0;
 
     if !plan.quiet && !plan.json {
@@ -707,6 +742,7 @@ fn render_outputs(
         o.size,
         o.spp,
         o.denoise,
+        o.strict,
         plan.quiet || plan.json,
         written,
     )?;
@@ -726,6 +762,7 @@ fn render_frames(
     size: Option<(usize, usize)>,
     spp: Option<usize>,
     denoise: bool,
+    strict: bool,
     quiet: bool,
     written: &mut Vec<String>,
 ) -> Result<String, String> {
@@ -744,9 +781,10 @@ fn render_frames(
     let mut look = (0.0f32, render::Tonemap::Aces);
     for frame in 0..frames {
         let time = frame as f64 / fps;
-        let output = eval::eval_at(
+        let output = eval::eval_at_with(
             program,
             eval::Frame { time: Some(time), fps: Some(fps), frames: Some(frames) },
+            Some(strict),
         )
         .map_err(|e| format!("frame {frame}: {e}"))?;
         let mut scene = output.scene.clone();
@@ -971,10 +1009,9 @@ fn part_json(part: &Part, full: bool) -> serde_json::Value {
         map.insert("non_manifold_edges".into(), stats.non_manifold_edges.into());
     }
     if !stats.watertight() {
-        map.insert(
-            "open_at".into(),
-            serde_json::json!([stats.open_at.x, stats.open_at.y, stats.open_at.z]),
-        );
+        if let Some(open_at) = stats.open_at {
+            map.insert("open_at".into(), serde_json::json!([open_at.x, open_at.y, open_at.z]));
+        }
     }
     map.insert(
         "surface".into(),
@@ -1015,6 +1052,9 @@ fn output_json(
         parts.insert(part.display_name(i), part_json(part, plan.full));
     }
     map.insert("parts".into(), parts.into());
+    if !output.log.is_empty() || plan.full {
+        map.insert("log".into(), serde_json::json!(output.log));
+    }
     map.insert("units".into(), output.units.clone().into());
     if plan.full || !output.scene.lights.is_empty() {
         map.insert("lights".into(), output.scene.lights.len().into());
@@ -1027,6 +1067,9 @@ fn output_json(
     }
     if !written.is_empty() || plan.full {
         map.insert("written".into(), serde_json::json!(written));
+    }
+    if !output.warnings.is_empty() || plan.full {
+        map.insert("warnings".into(), serde_json::json!(output.warnings));
     }
     if let Some(summary) = render_summary {
         map.insert("render".into(), summary.into());
@@ -1169,8 +1212,80 @@ mod tests {
         assert!(cli.starts_with("cli "), "{cli}");
         assert!(cli.contains("bobers eval script.pipe"));
         assert!(cli.contains("clearance"));
+        assert!(cli.contains("bobers inspect"));
         assert!(!cli.contains("shapes"));
         assert!(spec_text("shapes").unwrap().contains("box(w"));
+        assert!(spec_text("shapes").unwrap().contains("load(path"));
         assert!(spec_text("nope").is_err());
+    }
+
+    #[test]
+    fn inspect_loads_a_mesh_file() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join("base.obj");
+        let args = ["inspect".to_string(), path.to_string_lossy().into_owned()];
+        assert!(run(&args).is_ok());
+        let args = ["inspect".to_string(), "no such file.obj".to_string()];
+        assert!(run(&args).is_err());
+        let args = ["inspect".to_string()];
+        assert!(run(&args).is_err());
+    }
+
+    #[test]
+    fn surface_area_is_a_full_json_field() {
+        let part = Part {
+            name: Some("box".into()),
+            geometry: bobe_rs::geom::box_mesh(1.0, 1.0, 1.0, None),
+            material: Material::default(),
+            group: None,
+            shared: None,
+        };
+        // Bob writes it only with --full.
+        assert!(part_json(&part, false).get("surface_area").is_none());
+        let full = part_json(&part, true);
+        assert!((full["surface_area"].as_f64().unwrap() - 6.0).abs() < 1e-6, "{full}");
+    }
+
+    #[test]
+    fn open_meshes_report_where_they_leak() {
+        let part = Part {
+            name: Some("triangle".into()),
+            geometry: bobe_rs::geom::Geometry {
+                positions: vec![glam::Vec3::ZERO, glam::Vec3::X, glam::Vec3::Y],
+                normals: vec![glam::Vec3::Z; 3],
+                indices: vec![0, 1, 2],
+            },
+            material: Material::default(),
+            group: None,
+            shared: None,
+        };
+        let json = part_json(&part, false);
+        assert_eq!(json["watertight"], false);
+        let at: Vec<f32> =
+            json["open_at"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap() as f32).collect();
+        assert_eq!(at, [0.5, 0.0, 0.0]);
+        // A closed part has no leak location.
+        let box_part = Part { geometry: bobe_rs::geom::box_mesh(1.0, 1.0, 1.0, None), ..part };
+        assert!(part_json(&box_part, false).get("open_at").is_none());
+    }
+
+    #[test]
+    fn strict_flags_switch_outline_validation() {
+        // Strict is the default, as in Bob.
+        assert!(parse_options(&[]).unwrap().strict);
+        assert!(!parse_options(&["--no-strict".to_string()]).unwrap().strict);
+        assert!(parse_options(&["--strict".to_string()]).unwrap().strict);
+
+        let dir = std::env::temp_dir().join(format!("bobe-rs-main-strict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("bowtie.pipe");
+        std::fs::write(&script, "m = extrude2d([(0, 0), (1, 1), (1, 0), (0, 1)])\n").unwrap();
+        let args = ["eval".to_string(), script.to_string_lossy().into_owned()];
+        // A self-crossing outline is an error by default...
+        assert!(run(&args).is_err());
+        // ...and builds, with a warning, under --no-strict.
+        let mut args = args.to_vec();
+        args.push("--no-strict".to_string());
+        assert!(run(&args).is_ok());
+        std::fs::remove_dir_all(dir).ok();
     }
 }

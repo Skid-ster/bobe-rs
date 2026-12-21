@@ -8,7 +8,8 @@ primitives (box, cylinder, cone, sphere, icosphere, torus, tube, revolve), mesh
 transforms/concatenation/materials, boolean operations (union, cut, intersect), edge bevels on
 convex solids, the sheet operations (shell, solidify, Catmull-Clark subsurf), mirror/array/radial
 patterns, align/on placement, the math builtins, splines and shading controls, the runtime names
-(`units`, `del`, `t`/`frame`/`frames`/`fps`), `--set`/`--variant` splicing, OBJ + GLB export
+(`units`, `del`, `t`/`frame`/`frames`/`fps`), `--set`/`--variant` splicing, OBJ + STL import
+and OBJ + GLB export
 (with `group()` producing a real glTF node hierarchy), a CPU path tracer with a BVH, lights,
 camera, world and PNG output, plus a Roblox animation surface: R6/R15 rigs, joint posing with
 Roblox easing, KeyframeSequence JSON export and multi-frame rendering (numbered PNGs, GIF,
@@ -23,15 +24,16 @@ y4m), with the geometry checks Bob-style tools report.
 - Shapes: `box`, `cylinder` (alias `cyl`), `cone`, `sphere`, `icosphere`, `torus`, `tube`,
   `revolve`, `pipe` (hollow cylinder), `polygon` (regular prism), `extrude2d` (an outline
   extruded between two z values, with optional `holes=`), `sweep`, `loft`, `sheet`,
-  `text3d`, `gear`, `thread` and `plane`, with Bob's defaults, `axis=x|y|z`, `z0=`,
-  `at=` and `rot=`. Sculta's shape names work too: `cube`, `uvsphere`, `lathe`, `ngon`,
-  `tube_cyl`, `prism`, `text`, `helix`.
+  `text3d`, `gear`, `thread`, `plane`, `arc_tube` and `terrain`, with Bob's defaults,
+  `axis=x|y|z`, `z0=`, `at=` and `rot=`. Sculta's shape names work too: `cube`, `uvsphere`,
+  `lathe`, `ngon`, `tube_cyl`, `prism`, `text`, `helix`. `load("file.obj")` (alias `import`)
+  reads an OBJ or STL mesh from disk, `yup=true` rotating Y-up into Z-up.
 - Operations: `move`, `rot`, `scale`, `add` (boolean union), `union`, `cut`,
   `intersect` (true booleans, all taking `at=`), `join` (plain merge), `bevel` (and `fillet`,
   the same cut with a rounded default), `shell`/`solidify`, `offset`, `deform` (bend, twist,
   taper, lattice, curve), `subsurf`, `mirror`, `array`, `radial`, `align`/`on`/`align_z0`,
-  `smooth`/`flat` shading, `mat` with Bob's named presets, `inst` copies and `group` (a GLB
-  node hierarchy).
+  `smooth`/`flat` shading, `mat` with Bob's named presets, `color` (colour only), `inst`
+  copies and `group` (a GLB node hierarchy).
 - Runtime names: `units("mm")` records the scene's unit (geometry stays metres, as in Bob),
   `del("name")` drops a part and its variable, `print(...)` and `clearance(a, b)` write to the
   run's log, and `t`, `frame`, `frames`, `fps` are the
@@ -44,7 +46,12 @@ y4m), with the geometry checks Bob-style tools report.
   KeyframeSequence JSON the Studio R6 bridge reads; `render(frames=N)` renders numbered
   PNG frames or a GIF/y4m.
 - Math: `sqrt sin cos tan asin acos atan atan2 abs floor ceil round radians degrees exp log
-  pow int float min max len sum range linspace clamp lerp ease rand spline resample str zip`.
+  pow int float min max len sum range linspace clamp lerp ease rand spline bezier resample
+  str zip`.
+- Checks as values: `volume(part)` and `bbox(part)` return numbers and points,
+  `section(part, z)` returns `[area, loops]`, `clearance(a, b)` the nearest distance, and
+  `section`, `clearance` and `print(...)` write their lines to the run's log (printed, and
+  in the JSON's `log`).
 - Scene commands configure the built-in path tracer: `light` (point, area, sun),
   `sun`, `camera`, `world`/`sky`, `ground` and `render` (size, samples, bounces,
   clamp, exposure, seed, threads, tonemap). `group(...)` tags the parts
@@ -136,6 +143,11 @@ shapes      box(w, d=w, h=d, z0=, at=, rot=)   centred in X/Y; z0= sets the bott
             thread(r_minor, r_major=1.15*r_minor, pitch=0.3*r_minor, turns=4, segs=28)
                                           screw thread, also spelled helix
             plane(sx=1, sy=sx, t=0.001)    thin slab
+            load(path, yup=false)          an OBJ or STL mesh from disk; also import
+            arc_tube(center, rx, rz=rx, start=-90, end=90, r=0.08, segs=)
+                                          a tube along an elliptical arc
+            terrain(sx=10, sy=sx, height=sx*0.2, res=128, seed=, octaves=6,
+                    ridged=, falloff=, scale=, flat=)   noise heightfield solid
             every shape takes z0=, at=(x,y,z)|[points] and rot=(rx,ry,rz)
 
 operations  move(x, y, z)
@@ -162,7 +174,9 @@ operations  move(x, y, z)
             group("a/b", [names], pivot=)  GLB node hierarchy over the named parts
             smooth(angle=35) / flat()      shading; with no mesh they set the default
             mat(name|color=, metallic=, roughness=, emissive=, emission=,
-                transmission=, ior=, clearcoat=, sheen=)
+                transmission=, ior=, clearcoat=, clearcoat_roughness=, sheen=,
+                sheen_roughness=, sheen_color=)
+            color(r, g, b, alpha=)          set only the colour (a tuple or "#rrggbb")
             inst(part, at=, rot=, scale=, name=)   copies as name_0, name_1, ... (a count)
             units("m"|"cm"|"mm"|"um"|"in"|"ft")   the scene's unit name (geometry stays metres)
             del("name")                   drop a part and its variable
@@ -201,7 +215,12 @@ animation   rig("r6") rig("r15")     a blocky character rig; joints(r) lists the
 
 math        sqrt sin cos tan asin acos atan atan2 abs floor ceil round radians degrees
             exp log pow int float min max len sum range linspace clamp lerp ease
-            rand(i, seed=0) spline(pts, n=8) resample(pts, segs=24)
+            rand(i, seed=0) spline(pts, n=8) bezier(pts, segs=24) resample(pts, segs=24)
+
+checks      volume(part) bbox(part)     the solid's volume; its [min, max] corner points
+            section(part, z)           [area, loops] where the plane z cuts it
+            clearance(a, b)            the nearest distance between two parts
+            print(...)                 section, clearance and print write lines to the log
 ```
 
 For `revolve`, run the profile counter-clockwise in the `(r, z)` plane (solid on the left) to get
@@ -264,7 +283,8 @@ every field, with exact numbers and `eval_ms`. bobeRS adds `script`, `set` and `
 `surface` object with the material's colour/metallic/roughness (Bob's `material` field is only
 the name). Warnings are Bob's: a material name that is no preset, a named material dropped by a
 union, a cut that misses, a part left empty, and parts that almost touch (within 2% of the
-smaller one's size, up to 8 parts). `print(...)` and `clearance(a, b)` fill the `log`.
+smaller one's size, up to 8 parts). `print(...)`, `section(...)` and `clearance(a, b)` fill the
+`log`.
 `--quiet`/`-q` silences a run (files are still written; as in Bob it also silences
 `--json`).
 `--out-dir DIR` is Bob's batch: every script (and every `--variant` of it) runs and writes
@@ -279,9 +299,10 @@ extensions; Bob splits only on a lowercase `x`). A script path of `-` reads stdi
 spec TOPIC` prints one section of the spec, and `bobers version` prints the version.
 `--fps N` overrides `render(fps=)` with a whole number, as in Bob; the script's
 `render(fps=)` keeps a real number (bobeRS does not truncate it to a whole number for the
-frame loop the way Bob does). `--strict`/`--no-strict` are accepted, but bobeRS does not
-validate outlines strictly yet, so
-they change nothing. `--set name=value` replaces the expression of the script's first top-level
+frame loop the way Bob does). `--strict` (the default, as in Bob) rejects a self-crossing
+`extrude2d` outline or hole, or a `revolve` profile that crosses itself (an open profile is
+checked with its ends joined to the axis); `--no-strict` builds it with a warning instead.
+`--set name=value` replaces the expression of the script's first top-level
 `name = ...` and `--variant "a=1;b=2"` is one more run on top of `--set` (with `--out`,
 variant k goes to `<stem>_<k>.<ext>`, as in Bob's batch mode). Parts are every top-level
 statement that produces a mesh, so helper assignments count too - keep knobs as numbers and
@@ -352,14 +373,14 @@ child of its group node.
 ## Test output
 
 ```
-running 266 tests
+running 297 tests
 ...
-test result: ok. 266 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out
+test result: ok. 293 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out
 
 Running unittests src\main.rs
-running 7 tests
-.......
-test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+running 11 tests
+...........
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
 Running tests\cli.rs
 running 13 tests
@@ -372,7 +393,7 @@ running 2 tests
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
 Running tests\e2e.rs
-running 14 tests
+running 15 tests
 test base_example_builds_a_saucer_and_a_mug ... ok
 test base_example_exports_obj_and_glb ... ok
 test bevel_example_builds_watertight_parts ... ok
@@ -386,8 +407,14 @@ test cli_set_and_variant_splice_top_level_values ... ok
 test cli_spec_prints_the_subset ... ok
 test ops_example_builds_and_exports_a_group_hierarchy ... ok
 test path_traced_scene_writes_a_png ... ok
+test r15_glb_blends_at_the_elbow ... ok
 test rig_glb_exports_the_joint_hierarchy ... ok
-test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+Running tests\mcp.rs
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 ```
 
 The unit tests cover the lexer (spans, escapes, errors, line joining, `;`, bracket-depth newlines),
@@ -416,7 +443,18 @@ a taper, a closed ring of genus 1), `thread` (watertight between its minor and m
 cylinders), `text3d` (glyph lookup and per-glyph extents), `sheet` thickening a grid (and a
 wrapped one into a tube), `loft` between z sections and 3D rings (a cone from a tip),
 `gear` (between its root and tip cylinders, a bore making it genus 1, Sculta's validation)
-and `extrude2d` holes through the evaluator.
+and `extrude2d` holes through the evaluator. Import has its own tests: an OBJ box with
+quads, negative indices and `v/vt/vn` tokens, our own OBJ export round-tripped, a concave
+ngon ear-clipped, ASCII and binary STL, the weld tolerance scaling with the model, and the
+errors (a missing file, an unknown extension, a face past the vertex list, a non-finite
+coordinate); the evaluator checks `load`/`import` with `yup=` and `z0=`. The strict outline
+check is tested on a bowtie outline (an error, or built with a warning under `--no-strict`),
+a crossing hole, a crossing revolve profile joined to the axis, and clean rings, with the
+CLI flag itself driven end to end. The geometry queries are checked too: `volume`/`bbox`,
+`section` of a box and of a pipe (two loops), `clearance` between boxes, `print` and the
+log order, `color` leaving the rest of the material alone, `bezier` through its control
+points, `arc_tube`'s arc, and `terrain` (watertight, spanning its footprint, deterministic,
+with a basin dipping below the ground).
 Bevel has its own
 tests: chamfered and rounded boxes (watertight, genus 0, volume shrinks), a top-rim-only cut
 that leaves the bottom footprint, per-selector differences, a chamfered cylinder rim, a width
@@ -917,6 +955,7 @@ bobe-rs/
   src/bevel.rs        edge selection, the convex chamfer/round cut and the general
                       boolean-cutter path
   src/eval.rs         evaluator, argument binding, materials, scene commands
+  src/import.rs       OBJ and STL mesh readers (`load()`, `bobers inspect`)
   src/export/obj.rs   OBJ writer
   src/export/glb.rs   GLB (binary glTF 2.0) writer
   src/export/gif.rs   GIF89a writer for rendered frames
@@ -960,7 +999,8 @@ The project itself is MIT licensed.
 ## Known limits (honest)
 
 - One material per part: `add` and the booleans keep the left side's material, and the right
-  side's is dropped (a cut's new inner surface is not given the cutter's material).
+  side's is dropped (a cut's new inner surface is not given the cutter's material). `add`
+  and `union` warn (by material name) when the tool's material is lost, as Bob does.
 - `mat` carries colour/metallic/roughness/emission plus transmission/ior and clearcoat/sheen.
   Colours are sRGB, as a Bob script gives them, and become linear light at render and export;
   Bob's preset constants are linear, so the presets are sRGB-encoded to land on the same linear
@@ -969,8 +1009,10 @@ The project itself is MIT licensed.
   takes only `#rrggbb` or a tuple).
   Transmission is a smooth dielectric interface (Fresnel reflection or Snell refraction; its
   roughness is not used), so glass caustics are noisy. Clearcoat is an approximation (a sharper,
-  stronger specular lobe), sheen a grazing diffuse lobe, not full coat/sheen BRDFs, and
-  textures are still dropped.
+  stronger specular lobe), sheen a grazing diffuse lobe, not full coat/sheen BRDFs. The extra
+  coat/sheen data a true lobe needs (`clearcoat_roughness=`, `sheen_roughness=`,
+  `sheen_color=`) is carried in the material, but the renderer does not use it yet: how the
+  lobes shade is the renderer's. Textures are still dropped.
 - The path tracer is a subset of Bob's renderer. It has HDRI environments
   (`world(hdri="sky.hdr")`, an equirectangular Radiance `.hdr` replacing the
   gradient sky and importance-sampled by luminance) and bloom/lens effects
@@ -1027,9 +1069,10 @@ The project itself is MIT licensed.
 - `deform` follows Sculta's five modes, but its shading is angle-based (35 degrees) rather
   than Bob's per-face normals, and `offset` welds through the plane solve without Bob's
   separate report of folded faces.
-- `sweep`, `loft`, `sheet`, `text3d`, `gear` and `thread` follow Sculta's parameters and
-  checks, but they are shaded at an angle (35 degrees) rather than Bob's exact per-face
-  normals, and `thread` caps its ends flat instead of Sculta's exact cap faces.
+- `sweep`, `loft`, `sheet`, `text3d`, `gear`, `thread`, `arc_tube` and `terrain` follow
+  Sculta's parameters and checks, but they are shaded at an angle (35 degrees; terrain at
+  70) rather than Bob's exact per-face normals, and `thread` caps its ends flat instead of
+  Sculta's exact cap faces.
 - `smooth()`/`flat()` are applied to vertex normals: `flat()` splits vertices per face (so
   counts grow), and `smooth(angle)` averages normals at shared positions within the angle.
 - Error positions use Bob's 1-based line and byte column, but render as `line:column:` rather
@@ -1043,17 +1086,15 @@ The project itself is MIT licensed.
   concatenated by `join`), as Bob's `to_mesh` does.
 - GLB uses unsigned-int indices and one primitive per part; no texture coordinates. Group
   nodes and inst sharing are GLB-only (OBJ writes flat objects).
-- CLI parity is partial. `inspect` is missing (there is no OBJ/STL mesh loader in the base; the
-  model lane owns the importer and inspect), `--strict`/`--no-strict` are accepted but strict
-  outline validation is not implemented (it belongs to that lane too), and a `--variant`
-  without `--out-dir` keeps bobeRS's numbered outputs instead of Bob's batch mode (Bob treats
-  any `--variant` as a batch and refuses `--out` with it). `--out-dir` and `--out` parents are
-  created when missing where Bob needs the folder to exist, and `--size` also takes `W,H` or
-  uppercase `X`. JSON numbers are full-precision serde_json while Bob's compact form rounds to
-  4 significant digits (`--full` is exact in both); Bob's `material` is the name while bobeRS
-  adds the `surface` object of colour/metallic/roughness, and named colours like `"ceramic"`
-  are a bobeRS extension. `section(part, z)` is not implemented, so only `print(...)` and
-  `clearance(a, b)` fill the log.
+- CLI parity is partial. A `--variant` with `--out` keeps bobeRS's numbered
+  outputs instead of Bob's batch error, and `inspect` reads OBJ and STL only
+  (no GLB/3MF/STEP).
+  The JSON carries the material name (`material`) plus bobeRS's `surface` object of
+  colour/metallic/roughness, and its numbers are
+  full-precision serde_json while Bob's compact form rounds to 4 significant digits
+  (`--full` is exact in both). `--out-dir` and `--out` parents are created when missing
+  where Bob needs the folder to exist, and `--size` also takes `W,H` or uppercase `X`.
+  Named colours like `"ceramic"` are a bobeRS extension.
 
 ## Next steps
 
@@ -1064,5 +1105,5 @@ The project itself is MIT licensed.
    drive Studio directly - the server itself ships now. IK and physics have no Bob
    counterpart to port (his animation is the `@anim` frame sweep), so they are not planned
    as parity work.
-4. **CLI parity, remaining**: `inspect` and strict outline validation (the model lane), and
-   Bob's exact compact JSON rounding.
+4. **CLI parity, remaining**: Bob's exact compact JSON rounding, and `inspect` for the
+   formats Bob reads beyond OBJ/STL (GLB/3MF/STEP).
