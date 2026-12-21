@@ -1,4 +1,4 @@
-//! Command line interface: `bobers eval` and `bobers spec`.
+//! Command line interface: `bobers eval`, `bobers render` and `bobers spec`.
 
 use std::fs;
 use std::path::Path;
@@ -126,11 +126,11 @@ cli         bobers eval script.pipe                    build and print part chec
             bobers eval script.pipe --render frames.gif       the frames as a GIF (or .y4m)
             bobers eval script.pipe --frames 12 --fps 12      override render(frames=, fps=)
             bobers eval script.pipe --json             checks as JSON
-            bobers eval script.pipe --quiet            no output (files are still written)
-            bobers eval script.pipe --out out.png      a picture path is a render
             bobers eval script.pipe --set w=2          replace the script's top-level w
             bobers eval script.pipe --variant "a=1;b=2"  one more run per variant (out_0,
                                           out_1, ... with --out)
+            bobers eval a.pipe b.pipe --out-dir out   batch: out/a.glb, out/b.glb
+            bobers eval script.pipe --out-dir out --variant "w=2"   out/script_0.glb
             bobers render script.pipe --out out.png   eval that needs a picture output
             bobers spec [topic]                        this text, or one section
 "##;
@@ -140,7 +140,10 @@ fn main() -> ExitCode {
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("error: {message}");
+            // An empty message means the failure was already reported (batch JSON).
+            if !message.is_empty() {
+                eprintln!("error: {message}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -175,69 +178,97 @@ fn print_help() {
     println!("bobeRS {} - Bob's base, natively in Rust", env!("CARGO_PKG_VERSION"));
     println!();
     println!("usage:");
-    println!("  bobers eval <script.pipe> [--out FILE]... [--render FILE]... [--scene] [--json]");
-    println!("               [--preview] [--size WxH|W] [--spp N] [--denoise]");
-    println!("               [--frames N] [--fps F] [--quiet]");
-    println!("               [--set name=value]... [--variant \"a=1;b=2\"]...");
-    println!("  bobers render <script.pipe> --out out.png [options]");
-    println!("  bobers spec [topic]   print the supported subset grammar (or one section)");
-    println!("  bobers version        the version");
+    println!("  bobers eval <script.pipe>... [options]");
+    println!("  bobers render <script.pipe>... --out out.png [options]");
+    println!("  bobers spec [topic]   print the supported subset grammar");
     println!("  bobers help           this text");
+    println!();
+    println!("options:");
+    println!("  --out|-o FILE         write the model (.obj/.glb/.json) or a picture (.png/.gif/.y4m)");
+    println!("  --render FILE         write a picture or video (same as a picture --out)");
+    println!("  --scene               write every part, not just the last");
+    println!("  --out-dir DIR         batch: write DIR/<script>.glb for every script and variant");
+    println!("  --json                one JSON line per run");
+    println!("  --quiet|-q            print nothing from a run (files are still written)");
+    println!("  --preview             a quick 400 px look at 8 samples");
+    println!("  --size WxH|W          render size (square when one number)");
+    println!("  --spp N               samples per pixel");
+    println!("  --denoise             OIDN denoise the render");
+    println!("  --frames N            override render(frames=)");
+    println!("  --fps F               override render(fps=)");
+    println!("  --set name=value      replace the script's first top-level `name = ...`");
+    println!("  --variant \"a=1;b=2\"   one more run per variant");
 }
 
-fn eval_command(args: &[String], render_command: bool) -> Result<(), String> {
-    let mut script: Option<String> = None;
-    let mut outs: Vec<String> = Vec::new();
-    let mut renders: Vec<String> = Vec::new();
-    let mut quiet = false;
-    let mut preview = false;
-    let mut size: Option<(usize, usize)> = None;
-    let mut spp: Option<usize> = None;
-    let mut scene = false;
-    let mut json_output = false;
-    let mut sets: Vec<String> = Vec::new();
-    let mut variants: Vec<String> = Vec::new();
-    let mut frames_override: Option<usize> = None;
-    let mut fps_override: Option<f64> = None;
-    let mut denoise = false;
+/// Everything `eval` and `render` take, parsed once.
+#[derive(Clone, Default)]
+struct Options {
+    scripts: Vec<String>,
+    /// Model exports: .obj, .glb and the bobeRS .json animation clip.
+    outs: Vec<String>,
+    /// Picture and video outputs: .png, .gif, .y4m.
+    renders: Vec<String>,
+    out_dir: Option<String>,
+    scene: bool,
+    json: bool,
+    quiet: bool,
+    preview: bool,
+    denoise: bool,
+    size: Option<(usize, usize)>,
+    spp: Option<usize>,
+    frames: Option<usize>,
+    fps: Option<f64>,
+    sets: Vec<String>,
+    variants: Vec<String>,
+}
 
+fn parse_options(args: &[String]) -> Result<Options, String> {
+    let mut o = Options::default();
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let arg = args[i].as_str();
+        match arg {
             "--out" | "-o" => {
                 i += 1;
                 let value = args.get(i).ok_or("`--out` needs a path")?;
                 // As in Bob: a picture path is a render, anything else an export.
                 if is_render_path(value) {
-                    renders.push(value.clone());
+                    o.renders.push(value.clone());
                 } else {
-                    outs.push(value.clone());
+                    o.outs.push(value.clone());
                 }
             }
             "--render" | "-r" => {
                 i += 1;
-                renders.push(args.get(i).ok_or("`--render` needs a path")?.clone());
+                o.renders.push(args.get(i).ok_or("`--render` needs a path")?.clone());
             }
-            "--quiet" | "-q" => quiet = true,
+            "--out-dir" => {
+                i += 1;
+                o.out_dir = Some(args.get(i).ok_or("`--out-dir` needs a directory")?.clone());
+            }
+            "--preview" => o.preview = true,
+            "--denoise" => o.denoise = true,
+            "--scene" => o.scene = true,
+            "--json" => o.json = true,
+            "--quiet" | "-q" => o.quiet = true,
             // bobeRS has no strictness switch yet: outlines are not validated either way.
             "--strict" | "--no-strict" => {}
-            "--preview" => preview = true,
-            "--denoise" => denoise = true,
             "--spp" => {
                 i += 1;
                 let value = args.get(i).ok_or("`--spp` needs a number")?;
-                spp = Some(value.parse().map_err(|_| format!("`--spp {value}` is not a number"))?);
+                o.spp = Some(
+                    value.parse().map_err(|_| format!("`--spp {value}` is not a number"))?,
+                );
             }
             "--size" => {
                 i += 1;
-                size = Some(parse_size(args.get(i).ok_or("`--size` needs WxH")?)?);
+                let value = args.get(i).ok_or("`--size` needs WxH")?;
+                o.size = Some(parse_size(value)?);
             }
-            "--scene" => scene = true,
-            "--json" => json_output = true,
             "--frames" => {
                 i += 1;
                 let value = args.get(i).ok_or("`--frames` needs a number")?;
-                frames_override = Some(
+                o.frames = Some(
                     value.parse().map_err(|_| format!("`--frames {value}` is not a number"))?,
                 );
             }
@@ -249,210 +280,450 @@ fn eval_command(args: &[String], render_command: bool) -> Result<(), String> {
                 if !fps.is_finite() || fps <= 0.0 {
                     return Err(format!("`--fps {value}` must be above 0"));
                 }
-                fps_override = Some(fps);
+                o.fps = Some(fps);
             }
             "--set" => {
                 i += 1;
-                sets.push(args.get(i).ok_or("`--set` needs name=value")?.clone());
+                o.sets.push(args.get(i).ok_or("`--set` needs name=value")?.clone());
             }
             "--variant" => {
                 i += 1;
-                variants.push(
-                    args.get(i).ok_or("`--variant` needs name=value[;name=value]")?.clone(),
-                );
+                o.variants
+                    .push(args.get(i).ok_or("`--variant` needs name=value[;name=value]")?.clone());
             }
             flag if flag.starts_with('-') && flag != "-" => {
-                return Err(format!("unknown option `{flag}`"))
+                return Err(format!("unknown option `{flag}`"));
             }
-            path => {
-                if script.replace(path.to_string()).is_some() {
-                    return Err("the base build evaluates one script at a time".into());
-                }
-            }
+            path => o.scripts.push(path.to_string()),
         }
         i += 1;
     }
+    Ok(o)
+}
 
-    let script = script.ok_or("no script given: `bobers eval model.pipe`")?;
-    if render_command && renders.is_empty() {
+/// `WxH`, `W,H` or one number for a square.
+fn parse_size(value: &str) -> Result<(usize, usize), String> {
+    let bad = || format!("`--size {value}` must be WxH");
+    match value.split_once(['x', 'X', ',']) {
+        Some((w, h)) => {
+            let parse = |s: &str| s.trim().parse::<usize>().map_err(|_| bad());
+            Ok((parse(w)?, parse(h)?))
+        }
+        None => {
+            let side = value.parse::<usize>().map_err(|_| bad())?;
+            Ok((side, side))
+        }
+    }
+}
+
+/// One eval run: a script, its sets and where its outputs go.
+struct Plan {
+    script: String,
+    sets: Vec<String>,
+    outs: Vec<String>,
+    renders: Vec<String>,
+    json: bool,
+    quiet: bool,
+    /// The `-- set: ...` header of a multi-variant run.
+    label: Option<String>,
+    /// The variant tag for the JSON line.
+    set_tag: Option<String>,
+}
+
+fn eval_command(args: &[String], render_command: bool) -> Result<(), String> {
+    let o = parse_options(args)?;
+    if render_command && o.renders.is_empty() {
         return Err("render needs --out FILE.png".into());
     }
-    if preview && renders.is_empty() {
-        return Err("`--preview` needs `--render out.png`".into());
+    // Bob's batch: several scripts or --out-dir. bobeRS keeps its older
+    // `--variant` + `--out` numbering, so a variant alone is not a batch here.
+    let batch = o.scripts.len() > 1 || o.out_dir.is_some();
+    if batch && !(o.outs.is_empty() && o.renders.is_empty()) {
+        return Err("a batch writes with --out-dir DIR, not --out".into());
     }
-    let source = read_script(&script)?;
-    let tokens = lexer::tokenize(&source).map_err(|e| format!("{script}: {e}"))?;
-    let program = parser::parse_program(&tokens).map_err(|e| format!("{script}: {e}"))?;
+    let scripts = if o.scripts.is_empty() { vec!["-".to_string()] } else { o.scripts.clone() };
 
-    // --set applies to every run; each --variant is one more run on top of it.
-    // With variants, the plain run is not done (as in Bob): run k is variant k.
-    let runs: Vec<(String, Vec<String>)> = if variants.is_empty() {
-        vec![(String::new(), sets.clone())]
-    } else {
-        variants
-            .iter()
-            .map(|variant| {
-                let mut all = sets.clone();
-                all.push(variant.clone());
-                (variant.clone(), all)
-            })
-            .collect()
-    };
-    let multiple = runs.len() > 1;
-
-    for (k, (label, run_sets)) in runs.iter().enumerate() {
-        let mut run_program = program.clone();
-        for set in run_sets {
-            apply_sets(&mut run_program, set)?;
-        }
-        let output = eval::eval(&run_program).map_err(|e| format!("{script}: {e}"))?;
-
-        if json_output {
-            if !quiet {
-                let parts: Vec<serde_json::Value> =
-                    output.parts.iter().enumerate().map(|(i, part)| part_json(part, i)).collect();
-                let mut value = serde_json::json!({
-                    "script": script,
-                    "units": output.units,
-                    "parts": parts,
-                });
-                if multiple {
-                    value["set"] = serde_json::Value::String(label.clone());
+    let mut failed = false;
+    for script in &scripts {
+        // Read once: a script from stdin serves every variant.
+        let source = read_script(script);
+        let runs = o.variants.len().max(1);
+        for k in 0..runs {
+            let variant = o.variants.get(k);
+            let mut sets = o.sets.clone();
+            if let Some(variant) = variant {
+                sets.push(variant.clone());
+            }
+            let mut plan = Plan {
+                script: script.clone(),
+                sets,
+                outs: Vec::new(),
+                renders: Vec::new(),
+                json: o.json,
+                quiet: o.quiet,
+                label: None,
+                set_tag: None,
+            };
+            if batch {
+                let mut name = script_stem(script);
+                if let Some(variant) = variant {
+                    name = format!("{name}_{k}");
+                    plan.set_tag = Some(variant.clone());
                 }
-                println!("{value}");
-            }
-        } else if !quiet {
-            if multiple {
-                println!("-- set: {label}");
-            }
-            for (i, part) in output.parts.iter().enumerate() {
-                println!("{}", part_summary(part, i));
-            }
-            if output.units != "m" {
-                println!("units: {}", output.units);
-            }
-        }
-
-        for out_path in &outs {
-            let out_path = if multiple { run_path(out_path, k) } else { out_path.clone() };
-            if let Some(parent) = Path::new(&out_path).parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-                }
-            }
-            let extension = Path::new(&out_path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase());
-            match extension.as_deref() {
-                Some("json") => {
-                    let clip = output.clip.as_ref().ok_or_else(|| {
-                        format!(
-                            "{script}: nothing to export as animation JSON \
-                             (no pose(...) keys were recorded)"
-                        )
-                    })?;
-                    fs::write(&out_path, clip.to_json()).map_err(|e| format!("{out_path}: {e}"))?;
-                }
-                Some("obj") | Some("glb") => {
-                    // Like Bob: --out writes the last part, --scene writes every part.
-                    let selected: Vec<Part> = if scene {
-                        output.parts.clone()
-                    } else {
-                        output.parts.last().cloned().into_iter().collect()
-                    };
-                    if selected.is_empty() {
-                        return Err(format!("{script}: nothing to export (no mesh parts)"));
-                    }
-                    if extension.as_deref() == Some("obj") {
-                        fs::write(&out_path, obj::export_obj(&selected))
-                            .map_err(|e| format!("{out_path}: {e}"))?;
-                    } else {
-                        fs::write(
-                            &out_path,
-                            glb::export_glb_scene(&selected, &output.group_pivots),
-                        )
-                        .map_err(|e| format!("{out_path}: {e}"))?;
-                    }
-                }
-                _ => return Err(format!("`--out {out_path}` must end in .obj, .glb or .json")),
-            }
-            if !quiet {
-                println!("wrote {out_path}");
-            }
-        }
-
-        for render_path in &renders {
-            let path = if multiple { run_path(render_path, k) } else { render_path.clone() };
-            let total_frames = frames_override.unwrap_or(output.scene.settings.frames).max(1);
-            let fps = fps_override.unwrap_or(output.scene.settings.fps).max(1e-6);
-            let extension = Path::new(&path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase());
-            let animated = matches!(extension.as_deref(), Some("gif") | Some("y4m"));
-            if total_frames <= 1 && !animated {
-                let mut scene = output.scene.clone();
-                apply_render_overrides(
-                    &mut scene,
-                    preview,
-                    size,
-                    spp,
-                    frames_override,
-                    fps_override,
-                    denoise,
-                );
-                let meshes: Vec<render::MeshSource> = output
-                    .parts
-                    .iter()
-                    .map(|part| render::MeshSource {
-                        geometry: &part.geometry,
-                        surface: surface(&part.material),
-                    })
-                    .collect();
-                let started = std::time::Instant::now();
-                let mut image = render::render_scene(&scene, &meshes);
-                if scene.settings.denoise {
-                    let started = std::time::Instant::now();
-                    let device = render::denoise::denoise(
-                        &mut image,
-                        render::denoise::quality_for(preview),
-                    )?;
-                    if !quiet {
-                        println!(
-                            "denoised on {} in {:.0} ms",
-                            device.name(),
-                            started.elapsed().as_secs_f64() * 1000.0
-                        );
-                    }
-                }
-                image.save_png(&path, scene.settings.exposure, scene.settings.tonemap)?;
-                if !quiet {
-                    println!(
-                        "rendered {}x{} at {} spp in {:.2} s -> {path}",
-                        scene.settings.width,
-                        scene.settings.height,
-                        scene.settings.spp,
-                        started.elapsed().as_secs_f64()
-                    );
-                }
+                // A batch line is machine-readable, as in Bob.
+                plan.json = true;
+                plan.quiet = false;
+                plan.outs.push(batch_path(o.out_dir.as_deref(), &name, "glb"));
             } else {
-                render_frames(
-                    &run_program,
-                    &path,
-                    total_frames,
-                    fps,
-                    preview,
-                    size,
-                    spp,
-                    denoise,
-                    quiet,
-                )?;
+                let multiple = runs > 1;
+                if let Some(variant) = variant {
+                    if multiple {
+                        plan.label = Some(variant.clone());
+                        plan.set_tag = Some(variant.clone());
+                        plan.outs = o.outs.iter().map(|path| run_path(path, k)).collect();
+                        plan.renders = o.renders.iter().map(|path| run_path(path, k)).collect();
+                    }
+                }
+                if plan.outs.is_empty() {
+                    plan.outs = o.outs.clone();
+                }
+                if plan.renders.is_empty() {
+                    plan.renders = o.renders.clone();
+                }
+            }
+            if let Err(message) = eval_run(&plan, &o, &source) {
+                if !batch {
+                    if plan.json && !message.is_empty() {
+                        println!("{}", error_json(&plan, &message));
+                    }
+                    return Err(if plan.json { String::new() } else { message });
+                }
+                failed = true;
+                println!("{}", error_json(&plan, &message));
             }
         }
     }
+    if failed { Err(String::new()) } else { Ok(()) }
+}
 
+fn eval_run(plan: &Plan, o: &Options, source: &Result<String, String>) -> Result<(), String> {
+    let source = source.as_ref().map_err(|e| e.clone())?;
+    let tokens = lexer::tokenize(source).map_err(|e| format!("{}: {e}", plan.script))?;
+    let mut program =
+        parser::parse_program(&tokens).map_err(|e| format!("{}: {e}", plan.script))?;
+    for set in &plan.sets {
+        apply_sets(&mut program, set)?;
+    }
+
+    let eval_started = std::time::Instant::now();
+    let output = eval::eval(&program).map_err(|e| format!("{}: {e}", plan.script))?;
+    let _eval_ms = eval_started.elapsed().as_secs_f64() * 1000.0;
+
+    if !plan.quiet && !plan.json {
+        if let Some(label) = &plan.label {
+            println!("-- set: {label}");
+        }
+        for (i, part) in output.parts.iter().enumerate() {
+            println!("{}", part_summary(part, i));
+        }
+        if output.units != "m" {
+            println!("units: {}", output.units);
+        }
+    }
+
+    let mut written = Vec::new();
+    write_outputs(plan, o, &output, &mut written)?;
+    let _render_summary = render_outputs(plan, o, &program, &output, &mut written)?;
+
+    if plan.json && !plan.quiet {
+        let parts: Vec<serde_json::Value> =
+            output.parts.iter().enumerate().map(|(i, part)| part_json(part, i)).collect();
+        let mut value = serde_json::json!({
+            "script": plan.script,
+            "units": output.units,
+            "parts": parts,
+        });
+        if let Some(set) = &plan.set_tag {
+            value["set"] = serde_json::Value::String(set.clone());
+        }
+        println!("{value}");
+    }
     Ok(())
+}
+
+fn read_script(path: &str) -> Result<String, String> {
+    if path == "-" {
+        let mut source = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut source)
+            .map_err(|e| format!("reading stdin: {e}"))?;
+        Ok(source)
+    } else {
+        fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+    }
+}
+
+/// `dir/a.pipe` -> `a` (`-` stays `-`, as in Bob).
+fn script_stem(script: &str) -> String {
+    Path::new(script)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("bob")
+        .to_string()
+}
+
+/// `out/part.glb` in a batch: `DIR/<name>.<ext>`, or just the name without `--out-dir`.
+fn batch_path(out_dir: Option<&str>, name: &str, ext: &str) -> String {
+    let file = format!("{name}.{ext}");
+    match out_dir.filter(|dir| !dir.is_empty()) {
+        Some(dir) => Path::new(dir).join(file).to_string_lossy().into_owned(),
+        None => file,
+    }
+}
+
+fn extension(path: &str) -> Option<String> {
+    Path::new(path).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase())
+}
+
+fn is_render_ext(ext: &str) -> bool {
+    matches!(ext, "png" | "gif" | "y4m")
+}
+
+fn is_render_path(path: &str) -> bool {
+    extension(path).as_deref().is_some_and(is_render_ext)
+}
+
+fn is_animated(path: &str) -> bool {
+    matches!(extension(path).as_deref(), Some("gif") | Some("y4m"))
+}
+
+fn create_parent(path: &str) -> Result<(), String> {
+    if let Some(parent) = Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Write a run's model exports: the last part (or every part with `--scene`), or the
+/// animation clip for `.json`.
+fn write_outputs(
+    plan: &Plan,
+    o: &Options,
+    output: &eval::EvalOutput,
+    written: &mut Vec<String>,
+) -> Result<(), String> {
+    for out_path in &plan.outs {
+        create_parent(out_path)?;
+        match extension(out_path).as_deref() {
+            Some("json") => {
+                let clip = output.clip.as_ref().ok_or_else(|| {
+                    format!(
+                        "{}: nothing to export as animation JSON \
+                         (no pose(...) keys were recorded)",
+                        plan.script
+                    )
+                })?;
+                fs::write(out_path, clip.to_json()).map_err(|e| format!("{out_path}: {e}"))?;
+            }
+            Some("obj") | Some("glb") => {
+                // Like Bob: --out writes the last part, --scene writes every part.
+                let selected: Vec<Part> = if o.scene {
+                    output.parts.clone()
+                } else {
+                    output.parts.last().cloned().into_iter().collect()
+                };
+                if selected.is_empty() {
+                    return Err(format!("{}: nothing to export (no mesh parts)", plan.script));
+                }
+                if extension(out_path).as_deref() == Some("obj") {
+                    fs::write(out_path, obj::export_obj(&selected))
+                        .map_err(|e| format!("{out_path}: {e}"))?;
+                } else {
+                    fs::write(out_path, glb::export_glb_scene(&selected, &output.group_pivots))
+                        .map_err(|e| format!("{out_path}: {e}"))?;
+                }
+            }
+            _ => return Err(format!("`--out {out_path}` must end in .obj, .glb or .json")),
+        }
+        if !plan.quiet && !plan.json {
+            println!("wrote {out_path}");
+        }
+        written.push(out_path.clone());
+    }
+    Ok(())
+}
+
+/// Render every picture and video the run names; one render per frame serves them all.
+fn render_outputs(
+    plan: &Plan,
+    o: &Options,
+    program: &ast::Program,
+    output: &eval::EvalOutput,
+    written: &mut Vec<String>,
+) -> Result<Option<String>, String> {
+    if plan.renders.is_empty() {
+        return Ok(None);
+    }
+    let total_frames = o.frames.unwrap_or(output.scene.settings.frames).max(1);
+    let fps = o.fps.unwrap_or(output.scene.settings.fps).max(1e-6);
+    let animated = plan.renders.iter().any(|path| is_animated(path));
+    if total_frames <= 1 && !animated {
+        let mut scene = output.scene.clone();
+        apply_render_overrides(
+            &mut scene,
+            o.preview,
+            o.size,
+            o.spp,
+            o.frames,
+            o.fps,
+            o.denoise,
+        );
+        let meshes: Vec<render::MeshSource> = output
+            .parts
+            .iter()
+            .map(|part| render::MeshSource {
+                geometry: &part.geometry,
+                surface: surface(&part.material),
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let mut image = render::render_scene(&scene, &meshes);
+        if scene.settings.denoise {
+            let started = std::time::Instant::now();
+            let device =
+                render::denoise::denoise(&mut image, render::denoise::quality_for(o.preview))?;
+            if !plan.quiet && !plan.json {
+                println!(
+                    "denoised on {} in {:.0} ms",
+                    device.name(),
+                    started.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
+        for path in &plan.renders {
+            if !matches!(extension(path).as_deref(), Some("png") | None) {
+                return Err(format!("`--render {path}`: a still is .png"));
+            }
+            create_parent(path)?;
+            image.save_png(path, scene.settings.exposure, scene.settings.tonemap)?;
+            written.push(path.clone());
+            let line = format!(
+                "rendered {}x{} at {} spp in {:.2} s -> {path}",
+                scene.settings.width,
+                scene.settings.height,
+                scene.settings.spp,
+                started.elapsed().as_secs_f64()
+            );
+            if !plan.quiet && !plan.json {
+                println!("{line}");
+            }
+        }
+        let summary = format!(
+            "rendered {}x{} at {} spp",
+            scene.settings.width, scene.settings.height, scene.settings.spp
+        );
+        return Ok(Some(summary));
+    }
+    let summary = render_frames(
+        program,
+        &plan.renders,
+        total_frames,
+        fps,
+        o.preview,
+        o.size,
+        o.spp,
+        o.denoise,
+        plan.quiet || plan.json,
+        written,
+    )?;
+    Ok(Some(summary))
+}
+
+/// Render `frames` frames of the animation: the script is evaluated again at
+/// every `t = frame / fps`, so `t`/`frame` are live, and the images go to
+/// numbered PNGs (`out_0000.png`) or one `.gif` / `.y4m` per path.
+#[allow(clippy::too_many_arguments)]
+fn render_frames(
+    program: &ast::Program,
+    paths: &[String],
+    frames: usize,
+    fps: f64,
+    preview: bool,
+    size: Option<(usize, usize)>,
+    spp: Option<usize>,
+    denoise: bool,
+    quiet: bool,
+    written: &mut Vec<String>,
+) -> Result<String, String> {
+    for path in paths {
+        if !is_animated(path) && !matches!(extension(path).as_deref(), Some("png") | None) {
+            return Err(format!("`--render {path}`: frame output is .png, .gif or .y4m"));
+        }
+    }
+    let animated_paths: Vec<String> =
+        paths.iter().filter(|path| is_animated(path)).cloned().collect();
+    let still_paths: Vec<String> =
+        paths.iter().filter(|path| !is_animated(path)).cloned().collect();
+    let mut buffers: Vec<Vec<render::Image>> = vec![Vec::new(); animated_paths.len()];
+
+    let started = std::time::Instant::now();
+    let mut look = (0.0f32, render::Tonemap::Aces);
+    for frame in 0..frames {
+        let time = frame as f64 / fps;
+        let output = eval::eval_at(
+            program,
+            eval::Frame { time: Some(time), fps: Some(fps), frames: Some(frames) },
+        )
+        .map_err(|e| format!("frame {frame}: {e}"))?;
+        let mut scene = output.scene.clone();
+        apply_render_overrides(&mut scene, preview, size, spp, None, None, denoise);
+        look = (scene.settings.exposure, scene.settings.tonemap);
+        let meshes: Vec<render::MeshSource> = output
+            .parts
+            .iter()
+            .map(|part| render::MeshSource {
+                geometry: &part.geometry,
+                surface: surface(&part.material),
+            })
+            .collect();
+        let mut image = render::render_scene(&scene, &meshes);
+        if scene.settings.denoise {
+            render::denoise::denoise(&mut image, render::denoise::quality_for(preview))?;
+        }
+        for buffer in &mut buffers {
+            buffer.push(image.clone());
+        }
+        for path in &still_paths {
+            let frame_path = frame_path(path, frame);
+            create_parent(&frame_path)?;
+            image.save_png(&frame_path, scene.settings.exposure, scene.settings.tonemap)?;
+            written.push(frame_path.clone());
+            if !quiet {
+                println!("frame {frame}/{frames}: wrote {frame_path}");
+            }
+        }
+    }
+    for (i, path) in animated_paths.iter().enumerate() {
+        let images = &buffers[i];
+        create_parent(path)?;
+        match extension(path).as_deref() {
+            Some("gif") => gif::write_gif(path, images, fps, look.0, look.1)?,
+            Some("y4m") => y4m::write_y4m(path, images, fps, look.0, look.1)?,
+            _ => unreachable!("animated is gif or y4m"),
+        }
+        written.push(path.clone());
+        if !quiet {
+            println!(
+                "wrote {path}: {frames} frames at {fps} fps in {:.2} s",
+                started.elapsed().as_secs_f64()
+            );
+        }
+    }
+    if !still_paths.is_empty() && !quiet {
+        println!("rendered {frames} frames in {:.2} s", started.elapsed().as_secs_f64());
+    }
+    Ok(format!("rendered {frames} frames at {fps} fps"))
 }
 
 /// `--preview` (400 px, 8 spp), `--size`, `--spp`, `--denoise` and the frame
@@ -491,84 +762,6 @@ fn apply_render_overrides(
     if denoise {
         scene.settings.denoise = true;
     }
-}
-
-/// Render `frames` frames of the animation: the script is evaluated again at
-/// every `t = frame / fps`, so `t`/`frame` are live, and the images go to
-/// numbered PNGs (`out_0000.png`) or one `.gif` / `.y4m`.
-fn render_frames(
-    program: &ast::Program,
-    path: &str,
-    frames: usize,
-    fps: f64,
-    preview: bool,
-    size: Option<(usize, usize)>,
-    spp: Option<usize>,
-    denoise: bool,
-    quiet: bool,
-) -> Result<(), String> {
-    let extension = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    let animated = matches!(extension.as_deref(), Some("gif") | Some("y4m"));
-    if !animated && !matches!(extension.as_deref(), Some("png") | None) {
-        return Err(format!("`--render {path}`: frame output is .png, .gif or .y4m"));
-    }
-    let started = std::time::Instant::now();
-    let mut images = Vec::with_capacity(frames);
-    let mut look = (0.0f32, render::Tonemap::Aces);
-    for frame in 0..frames {
-        let time = frame as f64 / fps;
-        let output = eval::eval_at(
-            program,
-            eval::Frame { time: Some(time), fps: Some(fps), frames: Some(frames) },
-        )
-        .map_err(|e| format!("frame {frame}: {e}"))?;
-        let mut scene = output.scene.clone();
-        apply_render_overrides(&mut scene, preview, size, spp, None, None, denoise);
-        look = (scene.settings.exposure, scene.settings.tonemap);
-        let meshes: Vec<render::MeshSource> = output
-            .parts
-            .iter()
-            .map(|part| render::MeshSource {
-                geometry: &part.geometry,
-                surface: surface(&part.material),
-            })
-            .collect();
-        let mut image = render::render_scene(&scene, &meshes);
-        if scene.settings.denoise {
-            render::denoise::denoise(&mut image, render::denoise::quality_for(preview))?;
-        }
-        if animated {
-            images.push(image);
-        } else {
-            let frame_path = frame_path(path, frame);
-            image.save_png(&frame_path, scene.settings.exposure, scene.settings.tonemap)?;
-            if !quiet {
-                println!("frame {frame}/{frames}: wrote {frame_path}");
-            }
-        }
-    }
-    if animated {
-        match extension.as_deref() {
-            Some("gif") => gif::write_gif(path, &images, fps, look.0, look.1)?,
-            Some("y4m") => y4m::write_y4m(path, &images, fps, look.0, look.1)?,
-            _ => unreachable!("animated is gif or y4m"),
-        }
-        if !quiet {
-            println!(
-                "wrote {path}: {frames} frames at {fps} fps in {:.2} s",
-                started.elapsed().as_secs_f64()
-            );
-        }
-    } else if !quiet {
-        println!(
-            "rendered {frames} frames in {:.2} s",
-            started.elapsed().as_secs_f64()
-        );
-    }
-    Ok(())
 }
 
 /// `out/anim.png` frame 3 -> `out/anim_0003.png`.
@@ -678,38 +871,16 @@ fn part_json(part: &Part, index: usize) -> serde_json::Value {
     })
 }
 
-fn read_script(path: &str) -> Result<String, String> {
-    if path == "-" {
-        let mut source = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut source)
-            .map_err(|e| format!("reading stdin: {e}"))?;
-        Ok(source)
-    } else {
-        fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+/// `{"script":...,"ok":false,"error":"..."}`.
+fn error_json(plan: &Plan, message: &str) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert("script".into(), plan.script.clone().into());
+    if let Some(set) = &plan.set_tag {
+        map.insert("set".into(), set.clone().into());
     }
-}
-
-/// `WxH`, `W,H` or one number for a square.
-fn parse_size(value: &str) -> Result<(usize, usize), String> {
-    let bad = || format!("`--size {value}` must be WxH");
-    match value.split_once(['x', 'X', ',']) {
-        Some((w, h)) => {
-            let parse = |s: &str| s.trim().parse::<usize>().map_err(|_| bad());
-            Ok((parse(w)?, parse(h)?))
-        }
-        None => {
-            let side = value.parse::<usize>().map_err(|_| bad())?;
-            Ok((side, side))
-        }
-    }
-}
-
-fn extension(path: &str) -> Option<String> {
-    Path::new(path).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase())
-}
-
-fn is_render_path(path: &str) -> bool {
-    matches!(extension(path).as_deref(), Some("png") | Some("gif") | Some("y4m"))
+    map.insert("ok".into(), false.into());
+    map.insert("error".into(), message.into());
+    serde_json::Value::Object(map)
 }
 
 /// One section of the spec text (the first word of a section names it), or all of it.
@@ -729,6 +900,18 @@ fn spec_text(topic: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_paths_use_the_stem_and_extension() {
+        assert_eq!(
+            batch_path(Some("out"), "mug", "glb"),
+            Path::new("out").join("mug.glb").to_string_lossy().into_owned()
+        );
+        assert_eq!(batch_path(None, "mug", "obj"), "mug.obj");
+        assert_eq!(script_stem("a\\b\\mug.pipe"), "mug");
+        assert_eq!(script_stem("mug.pipe"), "mug");
+        assert_eq!(script_stem("-"), "-");
+    }
 
     #[test]
     fn render_paths_are_pictures() {

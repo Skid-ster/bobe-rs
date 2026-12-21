@@ -1,9 +1,10 @@
-//! End-to-end CLI tests: the flags shared with Bob's `cli.rt` beyond the base
-//! subset - repeated outputs, --quiet, square sizes, `render`, `version`,
-//! `spec TOPIC` and a script from stdin.
+//! End-to-end CLI tests: the batch (`--out-dir`), the flags shared with Bob's
+//! `cli.rt` and the JSON lines.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
+
+use serde_json::Value;
 
 fn bobers(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_bobers")).args(args).output().unwrap()
@@ -14,6 +15,15 @@ fn scratch(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// Every JSON line the CLI printed (part summary lines are plain text).
+fn json_lines(output: &Output) -> Vec<Value> {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.trim_start().starts_with('{'))
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("bad JSON {line}: {e}")))
+        .collect()
 }
 
 fn png_size(path: &PathBuf) -> (u32, u32) {
@@ -29,6 +39,104 @@ const SCENE: &str = "b = box(1, 1, 1, z0=0)\n\
                      light(\"point\", at=(2, -2, 3), power=30)\n\
                      camera((3, -4, 2.5), (0, 0, 0.5))\n\
                      render(size=(64, 48), spp=1)\n";
+
+#[test]
+fn batch_out_dir_writes_every_script_and_variant() {
+    let dir = scratch("batch");
+    let mug = dir.join("mug.pipe");
+    let cube = dir.join("cube.pipe");
+    std::fs::write(&mug, "w = 1\nbox(w, 1, 1)\n").unwrap();
+    std::fs::write(&cube, "box(2, 2, 2)\n").unwrap();
+    let (mug, cube) = (mug.to_str().unwrap(), cube.to_str().unwrap());
+
+    let out = dir.join("out");
+    let result = bobers(&["eval", mug, cube, "--out-dir", out.to_str().unwrap()]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(out.join("mug.glb").exists());
+    assert!(out.join("cube.glb").exists());
+    let lines = json_lines(&result);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["script"], mug);
+    assert!(lines[0]["parts"].is_array(), "{:?}", lines[0]);
+    assert_eq!(lines[1]["script"], cube);
+
+    // --out-dir alone defaults the extension to glb.
+    let out = dir.join("default-ext");
+    let result = bobers(&["eval", mug, "--out-dir", out.to_str().unwrap()]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(out.join("mug.glb").exists());
+
+    // Each variant is its own numbered run.
+    let out = dir.join("variants");
+    let result = bobers(&[
+        "eval", mug, "--out-dir", out.to_str().unwrap(), "--variant", "w=2", "--variant", "w=3",
+    ]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(out.join("mug_0.glb").exists());
+    assert!(out.join("mug_1.glb").exists());
+    let lines = json_lines(&result);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["set"], "w=2");
+    assert_eq!(lines[1]["set"], "w=3");
+}
+
+#[test]
+fn a_batch_rejects_out_and_takes_out_dir() {
+    let dir = scratch("batch-reject");
+    let script = dir.join("part.pipe");
+    std::fs::write(&script, "box(1, 1, 1)\n").unwrap();
+    let script = script.to_str().unwrap();
+    let out = dir.join("out");
+
+    for extra in [
+        ["--out", dir.join("x.glb").to_str().unwrap()],
+        ["--render", dir.join("x.png").to_str().unwrap()],
+    ] {
+        let result = bobers(&[
+            "eval", script, "--out-dir", out.to_str().unwrap(), extra[0], extra[1],
+        ]);
+        assert!(!result.status.success(), "{extra:?} was accepted");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("a batch writes with --out-dir"),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
+
+#[test]
+fn a_failing_batch_run_does_not_stop_the_rest() {
+    let dir = scratch("batch-fail");
+    let bad = dir.join("bad.pipe");
+    let good = dir.join("good.pipe");
+    std::fs::write(&bad, "box(1) | not_an_op(2)\n").unwrap();
+    std::fs::write(&good, "box(1, 1, 1)\n").unwrap();
+    let out = dir.join("out");
+    let result = bobers(&[
+        "eval", bad.to_str().unwrap(), good.to_str().unwrap(),
+        "--out-dir", out.to_str().unwrap(),
+    ]);
+    assert!(!result.status.success(), "a failed run must exit 1");
+    assert!(out.join("good.glb").exists(), "the good run still ran");
+    let lines = json_lines(&result);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["ok"], false);
+    assert!(lines[0]["error"].as_str().is_some_and(|e| !e.is_empty()));
+    assert!(lines[1]["parts"].is_array(), "{:?}", lines[1]);
+}
+
+#[test]
+fn a_json_error_is_a_json_line() {
+    let dir = scratch("json-error");
+    let bad = dir.join("bad.pipe");
+    std::fs::write(&bad, "box(1) | not_an_op(2)\n").unwrap();
+    let result = bobers(&["eval", bad.to_str().unwrap(), "--json"]);
+    assert!(!result.status.success());
+    let lines = json_lines(&result);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["ok"], false);
+    assert!(lines[0]["error"].as_str().is_some_and(|e| !e.is_empty()));
+}
 
 #[test]
 fn quiet_writes_files_without_output_and_out_repeats() {
