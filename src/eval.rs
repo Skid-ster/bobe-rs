@@ -22,6 +22,9 @@ use crate::render;
 /// A simple surface material. Colour is sRGB, 0..1, as Bob and CSS use it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Material {
+    /// The material's name: a preset's ("gold"), a colour string's ("#cc2222"),
+    /// or "default". Bob warns by name when a boolean drops one.
+    pub name: String,
     pub color: [f32; 3],
     pub metallic: f32,
     pub roughness: f32,
@@ -43,6 +46,7 @@ pub struct Material {
 impl Default for Material {
     fn default() -> Self {
         Self {
+            name: "default".into(),
             color: [0.8, 0.8, 0.8],
             metallic: 0.0,
             roughness: 0.5,
@@ -1911,6 +1915,7 @@ impl Evaluator {
                 if !call.args.is_empty() {
                     let map = bind(call, &["mesh"], &["mesh", "at"])?;
                     let tool = self.tool_at(&map, call.span)?;
+                    self.warn_lost_material(&mesh.material, &tool.material, call.span);
                     mesh.geometry =
                         boolean::boolean(&mesh.geometry, &tool.geometry, BoolOp::Union).map_err(
                             |error| EvalError::new(format!("`add` failed: {error}"), call.span),
@@ -1925,6 +1930,9 @@ impl Evaluator {
                     "intersect" => BoolOp::Intersect,
                     _ => BoolOp::Union,
                 };
+                if matches!(op, BoolOp::Union) {
+                    self.warn_lost_material(&mesh.material, &other.material, call.span);
+                }
                 mesh.geometry = boolean::boolean(&mesh.geometry, &other.geometry, op).map_err(
                     |error| EvalError::new(format!("`{}` failed: {error}", call.name), call.span),
                 )?;
@@ -1968,8 +1976,11 @@ impl Evaluator {
                     let value = self.eval_expr(expr)?;
                     match &value {
                         Value::Str(name) | Value::Sym(name) => {
+                            // As in Bob, any string names the material; a preset also
+                            // sets its look.
+                            mesh.material.name = name.clone();
                             if let Some(preset) = material_preset(name) {
-                                mesh.material = preset;
+                                mesh.material = Material { name: name.clone(), ..preset };
                             } else if name.starts_with('#') {
                                 // A hex-looking name is a colour attempt: validate it.
                                 mesh.material.color = parse_color_str(name)
@@ -2150,6 +2161,21 @@ impl Evaluator {
             return Err(EvalError::new("`profile` needs at least two points", *arg_span));
         }
         Ok(profile)
+    }
+
+    /// Bob's warning when a boolean keeps only the left material: say the
+    /// tool's was dropped, once per run.
+    fn warn_lost_material(&mut self, base: &Material, tool: &Material, span: Span) {
+        if tool.name == "default" || tool.name == base.name {
+            return;
+        }
+        let warning = format!(
+            "line {}: add: mat \"{}\" lost, the union keeps \"{}\"",
+            span.line, tool.name, base.name
+        );
+        if !self.warnings.iter().any(|w| *w == warning) {
+            self.warnings.push(warning);
+        }
     }
 
     /// As in Sculta, a loop that crosses itself is an error: the surface built from
@@ -5308,5 +5334,109 @@ mod tests {
         // Repeated points are dropped before the check, as Bob does.
         let repeated = "m = revolve([(0, 0), (0.4, 0), (0.4, 0), (0.4, 0.5), (0, 0.5)])";
         assert!(eval_strict(repeated, true).is_ok());
+    }
+
+    #[test]
+    fn add_warns_when_the_tool_material_is_dropped() {
+        let out =
+            eval_src("box(1,1,1) | add(box(1,1,1) | move(0,0,0.5) | mat(\"gold\"))").unwrap();
+        assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+        assert_eq!(
+            out.warnings[0],
+            "line 1: add: mat \"gold\" lost, the union keeps \"default\""
+        );
+        // The base's name is the one kept.
+        let out = eval_src(
+            "box(1,1,1) | mat(\"steel\") | add(box(1,1,1) | move(0,0,0.5) | mat(\"gold\"))",
+        )
+        .unwrap();
+        assert_eq!(
+            out.warnings[0],
+            "line 1: add: mat \"gold\" lost, the union keeps \"steel\""
+        );
+        // Same name, or a plain tool: nothing was lost.
+        let out = eval_src(
+            "box(1,1,1) | mat(\"gold\") | add(box(1,1,1) | move(0,0,0.5) | mat(\"gold\"))",
+        )
+        .unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        let out = eval_src("box(1,1,1) | add(box(1,1,1) | move(0,0,0.5))").unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        // union() is the same operation, and the warning is once per run.
+        let out = eval_src(
+            "box(1,1,1) | union(box(1,1,1) | move(0,0,0.5) | mat(\"gold\")) | union(box(1,1,1) | move(0,0,0.25) | mat(\"gold\"))",
+        )
+        .unwrap();
+        assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+        // A cut keeps the base material silently, as in Bob.
+        let out = eval_src("box(1,1,1) | cut(box(1,1,1) | move(0,0,0.5) | mat(\"gold\"))").unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    }
+
+    #[test]
+    fn material_names_come_from_strings_only() {
+        let out = eval_src(
+            "a = box(1,1,1) | mat(\"steel\")\nb = box(1,1,1) | mat(\"#ff0000\")\nc = box(1,1,1) | mat(color=(1,0,0))\nd = box(1,1,1) | mat((1,0,0))\ne = box(1,1,1)",
+        )
+        .unwrap();
+        assert_eq!(out.parts[0].material.name, "steel");
+        assert_eq!(out.parts[1].material.name, "#ff0000");
+        assert_eq!(out.parts[2].material.name, "default");
+        assert_eq!(out.parts[3].material.name, "default");
+        assert_eq!(out.parts[4].material.name, "default");
+        // dark_steel keeps the name given, while the preset sets the look.
+        let out = eval_src("a = box(1,1,1) | mat(\"dark_steel\")").unwrap();
+        assert_eq!(out.parts[0].material.name, "dark_steel");
+        assert_eq!(out.parts[0].material.metallic, 1.0);
+    }
+
+    #[test]
+    fn srgb_tuples_and_hex_agree_for_material_colours() {
+        // One funnel for every colour: a tuple is clamped to 0..1 and kept as
+        // sRGB, a hex string is its 8-bit sRGB, exactly as in CSS.
+        let span = Span::default();
+        let hex = |text: &str| parse_color_str(text).unwrap();
+        let tuple = |rgb: [f64; 3]| {
+            parse_color(
+                &Value::Tuple(rgb.iter().map(|x| Value::Num(*x)).collect()),
+                span,
+            )
+            .unwrap()
+        };
+        for (rgb, code) in [
+            ([0.8, 0.1, 0.1], "#cc1a1a"),
+            ([0.5, 0.5, 0.5], "#808080"),
+            ([1.0, 0.0, 0.5], "#ff0080"),
+            ([0.0, 0.0, 0.0], "#000000"),
+            ([1.0, 1.0, 1.0], "#ffffff"),
+        ] {
+            let a = tuple(rgb);
+            let b = hex(code);
+            for (x, y) in a.iter().zip(b) {
+                assert!((x - y).abs() <= 1.0 / 255.0 + 1e-7, "{rgb:?} vs {code}: {a:?} {b:?}");
+            }
+        }
+        // Out-of-range tuple channels clamp like CSS; hex has no range to break.
+        assert_eq!(tuple([2.0, -1.0, 0.5]), [1.0, 0.0, 0.5]);
+        // Short hex is the CSS #rgb shorthand; named colours stay sRGB.
+        assert_eq!(hex("#f00"), hex("#ff0000"));
+        assert_eq!(hex("red"), [0.8, 0.1, 0.1]);
+        // A colour is never linearised on the way in: the renderer does that.
+        assert_eq!(hex("#808080"), [128.0 / 255.0; 3]);
+        // Through mat: the tuple and hex forms land in the same field.
+        let out = eval_src(
+            "a = box(1,1,1) | mat(color=(0.5, 0.25, 0.75))\nb = box(1,1,1) | mat(color=\"#8040bf\")",
+        )
+        .unwrap();
+        for (x, y) in out.parts[0].material.color.iter().zip(out.parts[1].material.color) {
+            assert!((x - y).abs() <= 1.0 / 255.0 + 1e-7);
+        }
+        // As are the scene colours (a light's and the world's).
+        let out = eval_src(
+            "light(\"point\", at=(1,1,1), color=(1, 0.5, 0.25))\nworld(top=(0.2, 0.4, 0.6))\nbox(1,1,1)",
+        )
+        .unwrap();
+        assert_eq!(out.scene.lights[0].color, [1.0, 0.5, 0.25]);
+        assert_eq!(out.scene.world.top, [0.2, 0.4, 0.6]);
     }
 }
