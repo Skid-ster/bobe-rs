@@ -98,7 +98,8 @@ operations  move(x, y, z)                  translate
             smooth(angle=35) / flat()      shading; with no mesh they set the default
             mat(name|color=, metallic=, roughness=, emissive=, emission=,
                 transmission=, ior=, clearcoat=, clearcoat_roughness=, sheen=,
-                sheen_roughness=, sheen_color=, texture=, tscale=, round=)
+                sheen_roughness=, sheen_color=, texture=, rough_tex=, bump_tex=,
+                tscale=, bump=, round=)
             color(r, g, b, alpha=)          set only the colour (a tuple or "#rrggbb")
                                           presets: steel gold copper glass ceramic wood ...
             inst(part, at=, rot=, scale=, name=)   copies as name_0, name_1, ... (a count)
@@ -903,7 +904,10 @@ fn surface(material: &Material) -> render::Surface {
         clearcoat: material.clearcoat,
         sheen: material.sheen,
         texture: material.texture.clone(),
+        rough_texture: material.rough_texture.clone(),
+        bump_texture: material.bump_texture.clone(),
         tscale: material.tscale,
+        bump: material.bump,
         round: material.round,
     }
 }

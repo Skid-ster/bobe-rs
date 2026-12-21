@@ -1017,7 +1017,12 @@ The project itself is MIT licensed.
   `sheen_color=`) is carried in the material, but the renderer does not use it yet: how the
   lobes shade is the renderer's. A colour map
   is a PNG (`mat(texture="file.png", tscale=metres_per_tile)`), sampled through the geometry's
-  texture coordinates; roughness and bump maps are not read.
+  texture coordinates; the roughness and bump maps (`rough_tex=`, `bump_tex=`) are sampled the
+  same way: the roughness map's luminance replaces the material roughness, and the bump map
+  tilts the shading normal by its height gradient one texel apart, scaled by `bump=`. Bob
+  samples all three triplanar in world space (bobeRS has UVs); as in Bob, a texture's alpha
+  channel is ignored - his images are RGB - and only `mat(alpha=)` makes a surface see-through.
+  The maps are renderer inputs: GLB still embeds only the colour map.
 - The path tracer is a subset of Bob's renderer. It has HDRI environments
   (`world(hdri="sky.hdr")`, an equirectangular Radiance `.hdr` replacing the
   gradient sky and importance-sampled by luminance) and bloom/lens effects
@@ -1123,7 +1128,7 @@ The project itself is MIT licensed.
 
 ## Next steps
 
-1. **Materials**: true coat/sheen BRDFs, and roughness/bump maps.
+1. **Materials**: true coat/sheen BRDFs.
 2. **Renderer depth**: richer spot/area light shapes (Bob's source has only the rectangle).
 3. **Animation, deeper**: the Studio-side bridge (a Studio plugin) that lets `bobers-mcp`
    drive Studio directly - the server itself ships now. IK and physics have no Bob

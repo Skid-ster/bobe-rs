@@ -40,10 +40,14 @@ pub struct Surface {
     pub ior: f32,
     pub clearcoat: f32,
     pub sheen: f32,
-    /// An image texture (PNG path) modulating the colour, and how many metres
-    /// one tile covers.
+    /// Image textures (PNG paths) modulating the colour, the roughness and
+    /// the normal (a height map), and how many metres one tile covers.
     pub texture: Option<String>,
+    pub rough_texture: Option<String>,
+    pub bump_texture: Option<String>,
     pub tscale: f32,
+    /// Height-map strength for `bump_texture` (and the procedural shaders).
+    pub bump: f32,
     /// Round the shading normal near hard edges as if they had this radius.
     pub round: f32,
 }
@@ -61,7 +65,10 @@ impl Default for Surface {
             clearcoat: 0.0,
             sheen: 0.0,
             texture: None,
+            rough_texture: None,
+            bump_texture: None,
             tscale: 1.0,
+            bump: 0.0,
             round: 0.0,
         }
     }
@@ -520,10 +527,17 @@ struct Material {
     ior: f32,
     /// The grazing fabric sheen (0..1).
     sheen: f32,
-    /// The colour map's slot in the renderer's texture table, if any.
+    /// The colour, roughness and bump maps' slots in the renderer's texture
+    /// table, if any.
     texture: Option<u32>,
+    rough_texture: Option<u32>,
+    bump_texture: Option<u32>,
     /// UV multiplier: `1 / tscale`, so a bigger tile size shrinks the pattern.
     uv_scale: f32,
+    /// Height-map strength.
+    bump: f32,
+    /// The clearcoat share, kept so a roughness map can re-derive the alpha.
+    clearcoat: f32,
     /// Rounded-edge shading radius (0 = sharp).
     round: f32,
 }
@@ -541,6 +555,11 @@ impl Material {
         // lobe).
         let f0 = Vec3::splat(0.04).lerp(albedo, metallic)
             + Vec3::splat(0.04) * (clearcoat * (1.0 - metallic));
+        let slot = |path: &Option<String>| {
+            path.as_ref()
+                .and_then(|path| textures.iter().position(|known| known == path))
+                .map(|slot| slot as u32)
+        };
         Self {
             albedo,
             metallic,
@@ -556,25 +575,57 @@ impl Material {
             transmission,
             ior: surface.ior.clamp(1.0, 4.0),
             sheen: surface.sheen.clamp(0.0, 1.0),
-            texture: surface
-                .texture
-                .as_ref()
-                .and_then(|path| textures.iter().position(|known| known == path))
-                .map(|slot| slot as u32),
+            texture: slot(&surface.texture),
+            rough_texture: slot(&surface.rough_texture),
+            bump_texture: slot(&surface.bump_texture),
             uv_scale: 1.0 / surface.tscale.max(1e-3),
+            bump: surface.bump,
+            clearcoat,
             round: surface.round.max(0.0),
         }
     }
 
-    /// This material with its colour map sampled at `uv` folded into the
-    /// albedo (Bob multiplies the photo texture into the material colour).
-    fn shaded(&self, textures: &[Texture], uv: Vec2) -> Self {
-        let Some(slot) = self.texture else {
-            return *self;
-        };
+    /// The GGX alpha for `roughness`, with the clearcoat's sharp lobe mixed in.
+    fn alpha_for(&self, roughness: f32) -> f32 {
+        let base = alpha_of(roughness);
+        base + (alpha_of(0.03) - base) * self.clearcoat
+    }
+
+    /// This material with its colour, roughness and bump maps sampled at
+    /// `uv` (Bob's photo textures): the colour map multiplies the albedo, the
+    /// roughness map replaces the roughness with its luminance, and the bump
+    /// map tilts the shading normal by the height gradient one texel apart.
+    /// Returns the material and the (possibly tilted) normal.
+    fn shade(&self, textures: &[Texture], uv: Vec2, n: Vec3) -> (Self, Vec3) {
         let mut shaded = *self;
-        shaded.albedo *= textures[slot as usize].sample(uv * self.uv_scale);
-        shaded
+        let uv = uv * self.uv_scale;
+        if let Some(slot) = self.texture {
+            shaded.albedo *= textures[slot as usize].sample(uv);
+        }
+        if let Some(slot) = self.rough_texture {
+            let roughness = luminance(textures[slot as usize].sample(uv)).clamp(0.0, 1.0);
+            shaded.alpha = self.alpha_for(roughness);
+        }
+        let mut n = n;
+        if let Some(slot) = self.bump_texture {
+            if self.bump != 0.0 {
+                let map = &textures[slot as usize];
+                let (du, dv) = (
+                    Vec2::new(1.0 / map.width as f32, 0.0),
+                    Vec2::new(0.0, 1.0 / map.height as f32),
+                );
+                let height = |offset: Vec2| luminance(map.sample(uv + offset));
+                let (h0, hu, hv) = (height(Vec2::ZERO), height(du), height(dv));
+                let (t, b) = sampling::onb(n);
+                let tilt = t * (hu - h0) + b * (hv - h0);
+                n = (n - tilt * self.bump).normalize_or(n);
+            }
+        }
+        // The albedo changed: the metal's F0 and the diffuse share follow it.
+        shaded.f0 = Vec3::splat(0.04).lerp(shaded.albedo, shaded.metallic)
+            + Vec3::splat(0.04) * (self.clearcoat * (1.0 - shaded.metallic));
+        shaded.diffuse = (1.0 - shaded.metallic) / PI * (1.0 - shaded.transmission);
+        (shaded, n)
     }
 
     /// The probability of picking the specular lobe when scattering at
@@ -1593,20 +1644,22 @@ impl Prepared {
             }
             let base = &self.materials[triangle.material as usize];
             let uv = hit.uv(triangle);
-            let material = base.shaded(&self.textures, uv);
-            let material = &material;
             let p = ray.at(hit.t);
             last_p = p;
             let n = self.rounded_normal(
                 triangle,
                 &hit,
                 hit.normal(triangle, ray.dir),
-                material.round,
+                base.round,
             );
             let ng = hit.geometric_normal(triangle);
             if n.length_squared() < 0.5 {
                 break;
             }
+            // The maps (and the procedural shader) shade the hit: the colour,
+            // roughness and normal they produce are the surface's.
+            let (material, n) = base.shade(&self.textures, uv, n);
+            let material = &material;
             if first_hit {
                 // The denoiser's guides: the surface colour the camera sees
                 // (diffuse albedo, or F0 for metals) and the shading normal.
@@ -2004,7 +2057,14 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
     // the material colour shows through, and the slot order is unchanged.
     let mut texture_paths: Vec<String> = Vec::new();
     for mesh in meshes {
-        if let Some(path) = &mesh.surface.texture {
+        for path in [
+            &mesh.surface.texture,
+            &mesh.surface.rough_texture,
+            &mesh.surface.bump_texture,
+        ]
+        .into_iter()
+        .flatten()
+        {
             if !texture_paths.contains(path) {
                 texture_paths.push(path.clone());
             }
@@ -2551,6 +2611,100 @@ mod tests {
         for (a, b) in boxed.pixels.iter().zip(&bare.pixels) {
             assert!((*a - *b).abs().max_element() < 1e-5, "the fallback is the box projection");
         }
+    }
+
+    #[test]
+    fn a_roughness_map_replaces_the_material_roughness() {
+        let textures = [Texture { width: 1, height: 1, pixels: vec![Vec3::splat(0.25)] }];
+        let surface = Surface { rough_texture: Some("r.png".into()), ..Surface::default() };
+        let material = Material::prepare(&surface, &["r.png".to_string()]);
+        let (shaded, normal) =
+            material.shade(&textures, Vec2::new(0.5, 0.5), Vec3::Z);
+        assert_eq!(normal, Vec3::Z, "the rough map does not move the normal");
+        assert!((shaded.alpha - alpha_of(0.25)).abs() < 1e-6, "{}", shaded.alpha);
+    }
+
+    #[test]
+    fn a_bump_map_tilts_the_normal_by_the_height_gradient() {
+        // 2x1: the height climbs along u.
+        let textures = [Texture { width: 2, height: 1, pixels: vec![Vec3::ZERO, Vec3::ONE] }];
+        let surface = Surface { bump_texture: Some("b.png".into()), bump: 1.0, ..Surface::default() };
+        let material = Material::prepare(&surface, &["b.png".to_string()]);
+        let n = Vec3::Z;
+        let (t1, t2) = sampling::onb(n);
+        let (_, tilted) =
+            material.shade(&textures, Vec2::new(0.25, 0.5), n);
+        assert!((tilted.length() - 1.0).abs() < 1e-5, "the normal stays unit");
+        // The height rises along u, so the normal leans against t1, not t2.
+        assert!(tilted.dot(t1) < -1e-3, "{tilted:?} {t1:?}");
+        assert!(tilted.dot(t2).abs() < 1e-5, "{tilted:?} {t2:?}");
+        assert!(tilted.z > 0.0);
+        // No bump strength, no tilt.
+        let flat = Surface { bump_texture: Some("b.png".into()), bump: 0.0, ..Surface::default() };
+        let material = Material::prepare(&flat, &["b.png".to_string()]);
+        let (_, untilted) =
+            material.shade(&textures, Vec2::new(0.25, 0.5), n);
+        assert_eq!(untilted, n);
+    }
+
+    #[test]
+    fn a_colour_map_reaches_the_metal_f0() {
+        let textures = [Texture { width: 1, height: 1, pixels: vec![Vec3::splat(0.5)] }];
+        let surface = Surface {
+            color: [1.0, 1.0, 1.0],
+            metallic: 1.0,
+            texture: Some("c.png".into()),
+            ..Surface::default()
+        };
+        let material = Material::prepare(&surface, &["c.png".to_string()]);
+        let (shaded, _) =
+            material.shade(&textures, Vec2::ZERO, Vec3::Z);
+        assert!((shaded.f0 - Vec3::splat(0.5)).abs().max_element() < 1e-6, "{:?}", shaded.f0);
+    }
+
+    /// A colour PNG of any channel layout, written to a temp file.
+    fn png_texture(name: &str, color: png::ColorType, data: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir()
+            .join(format!("bobe-render-map-{}-{name}.png", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 2, 2);
+        encoder.set_color(color);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(data).unwrap();
+        writer.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn texture_alpha_does_not_change_the_material() {
+        // Bob's images are RGB: a map's alpha is not part of the material.
+        let rgb = [255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255];
+        let rgba: Vec<u8> = rgb
+            .chunks_exact(3)
+            .flat_map(|c| [c[0], c[1], c[2], 0])
+            .collect();
+        let rgb_path = png_texture("rgb", png::ColorType::Rgb, &rgb);
+        let rgba_path = png_texture("rgba", png::ColorType::Rgba, &rgba);
+        let scene = simple_scene();
+        let sphere = geom::sphere_mesh_rings(0.5, 16, 12);
+        let render = |path: &std::path::Path| {
+            render_scene(
+                &scene,
+                &[MeshSource {
+                    geometry: &sphere,
+                    surface: Surface {
+                        texture: Some(path.to_string_lossy().into_owned()),
+                        ..Surface::default()
+                    },
+                }],
+            )
+        };
+        let opaque = render(&rgb_path);
+        let transparent = render(&rgba_path);
+        std::fs::remove_file(&rgb_path).ok();
+        std::fs::remove_file(&rgba_path).ok();
+        assert_eq!(opaque.pixels, transparent.pixels);
     }
 
     #[test]
@@ -4626,7 +4780,10 @@ mod tests {
             clearcoat: material.clearcoat,
             sheen: material.sheen,
             texture: material.texture.clone(),
+            rough_texture: material.rough_texture.clone(),
+            bump_texture: material.bump_texture.clone(),
             tscale: material.tscale,
+            bump: material.bump,
             round: material.round,
         }
     }

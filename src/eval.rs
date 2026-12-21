@@ -50,10 +50,15 @@ pub struct Material {
     /// The sheen lobe's roughness and tint (sRGB), for a true sheen BRDF.
     pub sheen_roughness: f32,
     pub sheen_color: [f32; 3],
-    /// An image texture (PNG path) modulating the colour, and how many metres
-    /// one tile covers (larger tiles = smaller pattern).
+    /// Image textures (PNG paths) modulating the colour, the roughness and the
+    /// normal (a height map), and how many metres one tile covers (larger tiles
+    /// = smaller pattern).
     pub texture: Option<String>,
+    pub rough_texture: Option<String>,
+    pub bump_texture: Option<String>,
     pub tscale: f32,
+    /// Height-map strength.
+    pub bump: f32,
     /// Rounded-edge shading radius (0 = sharp edges).
     pub round: f32,
 }
@@ -79,7 +84,10 @@ impl Default for Material {
             sheen_color: [1.0, 1.0, 1.0],
             round: 0.0,
             texture: None,
+            rough_texture: None,
+            bump_texture: None,
             tscale: 1.0,
+            bump: 0.0,
         }
     }
 }
@@ -432,7 +440,7 @@ pub fn eval_at_with(
     frame: Frame,
     strict: Option<bool>,
 ) -> Result<EvalOutput, EvalError> {
-    const EVAL_STACK: usize = 16 * 1024 * 1024;
+    const EVAL_STACK: usize = 24 * 1024 * 1024;
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("bobers eval".into())
@@ -2209,14 +2217,15 @@ impl Evaluator {
                         "name", "color", "alpha", "metallic", "roughness", // stored
                         "emission", "emissive", "transmission", "ior", "clearcoat", "sheen",
                         "clearcoat_roughness", "sheen_roughness", "sheen_color",
-                        "texture", "tscale", // stored: the colour map and its tile size
+                        "texture", "rough_tex", "bump_tex", "tscale", // stored: the maps and their tile size
+                        "bump", // stored: height-map strength
                         "round", // stored: rounded-edge shading radius
-                        "scale", "depth", "shader", "color2", "bump", "faces", // checked, not stored
+                        "scale", "depth", "shader", "color2", "faces", // checked, not stored
                     ],
                 )?;
                 // These material fields are evaluated (so errors still surface)
                 // but have no effect yet.
-                for key in ["scale", "depth", "shader", "color2", "bump", "faces"] {
+                for key in ["scale", "depth", "shader", "color2", "faces"] {
                     if let Some((expr, _)) = map.get(key) {
                         let _ = self.eval_expr(expr)?;
                     }
@@ -2296,26 +2305,34 @@ impl Evaluator {
                 if let Some(alpha) = self.num_optional(&map, "alpha")? {
                     mesh.material.alpha = alpha.clamp(0.0, 1.0) as f32;
                 }
-                // A colour map: an image path (PNG), sampled through the mesh's
-                // texture coordinates; one tile spans `tscale` metres.
-                if let Some((expr, span)) = map.get("texture") {
+                // Image maps: an image path (PNG), sampled through the mesh's
+                // texture coordinates; one tile spans `tscale` metres. Bob's
+                // three slots are the colour, roughness and bump (height) maps.
+                for (key, slot) in [("texture", 0u8), ("rough_tex", 1), ("bump_tex", 2)] {
+                    let Some((expr, span)) = map.get(key) else { continue };
                     let value = self.eval_expr(expr)?;
+                    let field = match slot {
+                        0 => &mut mesh.material.texture,
+                        1 => &mut mesh.material.rough_texture,
+                        _ => &mut mesh.material.bump_texture,
+                    };
                     match &value {
-                        Value::Str(path) | Value::Sym(path) => {
-                            mesh.material.texture = Some(path.clone());
-                        }
-                        Value::Bool(false) | Value::None => mesh.material.texture = None,
-                        Value::Num(n) if *n == 0.0 => mesh.material.texture = None,
+                        Value::Str(path) | Value::Sym(path) => *field = Some(path.clone()),
+                        Value::Bool(false) | Value::None => *field = None,
+                        Value::Num(n) if *n == 0.0 => *field = None,
                         other => {
                             return Err(EvalError::new(
                                 format!(
-                                    "texture= must be an image file name, found {}",
+                                    "{key}= must be an image file name, found {}",
                                     other.type_name()
                                 ),
                                 *span,
                             ));
                         }
                     }
+                }
+                if let Some(bump) = self.num_optional(&map, "bump")? {
+                    mesh.material.bump = bump as f32;
                 }
                 if let Some(tscale) = self.num_optional(&map, "tscale")? {
                     mesh.material.tscale = tscale.max(1e-3) as f32;
@@ -5253,6 +5270,30 @@ mod tests {
         let out = eval_src("box(1, 1, 1) | mat(transmission=2, ior=0.5)").unwrap();
         assert_eq!(out.parts[0].material.transmission, 1.0);
         assert_eq!(out.parts[0].material.ior, 1.0);
+    }
+
+    #[test]
+    fn mat_carries_rough_and_bump_maps() {
+        let out = eval_src(
+            "box(1, 1, 1) | mat(texture=\"a.png\", rough_tex=\"b.png\", bump_tex=\"c.png\", bump=2, tscale=3)",
+        )
+        .unwrap();
+        let material = &out.parts[0].material;
+        assert_eq!(material.texture.as_deref(), Some("a.png"));
+        assert_eq!(material.rough_texture.as_deref(), Some("b.png"));
+        assert_eq!(material.bump_texture.as_deref(), Some("c.png"));
+        assert_eq!(material.bump, 2.0);
+        assert_eq!(material.tscale, 3.0);
+        // Clearing one leaves the others.
+        let out = eval_src(
+            "box(1, 1, 1) | mat(rough_tex=\"b.png\", bump_tex=\"c.png\") | mat(bump_tex=0)",
+        )
+        .unwrap();
+        assert_eq!(out.parts[0].material.rough_texture.as_deref(), Some("b.png"));
+        assert_eq!(out.parts[0].material.bump_texture, None);
+        // A non-string is an error that names the field.
+        let err = eval_src("box(1, 1, 1) | mat(rough_tex=(1, 2))").unwrap_err();
+        assert!(err.to_string().contains("rough_tex="), "{err}");
     }
 
     #[test]
