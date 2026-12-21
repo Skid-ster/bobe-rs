@@ -102,7 +102,7 @@ scene       light("point"|"area"|"sun", at=, look=|dir=, color=, power=, size=, 
                   sun_color=, sky=, ground=)
             ground(color=, roughness=, metallic=)   the plane under the parts
             render(size=(w,h), spp=64, bounces=4, clamp=10, exposure=, seed=,
-                   tonemap=aces|none, ground=true, threads=, frames=, fps=)
+                   tonemap=aces|none, ground=true, threads=, frames=, fps=, denoise=false)
 
 math        sqrt sin cos tan asin acos atan atan2 abs floor ceil round radians degrees
             exp log pow int float min max len sum range linspace clamp lerp ease
@@ -121,6 +121,7 @@ cli         bobers eval script.pipe                    build and print part chec
             bobers eval script.pipe --render out.png  path trace the scene as PNG
             bobers eval script.pipe --render out.png --preview   400 px, 8 spp
             bobers eval script.pipe --render out.png --size 720x1280 --spp 64
+            bobers eval script.pipe --render out.png --denoise   OIDN denoise the still
             bobers eval script.pipe --render frames.png       one numbered PNG per frame
             bobers eval script.pipe --render frames.gif       the frames as a GIF (or .y4m)
             bobers eval script.pipe --frames 12 --fps 12      override render(frames=, fps=)
@@ -171,7 +172,7 @@ fn print_help() {
     println!("usage:");
     println!("  bobers eval <script.pipe> [--out model.obj|model.glb|anim.json] [--scene] [--json]");
     println!("               [--render out.png|out.gif|out.y4m [--preview] [--size WxH] [--spp N]]");
-    println!("               [--frames N] [--fps F]");
+    println!("               [--denoise] [--frames N] [--fps F]");
     println!("               [--set name=value]... [--variant \"a=1;b=2\"]...");
     println!("  bobers spec     print the supported subset grammar");
     println!("  bobers help     this text");
@@ -190,6 +191,7 @@ fn eval_command(args: &[String]) -> Result<(), String> {
     let mut variants: Vec<String> = Vec::new();
     let mut frames_override: Option<usize> = None;
     let mut fps_override: Option<f64> = None;
+    let mut denoise = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -203,6 +205,7 @@ fn eval_command(args: &[String]) -> Result<(), String> {
                 render_out = Some(args.get(i).ok_or("`--render` needs a path")?.clone());
             }
             "--preview" => preview = true,
+            "--denoise" => denoise = true,
             "--spp" => {
                 i += 1;
                 let value = args.get(i).ok_or("`--spp` needs a number")?;
@@ -369,7 +372,15 @@ fn eval_command(args: &[String]) -> Result<(), String> {
             let animated = matches!(extension.as_deref(), Some("gif") | Some("y4m"));
             if total_frames <= 1 && !animated {
                 let mut scene = output.scene.clone();
-                apply_render_overrides(&mut scene, preview, size, spp, frames_override, fps_override);
+                apply_render_overrides(
+                    &mut scene,
+                    preview,
+                    size,
+                    spp,
+                    frames_override,
+                    fps_override,
+                    denoise,
+                );
                 let meshes: Vec<render::MeshSource> = output
                     .parts
                     .iter()
@@ -379,7 +390,19 @@ fn eval_command(args: &[String]) -> Result<(), String> {
                     })
                     .collect();
                 let started = std::time::Instant::now();
-                let image = render::render_scene(&scene, &meshes);
+                let mut image = render::render_scene(&scene, &meshes);
+                if scene.settings.denoise {
+                    let started = std::time::Instant::now();
+                    let device = render::denoise::denoise(
+                        &mut image,
+                        render::denoise::quality_for(preview),
+                    )?;
+                    println!(
+                        "denoised on {} in {:.0} ms",
+                        device.name(),
+                        started.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
                 image.save_png(&path, scene.settings.exposure, scene.settings.tonemap)?;
                 println!(
                     "rendered {}x{} at {} spp in {:.2} s -> {path}",
@@ -397,6 +420,7 @@ fn eval_command(args: &[String]) -> Result<(), String> {
                     preview,
                     size,
                     spp,
+                    denoise,
                 )?;
             }
         }
@@ -405,7 +429,8 @@ fn eval_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `--preview` (400 px, 8 spp), `--size`, `--spp` and the frame overrides on a scene.
+/// `--preview` (400 px, 8 spp), `--size`, `--spp`, `--denoise` and the frame
+/// overrides on a scene.
 fn apply_render_overrides(
     scene: &mut render::Scene,
     preview: bool,
@@ -413,6 +438,7 @@ fn apply_render_overrides(
     spp: Option<usize>,
     frames: Option<usize>,
     fps: Option<f64>,
+    denoise: bool,
 ) {
     if preview {
         // Bob's --preview: 400 px on the long side, 8 samples.
@@ -436,6 +462,9 @@ fn apply_render_overrides(
     if let Some(fps) = fps {
         scene.settings.fps = fps;
     }
+    if denoise {
+        scene.settings.denoise = true;
+    }
 }
 
 /// Render `frames` frames of the animation: the script is evaluated again at
@@ -449,6 +478,7 @@ fn render_frames(
     preview: bool,
     size: Option<(usize, usize)>,
     spp: Option<usize>,
+    denoise: bool,
 ) -> Result<(), String> {
     let extension = Path::new(path)
         .extension()
@@ -469,7 +499,7 @@ fn render_frames(
         )
         .map_err(|e| format!("frame {frame}: {e}"))?;
         let mut scene = output.scene.clone();
-        apply_render_overrides(&mut scene, preview, size, spp, None, None);
+        apply_render_overrides(&mut scene, preview, size, spp, None, None, denoise);
         look = (scene.settings.exposure, scene.settings.tonemap);
         let meshes: Vec<render::MeshSource> = output
             .parts
@@ -479,7 +509,10 @@ fn render_frames(
                 surface: surface(&part.material),
             })
             .collect();
-        let image = render::render_scene(&scene, &meshes);
+        let mut image = render::render_scene(&scene, &meshes);
+        if scene.settings.denoise {
+            render::denoise::denoise(&mut image, render::denoise::quality_for(preview))?;
+        }
         if animated {
             images.push(image);
         } else {

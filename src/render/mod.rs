@@ -1,13 +1,14 @@
 //! A small CPU path tracer: a BVH over the scene triangles, a perspective
-//! camera, cosine-weighted diffuse bounces, a GGX metal lobe, point/area/sun
-//! lights, a gradient sky and PNG output.
+//! camera, cosine-weighted diffuse and GGX specular bounces chosen by Fresnel
+//! probability, point/area/sun lights with next-event estimation in MIS with
+//! BSDF sampling, a gradient sky, Owen-scrambled Sobol sampling and PNG output.
 //!
 //! This is the renderer behind the scene commands (`camera`, `light`, `sun`,
 //! `world`, `ground`, `render`). It is deliberately a subset of Bob's
-//! renderer: no textures, denoiser, glass, bloom or HDRI. See the README's
-//! known limits.
+//! renderer: no textures, glass, bloom or HDRI. See the README's known limits.
 
 pub mod bvh;
+pub mod denoise;
 pub mod sampling;
 
 use std::fs::File;
@@ -19,7 +20,7 @@ use rayon::prelude::*;
 
 use crate::geom::Geometry;
 use bvh::{Bvh, Triangle};
-use sampling::{Rng, PI, TAU};
+use sampling::{SampleSource, Sampler, PI, TAU};
 
 /// A surface as the script's `mat` describes it: sRGB colour, metal and
 /// roughness, and an emissive colour (sRGB) with a strength.
@@ -163,6 +164,8 @@ pub struct RenderSettings {
     pub frames: usize,
     /// The animation frame rate the time names use.
     pub fps: f64,
+    /// Capture the albedo/normal guides and denoise the frame after rendering.
+    pub denoise: bool,
 }
 
 impl Default for RenderSettings {
@@ -180,6 +183,7 @@ impl Default for RenderSettings {
             threads: 0,
             frames: 1,
             fps: 30.0,
+            denoise: false,
         }
     }
 }
@@ -216,6 +220,20 @@ pub struct Image {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<Vec3>,
+    /// First-hit albedo and shading normal, when the render captured them
+    /// for the denoiser (`render(denoise=true)`).
+    pub aovs: Option<DenoiseAovs>,
+}
+
+/// The denoiser's auxiliary buffers, one entry per pixel: the average of the
+/// first hit's albedo and world-space shading normal over the pixel's samples
+/// (OIDN's anti-aliased convention - the normal is not renormalized).
+#[derive(Clone, Debug)]
+pub struct DenoiseAovs {
+    /// In `[0, 1]`: the diffuse colour, or F0 for metals.
+    pub albedo: Vec<Vec3>,
+    /// World space, `[-1, 1]`; zero where the ray saw the sky.
+    pub normal: Vec<Vec3>,
 }
 
 impl Image {
@@ -308,20 +326,139 @@ fn alpha_of(roughness: f32) -> f32 {
 struct Material {
     albedo: Vec3,
     metallic: f32,
-    roughness: f32,
+    /// `alpha_of(roughness)`, the GGX alpha.
+    alpha: f32,
+    /// `0.04` lerped to the albedo by the metalness.
+    f0: Vec3,
+    /// `(1 - metallic) / pi`, the Lambertian lobe's scale.
+    diffuse: f32,
     emission: Vec3,
 }
 
 impl Material {
     fn prepare(surface: &Surface) -> Self {
+        let albedo = sampling::srgb_to_linear(surface.color);
+        let metallic = surface.metallic.clamp(0.0, 1.0);
+        let roughness = surface.roughness.clamp(0.0, 1.0);
         Self {
-            albedo: sampling::srgb_to_linear(surface.color),
-            metallic: surface.metallic.clamp(0.0, 1.0),
-            roughness: surface.roughness.clamp(0.0, 1.0),
+            albedo,
+            metallic,
+            alpha: alpha_of(roughness),
+            f0: Vec3::splat(0.04).lerp(albedo, metallic),
+            diffuse: (1.0 - metallic) / PI,
             emission: sampling::srgb_to_linear(surface.emission)
                 * surface.emission_strength.max(0.0),
         }
     }
+
+    /// The probability of picking the specular lobe when scattering at
+    /// `nv = n.v`: the two lobes' energies, the Fresnel reflectance versus the
+    /// (metalness-weighted) diffuse albedo. A metal is all specular, a
+    /// dielectric mostly diffuse at normal incidence and up to half specular
+    /// at grazing.
+    fn spec_probability(&self, nv: f32) -> f32 {
+        let specular = sampling::schlick(self.f0, nv).max_element();
+        let diffuse =
+            if self.metallic < 1.0 { self.albedo.max_element() * (1.0 - self.metallic) } else { 0.0 };
+        let total = specular + diffuse;
+        if total > 1e-8 { (specular / total).clamp(0.0, 1.0) } else { 1.0 }
+    }
+
+    /// The solid-angle density of the combined BSDF at `l`: the lobe mixture
+    /// (GGX VNDF + cosine diffuse) weighted by the selection probabilities.
+    /// `l` must be above the shading normal.
+    fn bsdf_pdf(&self, n: Vec3, v: Vec3, l: Vec3) -> f32 {
+        let nl = n.dot(l);
+        if nl <= 0.0 {
+            return 0.0;
+        }
+        let nv = n.dot(v).max(1e-4);
+        let p_spec = self.spec_probability(nv);
+        let mut pdf = 0.0;
+        if p_spec > 0.0 {
+            let h = (v + l).normalize_or_zero();
+            if h != Vec3::ZERO {
+                pdf += p_spec * sampling::ggx_vndf_pdf(n, v, h, l, self.alpha);
+            }
+        }
+        if p_spec < 1.0 {
+            pdf += (1.0 - p_spec) * (nl / PI);
+        }
+        pdf
+    }
+
+    /// The BSDF value at `l` (no cosine): the Lambertian lobe plus the GGX
+    /// microfacet lobe.
+    fn eval(&self, n: Vec3, v: Vec3, l: Vec3) -> Vec3 {
+        let mut brdf = Vec3::ZERO;
+        if self.metallic < 1.0 {
+            brdf += self.albedo * self.diffuse;
+        }
+        let h = (v + l).normalize_or_zero();
+        if h != Vec3::ZERO {
+            let nv = n.dot(v).max(1e-4);
+            let nl = n.dot(l).max(1e-4);
+            let nh = n.dot(h).max(1e-4);
+            let vh = v.dot(h).max(0.0);
+            let fresnel = sampling::schlick(self.f0, vh);
+            let d = sampling::ggx_d(nh, self.alpha);
+            let g = sampling::smith_g2(nv, nl, self.alpha);
+            brdf += fresnel * (d * g / (4.0 * nv * nl));
+        }
+        brdf
+    }
+
+    /// One sample of the combined BSDF at `v`: the direction, the throughput
+    /// factor `f * cos / pdf` and the mixture density at that direction.
+    /// `u_lobe` picks the lobe, `(u1, u2)` the direction. `None` when the
+    /// sampled direction is below the shading normal.
+    ///
+    /// The weight uses the *full* BSDF at the sampled direction, not just the
+    /// lobe that generated it: with one sample per vertex the estimator for
+    /// each lobe strategy is `f_total * cos * w_lobe / p_lobe`, and only
+    /// `sum(w_lobe) = 1` makes the pair unbiased. A diffuse sample that lands
+    /// in the specular peak must still carry the specular BRDF value.
+    fn sample(
+        &self,
+        n: Vec3,
+        v: Vec3,
+        u_lobe: f32,
+        u1: f32,
+        u2: f32,
+    ) -> Option<(Vec3, Vec3, f32)> {
+        let nv = n.dot(v).max(1e-4);
+        let p_spec = self.spec_probability(nv);
+        if p_spec > 0.0 && u_lobe < p_spec {
+            let h = sampling::sample_ggx_vndf(n, v, self.alpha, u1, u2);
+            let l = (-v).reflect(h);
+            let nl = n.dot(l);
+            if nl <= 0.0 {
+                return None;
+            }
+            let pdf_spec = sampling::ggx_vndf_pdf(n, v, h, l, self.alpha);
+            let pdf = (p_spec * pdf_spec + (1.0 - p_spec) * (nl / PI)).max(1e-8);
+            Some((l, self.eval(n, v, l) * (nl / pdf), pdf))
+        } else {
+            let l = sampling::cosine_hemisphere(n, u1, u2);
+            let nl = n.dot(l).max(1e-6);
+            let pdf_diffuse = nl / PI;
+            let h = (v + l).normalize_or_zero();
+            let pdf_spec = if p_spec > 0.0 {
+                sampling::ggx_vndf_pdf(n, v, h, l, self.alpha)
+            } else {
+                0.0
+            };
+            let pdf = ((1.0 - p_spec) * pdf_diffuse + p_spec * pdf_spec).max(1e-8);
+            Some((l, self.eval(n, v, l) * (nl / pdf), pdf))
+        }
+    }
+}
+
+/// The power heuristic: the weight of the strategy whose density is `a`
+/// against the one whose density is `b`. The two weights sum to one.
+fn power_heuristic(a: f32, b: f32) -> f32 {
+    let (a2, b2) = (a * a, b * b);
+    if a2 + b2 <= 0.0 { 0.0 } else { a2 / (a2 + b2) }
 }
 
 enum PreparedLightKind {
@@ -403,6 +540,30 @@ impl Ray {
     }
 }
 
+/// A BSDF-sampled ray meeting an analytic light: the distance along the ray,
+/// the light's index and the point hit.
+#[derive(Clone, Copy)]
+struct LightHit {
+    t: f32,
+    light: usize,
+    point: Vec3,
+}
+
+/// One path sample's contribution to the denoiser's auxiliary buffers: the
+/// first hit's albedo and shading normal. A ray that only sees the sky leaves
+/// the default (no albedo modulation, no normal), as OIDN expects.
+#[derive(Clone, Copy, Debug)]
+struct AovSample {
+    albedo: Vec3,
+    normal: Vec3,
+}
+
+impl Default for AovSample {
+    fn default() -> Self {
+        Self { albedo: Vec3::ONE, normal: Vec3::ZERO }
+    }
+}
+
 struct Prepared {
     bvh: Bvh,
     materials: Vec<Material>,
@@ -420,6 +581,8 @@ struct Prepared {
     clamp: f32,
     seed: u64,
     threads: usize,
+    /// Keep the first-hit albedo/normal buffers for the denoiser.
+    capture_aovs: bool,
 }
 
 impl Prepared {
@@ -439,11 +602,131 @@ impl Prepared {
         1e-4 * (1.0 + p.length())
     }
 
-    fn trace(&self, mut ray: Ray, rng: &mut Rng) -> Vec3 {
+    /// Where a BSDF-sampled ray met an analytic light: the distance, which
+    /// light and the point.
+    fn intersect_lights(&self, origin: Vec3, dir: Vec3, min_t: f32) -> Option<LightHit> {
+        let mut best: Option<LightHit> = None;
+        for (index, light) in self.lights.iter().enumerate() {
+            let t = match &light.kind {
+                PreparedLightKind::Point { radius } => {
+                    // The same disk the NEE samples: through `at`, facing the
+                    // shading point, of the effective radius.
+                    let to_center = light.at - origin;
+                    let distance = to_center.length();
+                    if distance < 1e-5 {
+                        continue;
+                    }
+                    let axis = to_center / distance;
+                    let denom = dir.dot(axis);
+                    if denom <= 1e-6 {
+                        continue;
+                    }
+                    let t = distance / denom;
+                    if t <= min_t {
+                        continue;
+                    }
+                    let x = origin + dir * t;
+                    let r = radius.min(distance * 0.5);
+                    if (x - light.at).length_squared() > r * r {
+                        continue;
+                    }
+                    t
+                }
+                PreparedLightKind::Area { edge_u, edge_v, normal } => {
+                    let denom = dir.dot(*normal);
+                    if denom.abs() <= 1e-6 {
+                        continue;
+                    }
+                    let t = (light.at - origin).dot(*normal) / denom;
+                    if t <= min_t {
+                        continue;
+                    }
+                    let x = origin + dir * t;
+                    let rel = x - light.at;
+                    if (rel.dot(*edge_u) / edge_u.length_squared()).abs() > 0.5
+                        || (rel.dot(*edge_v) / edge_v.length_squared()).abs() > 0.5
+                    {
+                        continue;
+                    }
+                    t
+                }
+                PreparedLightKind::Sun => continue,
+            };
+            if best.as_ref().map_or(true, |hit| t < hit.t) {
+                best = Some(LightHit { t, light: index, point: origin + dir * t });
+            }
+        }
+        best
+    }
+
+    /// The radiance `x` on `light` sends toward `origin`, and the solid-angle
+    /// density the light-sampling strategy has for that direction. Shared by
+    /// NEE and the BSDF-hit strategy, so the two MIS pdfs can never disagree.
+    /// `None` when the light is not visible from `origin` (its back face).
+    fn light_emission(&self, light: &PreparedLight, x: Vec3, origin: Vec3) -> Option<(Vec3, f32)> {
+        let to = x - origin;
+        let d2 = to.length_squared();
+        if d2 < 1e-12 {
+            return None;
+        }
+        let d = d2.sqrt();
+        let wi = to / d;
+        match &light.kind {
+            PreparedLightKind::Point { radius } => {
+                let to_center = light.at - origin;
+                let center_distance = to_center.length().max(1e-4);
+                let axis = to_center / center_distance;
+                let r = radius.min(center_distance * 0.5).max(1e-6);
+                let cos_light = (-wi).dot(axis).max(1e-4);
+                // A uniform disk: p_A = 1 / (pi r^2), converted to solid angle.
+                let pdf = d2 / (PI * r * r * cos_light);
+                let emission = light.color * (light.power / (4.0 * PI * PI * r * r));
+                Some((emission, pdf))
+            }
+            PreparedLightKind::Area { edge_u, edge_v, normal } => {
+                let cos_light = (-wi).dot(*normal);
+                if cos_light <= 0.0 {
+                    return None;
+                }
+                let area = edge_u.cross(*edge_v).length().max(1e-6);
+                let pdf = d2 / (area * cos_light);
+                let emission = light.color * (light.power / (PI * area));
+                Some((emission, pdf))
+            }
+            PreparedLightKind::Sun => None,
+        }
+    }
+
+    fn trace<S: SampleSource>(&self, mut ray: Ray, sampler: &mut S, aov: &mut AovSample) -> Vec3 {
         let mut radiance = Vec3::ZERO;
         let mut throughput = Vec3::ONE;
-        for depth in 0..self.bounces.max(1) {
-            let Some(hit) = self.bvh.intersect(ray.origin, ray.dir, 1e30) else {
+        let bounces = self.bounces.max(1);
+        *aov = AovSample::default();
+        let mut first_hit = true;
+        // The BSDF density of the last sampled direction, for MIS against the
+        // light sampled at the next vertex.
+        let mut bsdf_pdf = 0.0f32;
+        for depth in 0..bounces {
+            let geometry = self.bvh.intersect(ray.origin, ray.dir, 1e30);
+            // A BSDF-sampled ray can hit an analytic light (the lights are not
+            // in the BVH): weight it against the light-sampling strategy. The
+            // camera's own ray is not part of any MIS pair.
+            if depth > 0 {
+                if let Some(light_hit) = self.intersect_lights(ray.origin, ray.dir, 1e-4) {
+                    if geometry.as_ref().map_or(true, |hit| light_hit.t < hit.t) {
+                        let light = &self.lights[light_hit.light];
+                        if let Some((emission, light_pdf)) =
+                            self.light_emission(light, light_hit.point, ray.origin)
+                        {
+                            let select = light.weight.max(1e-6) / self.light_total;
+                            let weight = power_heuristic(bsdf_pdf, select * light_pdf);
+                            radiance += throughput * emission * weight;
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(hit) = geometry else {
                 radiance += throughput * self.sky(ray.dir);
                 break;
             };
@@ -455,46 +738,43 @@ impl Prepared {
             if n.length_squared() < 0.5 {
                 break;
             }
+            if first_hit {
+                // The denoiser's guides: the surface colour the camera sees
+                // (diffuse albedo, or F0 for metals) and the shading normal.
+                *aov = AovSample {
+                    albedo: material
+                        .albedo
+                        .lerp(material.f0, material.metallic)
+                        .clamp(Vec3::ZERO, Vec3::ONE),
+                    normal: n,
+                };
+                first_hit = false;
+            }
             let v = -ray.dir;
+            let bias = self.bias(p);
             radiance += throughput * material.emission;
-            radiance += throughput * self.direct(p, n, v, material, rng);
-            if depth + 1 >= self.bounces.max(1) {
+            radiance += throughput * self.direct(p, n, v, material, bias, sampler);
+            if depth + 1 >= bounces {
                 break;
             }
 
-            let nv = n.dot(v).max(1e-4);
-            let alpha = alpha_of(material.roughness);
-            let p_spec = material.metallic;
-            let f0 = Vec3::splat(0.04).lerp(material.albedo, material.metallic);
-            let choose_spec = p_spec > 0.0 && rng.f32() < p_spec;
-            let next = if choose_spec {
-                let h = sampling::sample_ggx_vndf(n, v, alpha, rng.f32(), rng.f32());
-                let l = (-v).reflect(h);
-                let nl = n.dot(l);
-                if nl <= 0.0 {
-                    break;
-                }
-                let vh = v.dot(h).max(1e-4);
-                let fresnel = sampling::schlick(f0, vh);
-                // The VNDF pdf turns the BRDF/pdf ratio into F * G2 / G1(v).
-                let g2 = sampling::smith_g2(nv, nl, alpha);
-                let g1 = sampling::smith_g1(nv, alpha).max(1e-4);
-                throughput *= fresnel * (g2 / (g1 * p_spec.max(1e-3)));
-                l
-            } else {
-                let l = sampling::cosine_hemisphere(n, rng.f32(), rng.f32());
-                // (1 - metallic) * albedo from the BRDF, over the 1 - metallic
-                // lobe probability: the cosine pdf cancels and only albedo stays.
-                throughput *= material.albedo;
-                l
+            // Fixed slots, in order: lobe choice, then two BSDF dimensions.
+            // Every branch takes exactly these three, so dimensions stay
+            // aligned across samples even as paths diverge.
+            let u_lobe = sampler.next();
+            let (u1, u2) = sampler.pair();
+            let Some((next, weight, pdf)) = material.sample(n, v, u_lobe, u1, u2) else {
+                break;
             };
+            bsdf_pdf = pdf;
+            throughput *= weight;
             if !throughput.is_finite() || throughput.max_element() > 1e4 {
                 break;
             }
-            ray = Ray { origin: p + ng * self.bias(p), dir: next };
+            ray = Ray { origin: p + ng * bias, dir: next };
             if depth >= 2 {
                 let q = throughput.max_element().clamp(0.05, 0.95);
-                if rng.f32() >= q {
+                if sampler.next() >= q {
                     break;
                 }
                 throughput /= q;
@@ -504,23 +784,35 @@ impl Prepared {
     }
 
     /// Next-event estimation: one light, chosen by power, sampled directly.
-    fn direct(&self, p: Vec3, n: Vec3, v: Vec3, material: &Material, rng: &mut Rng) -> Vec3 {
+    /// The contribution is weighted against the BSDF-sampling strategy that
+    /// can also hit the light (MIS); the sun is a delta and stays NEE-only.
+    fn direct<S: SampleSource>(
+        &self,
+        p: Vec3,
+        n: Vec3,
+        v: Vec3,
+        material: &Material,
+        bias: f32,
+        sampler: &mut S,
+    ) -> Vec3 {
         if self.lights.is_empty() || self.light_total <= 0.0 {
             return Vec3::ZERO;
         }
-        let pick = rng.f32() * self.light_total;
+        let pick = sampler.next() * self.light_total;
         let light = self
             .lights
             .iter()
             .find(|light| light.cdf >= pick)
             .unwrap_or_else(|| self.lights.last().unwrap());
-        let inv_pdf = self.light_total / light.weight.max(1e-6);
-        let nv = n.dot(v).max(1e-4);
-        let alpha = alpha_of(material.roughness);
-        let f0 = Vec3::splat(0.04).lerp(material.albedo, material.metallic);
+        let select = light.weight.max(1e-6) / self.light_total;
 
-        // Radiance arriving from the light and the geometric term, per kind.
-        let (wi, li, distance) = match &light.kind {
+        // The light sample's two numbers are drawn whatever the kind: a sun
+        // has no position to sample, but the dimension slots stay aligned.
+        let (u1, u2) = sampler.pair();
+
+        // Radiance arriving from the light, the geometric term and the
+        // solid-angle density of this sample, per kind.
+        let (wi, li, distance, light_pdf) = match &light.kind {
             PreparedLightKind::Point { radius } => {
                 // A sphere light: sample its disk as seen from p, so the
                 // highlight has a real size instead of a delta spike.
@@ -528,46 +820,37 @@ impl Prepared {
                 let center_distance = to_center.length().max(1e-4);
                 let axis = to_center / center_distance;
                 let (t, b) = sampling::onb(axis);
-                let disk = radius.min(center_distance * 0.5) * rng.f32().max(0.0).sqrt();
-                let phi = TAU * rng.f32();
+                let disk = radius.min(center_distance * 0.5) * u1.max(0.0).sqrt();
+                let phi = TAU * u2;
                 let sample = light.at + (t * phi.cos() + b * phi.sin()) * disk;
                 let to = sample - p;
                 let distance = to.length().max(1e-4);
                 let wi = to / distance;
-                let cos_light = (-wi).dot(axis).max(0.0);
-                // A Lambertian emitter of power P over a sphere of area
-                // 4 pi R^2: radiance P / (4 pi^2 R^2); times the disk area
-                // pi R^2 that is P / (4 pi).
-                let irradiance = light.power / (4.0 * PI) * (cos_light / (distance * distance));
-                (wi, light.color * irradiance, distance)
+                // The shared pdf: the radiance over it is what NEE integrates.
+                let Some((emission, pdf)) = self.light_emission(light, sample, p) else {
+                    return Vec3::ZERO;
+                };
+                (wi, emission / pdf, distance, pdf)
             }
-            PreparedLightKind::Area { edge_u, edge_v, normal } => {
-                let sample = light.at
-                    + *edge_u * (rng.f32() - 0.5)
-                    + *edge_v * (rng.f32() - 0.5);
+            PreparedLightKind::Area { edge_u, edge_v, .. } => {
+                let sample = light.at + *edge_u * (u1 - 0.5) + *edge_v * (u2 - 0.5);
                 let to = sample - p;
                 let distance = to.length().max(1e-4);
                 let wi = to / distance;
-                let cos_light = (-wi).dot(*normal);
-                if cos_light <= 0.0 {
+                let Some((emission, pdf)) = self.light_emission(light, sample, p) else {
                     return Vec3::ZERO;
-                }
-                // A Lambertian emitter: radiance P / (pi A); the 1/A of the
-                // area pdf cancels it, leaving P / pi.
-                let li = light.color
-                    * (light.power / PI)
-                    * (cos_light / (distance * distance));
-                (wi, li, distance)
+                };
+                (wi, emission / pdf, distance, pdf)
             }
-            PreparedLightKind::Sun => (light.dir, light.color * light.power, f32::INFINITY),
+            PreparedLightKind::Sun => (light.dir, light.color * light.power, f32::INFINITY, 0.0),
         };
         let cos_surface = n.dot(wi);
         if cos_surface <= 0.0 {
             return Vec3::ZERO;
         }
-        let origin = p + n * self.bias(p);
+        let origin = p + n * bias;
         let blocked = if distance.is_finite() {
-            self.bvh.occluded(origin, wi, distance - self.bias(p) * 2.0)
+            self.bvh.occluded(origin, wi, distance - bias * 2.0)
         } else {
             self.bvh.occluded(origin, wi, 1e30)
         };
@@ -575,53 +858,75 @@ impl Prepared {
             return Vec3::ZERO;
         }
 
-        // Diffuse plus microfacet specular at the light direction.
-        let mut brdf = Vec3::ZERO;
-        if material.metallic < 1.0 {
-            brdf += material.albedo * ((1.0 - material.metallic) / PI);
+        let mut contribution = material.eval(n, v, wi) * li * cos_surface / select;
+        if light_pdf > 0.0 {
+            // MIS against the BSDF strategy, which samples the same light at
+            // `wi` with the mixture density below.
+            let weight = power_heuristic(select * light_pdf, material.bsdf_pdf(n, v, wi));
+            contribution *= weight;
         }
-        let h = (v + wi).normalize_or_zero();
-        if h != Vec3::ZERO {
-            let nh = n.dot(h).max(1e-4);
-            let nl = cos_surface.max(1e-4);
-            let vh = v.dot(h).max(0.0);
-            let fresnel = sampling::schlick(f0, vh);
-            let d = sampling::ggx_d(nh, alpha);
-            let g = sampling::smith_g2(nv, nl, alpha);
-            brdf += fresnel * (d * g / (4.0 * nv * nl));
-        }
-        let contribution = brdf * li * cos_surface * inv_pdf;
         if self.clamp > 0.0 { clamp_radiance(contribution, self.clamp) } else { contribution }
     }
 
     fn render(&self) -> Image {
-        let rows: Vec<Vec<Vec3>> = (0..self.height)
-            .into_par_iter()
-            .map(|y| {
-                (0..self.width)
-                    .map(|x| self.pixel(x, y))
-                    .collect::<Vec<Vec3>>()
-            })
-            .collect();
-        let mut pixels = Vec::with_capacity(self.width * self.height);
-        for row in rows {
-            pixels.extend(row);
+        // Tiles of rows rather than one row per task: fewer rayon jobs, and
+        // a thread stays in one corner of the BVH long enough for its nodes
+        // to sit in cache. Every pixel is still computed independently, so
+        // the image does not depend on the tiling.
+        const TILE_ROWS: usize = 4;
+        let tile = self.width * TILE_ROWS.min(self.height);
+        let mut frame = vec![(Vec3::ZERO, AovSample::default()); self.width * self.height];
+        frame
+            .par_chunks_mut(tile)
+            .enumerate()
+            .for_each(|(index, chunk)| {
+                let first_row = index * TILE_ROWS;
+                for (i, slot) in chunk.iter_mut().enumerate() {
+                    *slot = self.pixel(i % self.width, first_row + i / self.width);
+                }
+            });
+        let mut pixels = Vec::with_capacity(frame.len());
+        let mut albedo = Vec::with_capacity(frame.len());
+        let mut normal = Vec::with_capacity(frame.len());
+        for (radiance, aov) in frame {
+            pixels.push(radiance);
+            if self.capture_aovs {
+                albedo.push(aov.albedo);
+                normal.push(aov.normal);
+            }
         }
-        Image { width: self.width, height: self.height, pixels }
+        Image {
+            width: self.width,
+            height: self.height,
+            pixels,
+            aovs: self.capture_aovs.then(|| DenoiseAovs { albedo, normal }),
+        }
     }
-
-    fn pixel(&self, x: usize, y: usize) -> Vec3 {
+    fn pixel(&self, x: usize, y: usize) -> (Vec3, AovSample) {
+        let spp = self.spp;
         let mut sum = Vec3::ZERO;
-        for sample in 0..self.spp.max(1) {
-            let seed = mix_seed(self.seed, x as u64, y as u64, sample as u64);
-            let mut rng = Rng::new(seed);
-            let (jx, jy) = sampling::stratified(sample, self.spp.max(1), &mut rng);
+        let mut albedo = Vec3::ZERO;
+        let mut normal = Vec3::ZERO;
+        for sample in 0..spp {
+            // Sobol points are scrambled in blocks of 64: each block is a full
+            // net of its own, so the sequence index stays below the crate's
+            // 2^16-sample limit and a long render keeps its stratification.
+            let block = (sample / sampling::QMC_BLOCK) as u64;
+            let local = (sample % sampling::QMC_BLOCK) as u32;
+            let scramble =
+                mix_seed(self.seed ^ 0x5EED_5EED, x as u64, y as u64, block) as u32;
+            let mut sampler = Sampler::new(scramble, local);
+            let (jx, jy) = sampler.pair();
             let px = ((x as f32 + jx) / self.width as f32) * 2.0 - 1.0;
             let py = 1.0 - ((y as f32 + jy) / self.height as f32) * 2.0;
             let ray = self.camera.ray(px, py);
-            sum += self.trace(ray, &mut rng);
+            let mut aov = AovSample::default();
+            sum += self.trace(ray, &mut sampler, &mut aov);
+            albedo += aov.albedo;
+            normal += aov.normal;
         }
-        sum / self.spp.max(1) as f32
+        let scale = 1.0 / spp as f32;
+        (sum * scale, AovSample { albedo: albedo * scale, normal: normal * scale })
     }
 }
 
@@ -638,8 +943,8 @@ fn mix_seed(seed: u64, x: u64, y: u64, sample: u64) -> u64 {
     h
 }
 
-/// Render `meshes` with `scene`'s camera, lights, world and settings.
-pub fn render_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Image {
+/// Everything a render needs, from a scene and its meshes.
+fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
     let width = scene.settings.width.max(1);
     let height = scene.settings.height.max(1);
     let aspect = width as f32 / height as f32;
@@ -677,15 +982,15 @@ pub fn render_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Image {
             let normal = |i: usize| {
                 mesh.geometry.normals.get(i).copied().unwrap_or(Vec3::ZERO)
             };
-            triangles.push(Triangle {
-                v: [
+            triangles.push(Triangle::new(
+                [
                     mesh.geometry.positions[a],
                     mesh.geometry.positions[b],
                     mesh.geometry.positions[c],
                 ],
-                n: [normal(a), normal(b), normal(c)],
-                material: slot,
-            });
+                [normal(a), normal(b), normal(c)],
+                slot,
+            ));
         }
     }
 
@@ -712,11 +1017,11 @@ pub fn render_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Image {
             Vec3::new(-extent, extent, z),
         ];
         for [a, b, c] in [[0, 1, 2], [0, 2, 3]] {
-            triangles.push(Triangle {
-                v: [corners[a], corners[b], corners[c]],
-                n: [Vec3::Z; 3],
-                material: slot,
-            });
+            triangles.push(Triangle::new(
+                [corners[a], corners[b], corners[c]],
+                [Vec3::Z; 3],
+                slot,
+            ));
         }
     }
 
@@ -747,6 +1052,17 @@ pub fn render_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Image {
         light.cdf = total;
     }
 
+    // A partial 64-sample block on top of full ones is worse than dropping it
+    // (96 spp measured 4.1 dB below 64), so round down and say so.
+    let requested_spp = scene.settings.spp.max(1);
+    let spp = sampling::guard_spp(requested_spp);
+    if spp != requested_spp {
+        eprintln!(
+            "warning: {requested_spp} spp is not a multiple of {} and QMC measures worse there; rendering {spp} spp",
+            sampling::QMC_BLOCK
+        );
+    }
+
     let prepared = Prepared {
         bvh: Bvh::new(triangles),
         materials,
@@ -759,13 +1075,19 @@ pub fn render_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Image {
         camera,
         width,
         height,
-        spp: scene.settings.spp.max(1),
+        spp,
         bounces: scene.settings.bounces.max(1),
         clamp: scene.settings.clamp,
         seed: scene.settings.seed,
         threads: scene.settings.threads,
+        capture_aovs: scene.settings.denoise,
     };
+    prepared
+}
 
+/// Render `meshes` with `scene`'s camera, lights, world and settings.
+pub fn render_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Image {
+    let prepared = prepare_scene(scene, meshes);
     match prepared.threads {
         0 => prepared.render(),
         n => rayon::ThreadPoolBuilder::new()
@@ -803,6 +1125,7 @@ fn prepare_camera(camera: &Camera, lo: Vec3, hi: Vec3, aspect: f32) -> PreparedC
 mod tests {
     use super::*;
     use crate::geom;
+    use crate::render::sampling::Rng;
 
     fn simple_scene() -> Scene {
         let mut scene = Scene::default();
@@ -869,6 +1192,35 @@ mod tests {
     }
 
     #[test]
+    fn renders_are_identical_across_thread_counts() {
+        // Every pixel owns its sampler, so the tiling must not change values.
+        let mut scene = simple_scene();
+        let sphere = geom::sphere_mesh_rings(0.5, 16, 12);
+        let mesh = [MeshSource { geometry: &sphere, surface: Surface::default() }];
+        scene.settings.threads = 1;
+        let one = render_scene(&scene, &mesh);
+        scene.settings.threads = 2;
+        let two = render_scene(&scene, &mesh);
+        assert_eq!(one.pixels, two.pixels);
+    }
+
+    #[test]
+    fn a_partial_qmc_block_is_dropped() {
+        // 96 spp is 64 + half a block, which measures worse than 64; the
+        // guard renders exactly the 64-spp image (and warns).
+        let mut scene = simple_scene();
+        scene.settings.width = 16;
+        scene.settings.height = 12;
+        let sphere = geom::sphere_mesh_rings(0.5, 12, 8);
+        let mesh = [MeshSource { geometry: &sphere, surface: Surface::default() }];
+        scene.settings.spp = 64;
+        let whole = render_scene(&scene, &mesh);
+        scene.settings.spp = 96;
+        let partial = render_scene(&scene, &mesh);
+        assert_eq!(whole.pixels, partial.pixels);
+    }
+
+    #[test]
     fn an_empty_scene_renders_the_sky() {
         let mut scene = Scene::default();
         scene.settings.width = 8;
@@ -912,5 +1264,710 @@ mod tests {
         let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
         let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
         assert_eq!((width, height), (7, 5));
+    }
+
+    // ---------------------------------------------------------- measurement
+
+    /// The pre-QMC sampler: one iid PCG32 stream per (pixel, sample), with
+    /// the stratified pixel jitter. Only the measurement test below uses it.
+    impl Prepared {
+        fn pixel_pcg(&self, x: usize, y: usize) -> Vec3 {
+            let spp = self.spp;
+            let cells = (spp as f64).sqrt().ceil().max(1.0) as usize;
+            let mut sum = Vec3::ZERO;
+            for sample in 0..spp {
+                let mut rng = Rng::new(mix_seed(self.seed, x as u64, y as u64, sample as u64));
+                let (jx, jy) = sampling::stratified_cells(sample, cells, &mut rng);
+                let px = ((x as f32 + jx) / self.width as f32) * 2.0 - 1.0;
+                let py = 1.0 - ((y as f32 + jy) / self.height as f32) * 2.0;
+                let ray = self.camera.ray(px, py);
+                let mut aov = AovSample::default();
+                sum += self.trace(ray, &mut rng, &mut aov);
+            }
+            sum / spp as f32
+        }
+
+        fn render_pcg(&self) -> Image {
+            let mut pixels = Vec::with_capacity(self.width * self.height);
+            for y in 0..self.height {
+                for x in 0..self.width {
+                    pixels.push(self.pixel_pcg(x, y));
+                }
+            }
+            Image { width: self.width, height: self.height, pixels, aovs: None }
+        }
+    }
+
+    /// A scene with both a soft area light and a sun: the research folder's
+    /// hard case for a sampler.
+    fn measurement_scene() -> Scene {
+        let mut scene = simple_scene();
+        scene.settings.width = 128;
+        scene.settings.height = 96;
+        scene.settings.spp = 64;
+        scene.settings.seed = 1;
+        scene.settings.bounces = 4;
+        scene.world.sun_strength = 2.0;
+        scene
+    }
+
+    /// The displayed image as floats in `[0, 1]`: exposure, tone curve, sRGB.
+    fn displayed(image: &Image, exposure: f32, tonemap: Tonemap) -> Vec<Vec3> {
+        let gain = 2f32.powf(exposure);
+        image
+            .pixels
+            .iter()
+            .map(|&pixel| {
+                let c = pixel * gain;
+                let c = match tonemap {
+                    Tonemap::Aces => Vec3::new(aces(c.x), aces(c.y), aces(c.z)),
+                    Tonemap::None => c,
+                };
+                Vec3::from_array(sampling::linear_to_srgb(c))
+            })
+            .collect()
+    }
+
+    fn psnr(a: &[Vec3], b: &[Vec3]) -> f32 {
+        let mse = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (*x - *y).length_squared() as f64)
+            .sum::<f64>()
+            / (a.len() * 3) as f64;
+        10.0 * (1.0 / mse).log10() as f32
+    }
+
+    fn luma(c: Vec3) -> f32 {
+        0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+    }
+
+    /// RMS luma residual over pixels where the reference is flat (3x3 luma
+    /// std below 0.02): the grain left in smooth regions.
+    fn flat_rms(test: &[Vec3], reference: &[Vec3], width: usize, height: usize) -> f32 {
+        flat_rms_masked(test, reference, width, height, None)
+    }
+
+    /// `flat_rms`, optionally restricted to a pixel mask (e.g. the metal balls).
+    fn flat_rms_masked(
+        test: &[Vec3],
+        reference: &[Vec3],
+        width: usize,
+        height: usize,
+        mask: Option<&[bool]>,
+    ) -> f32 {
+        let mut sum = 0.0f64;
+        let mut count = 0usize;
+        for y in 1..height - 1 {
+            for x in 1..width - 1 {
+                let i = y * width + x;
+                if mask.is_some_and(|mask| !mask[i]) {
+                    continue;
+                }
+                let mut mean = 0.0f32;
+                let mut values = [0.0f32; 9];
+                for (k, (dx, dy)) in [
+                    (-1, -1), (0, -1), (1, -1), (-1, 0), (0, 0), (1, 0), (-1, 1), (0, 1), (1, 1),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let i = (y as isize + dy) as usize * width + (x as isize + dx) as usize;
+                    values[k] = luma(reference[i]);
+                    mean += values[k] / 9.0;
+                }
+                let std = (values.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / 9.0).sqrt();
+                if std < 0.02 {
+                    let d = luma(test[i]) - luma(reference[i]);
+                    sum += (d * d) as f64;
+                    count += 1;
+                }
+            }
+        }
+        if count == 0 { 0.0 } else { (sum / count as f64).sqrt() as f32 }
+    }
+
+    /// Before/after the QMC sampler, against a high-spp reference.
+    ///
+    /// Run in release (a debug reference would take minutes):
+    /// `cargo test --release --lib qmc_measurement -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement: renders a 1024-spp reference; run in release with --ignored --nocapture"]
+    fn qmc_measurement() {
+        let scene = measurement_scene();
+        let sphere = geom::sphere_mesh_rings(0.5, 32, 24);
+        let plane = geom::box_mesh(6.0, 6.0, 0.05, Some(-0.05));
+        let meshes = [
+            MeshSource {
+                geometry: &sphere,
+                surface: Surface { color: [0.9, 0.2, 0.2], roughness: 0.4, ..Surface::default() },
+            },
+            MeshSource {
+                geometry: &plane,
+                surface: Surface { color: [0.7, 0.7, 0.72], roughness: 0.8, ..Surface::default() },
+            },
+        ];
+        let (width, height) = (scene.settings.width, scene.settings.height);
+
+        // Reference: the same renderer at 1024 spp with another seed.
+        let mut reference_scene = scene.clone();
+        reference_scene.settings.spp = 1024;
+        reference_scene.settings.seed = 999;
+        let reference = render_scene(&reference_scene, &meshes);
+        let reference = displayed(&reference, 0.0, Tonemap::Aces);
+
+        // Both samplers at 64 spp on one thread, so the timings compare.
+        let mut single = scene.clone();
+        single.settings.threads = 1;
+        let prepared = prepare_scene(&single, &meshes);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+
+        let started = std::time::Instant::now();
+        let qmc = pool.install(|| prepared.render());
+        let qmc_time = started.elapsed();
+
+        let started = std::time::Instant::now();
+        let pcg = prepared.render_pcg();
+        let pcg_time = started.elapsed();
+
+        let qmc = displayed(&qmc, 0.0, Tonemap::Aces);
+        let pcg = displayed(&pcg, 0.0, Tonemap::Aces);
+        let (qmc_psnr, pcg_psnr) = (psnr(&qmc, &reference), psnr(&pcg, &reference));
+        println!("QMC 64 spp: {qmc_psnr:.2} dB, flat RMS {:.4}, {qmc_time:?}", flat_rms(&qmc, &reference, width, height));
+        println!("PCG 64 spp: {pcg_psnr:.2} dB, flat RMS {:.4}, {pcg_time:?}", flat_rms(&pcg, &reference, width, height));
+        assert!(
+            qmc_psnr > pcg_psnr,
+            "QMC {qmc_psnr:.2} dB should beat the iid sampler's {pcg_psnr:.2} dB"
+        );
+    }
+
+    /// Denoise on/off, against the same high-spp reference, with the CPU and
+    /// CUDA timings.
+    ///
+    /// `cargo test --release --lib denoise_measurement -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement: renders a 1024-spp reference and denoises; run in release with --ignored --nocapture"]
+    fn denoise_measurement() {
+        let mut scene = measurement_scene();
+        scene.settings.denoise = true;
+        let sphere = geom::sphere_mesh_rings(0.5, 32, 24);
+        let plane = geom::box_mesh(6.0, 6.0, 0.05, Some(-0.05));
+        let meshes = [
+            MeshSource {
+                geometry: &sphere,
+                surface: Surface { color: [0.9, 0.2, 0.2], roughness: 0.4, ..Surface::default() },
+            },
+            MeshSource {
+                geometry: &plane,
+                surface: Surface { color: [0.7, 0.7, 0.72], roughness: 0.8, ..Surface::default() },
+            },
+        ];
+        let (width, height) = (scene.settings.width, scene.settings.height);
+
+        let mut reference_scene = scene.clone();
+        reference_scene.settings.spp = 1024;
+        reference_scene.settings.seed = 999;
+        reference_scene.settings.denoise = false;
+        let reference = displayed(&render_scene(&reference_scene, &meshes), 0.0, Tonemap::Aces);
+
+        let raw = render_scene(&scene, &meshes);
+        assert!(raw.aovs.is_some(), "the guides were captured");
+        let raw_display = displayed(&raw, 0.0, Tonemap::Aces);
+        println!(
+            "raw 64 spp: {:.2} dB, flat RMS {:.4}",
+            psnr(&raw_display, &reference),
+            flat_rms(&raw_display, &reference, width, height)
+        );
+
+        for (kind, label) in
+            [(denoise::DenoiseDevice::Cpu, "CPU"), (denoise::DenoiseDevice::Cuda, "CUDA")]
+        {
+            let mut image = raw.clone();
+            let started = std::time::Instant::now();
+            match denoise::denoise_on(&mut image, oidn::Quality::High, kind) {
+                Ok(()) => {
+                    let elapsed = started.elapsed();
+                    let denoised = displayed(&image, 0.0, Tonemap::Aces);
+                    println!(
+                        "denoised {label}: {:.2} dB, flat RMS {:.4}, {elapsed:?} (cold)",
+                        psnr(&denoised, &reference),
+                        flat_rms(&denoised, &reference, width, height)
+                    );
+                }
+                Err(error) => println!("denoised {label}: unavailable ({error})"),
+            }
+        }
+
+        // Timing at the default frame size (720x1280), on the 64-spp image
+        // nearest-neighbour enlarged - the filter's cost depends on pixels,
+        // not on where they came from. The first call per device pays the
+        // driver context and filter setup, so the second is the one quoted.
+        let (big_w, big_h) = (720, 1280);
+        let scale = |pixels: &[Vec3], w: usize, h: usize| -> Vec<Vec3> {
+            let mut out = Vec::with_capacity(big_w * big_h);
+            for y in 0..big_h {
+                for x in 0..big_w {
+                    out.push(pixels[(y * h / big_h) * w + (x * w / big_w)]);
+                }
+            }
+            out
+        };
+        let big = Image {
+            width: big_w,
+            height: big_h,
+            pixels: scale(&raw.pixels, width, height),
+            aovs: raw.aovs.as_ref().map(|aovs| DenoiseAovs {
+                albedo: scale(&aovs.albedo, width, height),
+                normal: scale(&aovs.normal, width, height),
+            }),
+        };
+        for (kind, label) in
+            [(denoise::DenoiseDevice::Cpu, "CPU"), (denoise::DenoiseDevice::Cuda, "CUDA")]
+        {
+            let mut image = big.clone();
+            if denoise::denoise_on(&mut image, oidn::Quality::High, kind).is_err() {
+                println!("{label} timing: unavailable");
+                continue;
+            }
+            let started = std::time::Instant::now();
+            denoise::denoise_on(&mut image, oidn::Quality::High, kind).expect("warm denoise");
+            println!("{label} at 720x1280 (warm): {:?}", started.elapsed());
+        }
+    }
+
+    // ------------------------------------------------- sampling / MIS proof
+
+    /// A point under one area light: both MIS strategies together must
+    /// estimate the brute-force direct-lighting integral, and each alone
+    /// only its share of it. Catches a missing weight, a double count or a
+    /// pdf that does not match the sampler.
+    #[test]
+    fn mis_strategies_agree_with_a_brute_force_direct_light() {
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.lights.push(Light {
+            kind: LightKind::Area,
+            at: Vec3::new(0.0, 0.0, 2.0),
+            dir: Vec3::new(0.0, 0.0, -1.0),
+            power: 100.0,
+            size: (1.0, 1.0),
+            ..Light::default()
+        });
+        let prepared = prepare_scene(&scene, &[]);
+        let p = Vec3::ZERO;
+        let n = Vec3::Z;
+        let light = &prepared.lights[0];
+        let (edge_u, edge_v, normal) = match &light.kind {
+            PreparedLightKind::Area { edge_u, edge_v, normal } => (*edge_u, *edge_v, *normal),
+            _ => unreachable!(),
+        };
+        let area = edge_u.cross(edge_v).length();
+        let emission = light.color * (light.power / (PI * area));
+
+        for (label, surface, v) in [
+            (
+                "rough dielectric",
+                Surface { color: [0.6, 0.5, 0.4], roughness: 0.35, ..Surface::default() },
+                Vec3::Z,
+            ),
+            (
+                "smooth metal",
+                Surface {
+                    color: [0.9, 0.8, 0.5],
+                    metallic: 1.0,
+                    roughness: 0.1,
+                    ..Surface::default()
+                },
+                Vec3::Z,
+            ),
+            (
+                "grazing dielectric",
+                Surface { color: [0.7, 0.7, 0.7], roughness: 0.25, ..Surface::default() },
+                Vec3::new(0.9, 0.0, 0.436).normalize(),
+            ),
+            (
+                "rough metal",
+                Surface {
+                    color: [0.6, 0.6, 0.6],
+                    metallic: 1.0,
+                    roughness: 0.5,
+                    ..Surface::default()
+                },
+                Vec3::new(0.5, 0.5, 0.707).normalize(),
+            ),
+        ] {
+            let material = Material::prepare(&surface);
+            // Brute force: quadrature over the rectangle, Le cos_l / d^2 dA,
+            // split by each strategy's MIS weight at the same direction.
+            let steps = 160;
+            let (mut truth, mut truth_nee, mut truth_bsdf) = (0.0f64, 0.0f64, 0.0f64);
+            for i in 0..steps {
+                for j in 0..steps {
+                    let x = light.at
+                        + edge_u * ((i as f32 + 0.5) / steps as f32 - 0.5)
+                        + edge_v * ((j as f32 + 0.5) / steps as f32 - 0.5);
+                    let to = x - p;
+                    let d2 = to.length_squared();
+                    let wi = to / d2.sqrt();
+                    let cos_s = n.dot(wi).max(0.0);
+                    let cos_l = (-wi).dot(normal).max(0.0);
+                    let f = luma(material.eval(n, v, wi) * emission * cos_s * cos_l / d2)
+                        as f64
+                        * (area / (steps * steps) as f32) as f64;
+                    truth += f;
+                    let p_light = d2 / (area * cos_l);
+                    let p_bsdf = material.bsdf_pdf(n, v, wi);
+                    truth_nee += f * power_heuristic(p_light, p_bsdf) as f64;
+                    truth_bsdf += f * power_heuristic(p_bsdf, p_light) as f64;
+                }
+            }
+
+            let mut rng = Rng::new(17);
+            let count = 100_000;
+            let (mut nee, mut nee2, mut bsdf, mut bsdf2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for _ in 0..count {
+                // The light strategy, as direct() runs it.
+                let a = luma(prepared.direct(p, n, v, &material, 1e-4, &mut rng)) as f64;
+                nee += a;
+                nee2 += a * a;
+                // The BSDF strategy: sample the mixture, then hit the light.
+                let u_lobe = rng.f32();
+                let (u1, u2) = rng.pair();
+                let mut b = 0.0f64;
+                if let Some((l, weight, pdf)) = material.sample(n, v, u_lobe, u1, u2) {
+                    if n.dot(l) > 0.0 {
+                        if let Some(hit) = prepared.intersect_lights(p + n * 1e-4, l, 1e-4) {
+                            if let Some((radiance, light_pdf)) =
+                                prepared.light_emission(light, hit.point, p)
+                            {
+                                let w = power_heuristic(
+                                    pdf,
+                                    light.weight / prepared.light_total * light_pdf,
+                                );
+                                b = luma(weight * radiance * w) as f64;
+                            }
+                        }
+                    }
+                }
+                bsdf += b;
+                bsdf2 += b * b;
+            }
+            let count = count as f64;
+            let (nee_mean, bsdf_mean) = (nee / count, bsdf / count);
+            let se =
+                |sum: f64, sum2: f64| ((sum2 / count - (sum / count).powi(2)) / count).sqrt();
+            let (nee_se, bsdf_se) = (se(nee, nee2), se(bsdf, bsdf2));
+            println!(
+                "{label}: NEE {nee_mean:.5} (quad {truth_nee:.5}), BSDF {bsdf_mean:.5} \
+                 (quad {truth_bsdf:.5}), sum {:.5} (quad {truth:.5})",
+                nee_mean + bsdf_mean
+            );
+            assert!(
+                (nee_mean - truth_nee).abs() < 4.0 * nee_se,
+                "{label}: NEE {nee_mean:.5} vs {truth_nee:.5}"
+            );
+            assert!(
+                (bsdf_mean - truth_bsdf).abs() < 4.0 * bsdf_se,
+                "{label}: BSDF {bsdf_mean:.5} vs {truth_bsdf:.5}"
+            );
+            let sigma = (nee_se * nee_se + bsdf_se * bsdf_se).sqrt();
+            assert!(
+                (nee_mean + bsdf_mean - truth).abs() < 4.0 * sigma,
+                "{label}: MIS total {:.5} vs {truth:.5}",
+                nee_mean + bsdf_mean
+            );
+        }
+    }
+
+    #[test]
+    fn power_heuristic_weights_sum_to_one() {
+        for (a, b) in [(0.5f32, 1.0f32), (3.0, 4.0), (1e-3, 2.0), (2.0, 1e-3), (1.0, 0.0)] {
+            let (wa, wb) = (power_heuristic(a, b), power_heuristic(b, a));
+            assert!((wa + wb - 1.0).abs() < 1e-6, "{a} {b}: {wa} + {wb}");
+            assert!((0.0..=1.0).contains(&wa), "{a} {b}: {wa}");
+        }
+        // The denser strategy wins, and only one can win.
+        assert!(power_heuristic(4.0, 1.0) > 0.9);
+        assert!(power_heuristic(4.0, 1.0) > power_heuristic(2.0, 1.0));
+        // Neither strategy has density: no weight (nothing is ever added).
+        assert_eq!(power_heuristic(0.0, 0.0), 0.0);
+    }
+
+    /// The mixture density the BSDF strategy samples from is a pdf up to the
+    /// specular lobe's below-horizon rejection: its hemisphere integral is
+    /// `p_spec * P(accept) + (1 - p_spec)`. A wrong lobe probability or a
+    /// missing lobe term would move it.
+    #[test]
+    fn the_bsdf_mixture_pdf_matches_its_lobes() {
+        let n = Vec3::Z;
+        let v = Vec3::Z;
+        for surface in [
+            Surface { color: [0.6, 0.5, 0.4], roughness: 0.35, ..Surface::default() },
+            Surface { color: [0.9, 0.7, 0.3], metallic: 1.0, roughness: 0.3, ..Surface::default() },
+            Surface { color: [0.8, 0.8, 0.8], roughness: 0.8, ..Surface::default() },
+            Surface { color: [0.9, 0.9, 0.9], metallic: 0.5, roughness: 0.15, ..Surface::default() },
+        ] {
+            let material = Material::prepare(&surface);
+            let mut rng = Rng::new(3);
+            let count = 200_000;
+            let (mut sum, mut sum2) = (0.0f64, 0.0f64);
+            for _ in 0..count {
+                let l = sampling::uniform_hemisphere(n, rng.f32(), rng.f32());
+                let value = (2.0 * PI as f64) * material.bsdf_pdf(n, v, l) as f64;
+                sum += value;
+                sum2 += value * value;
+            }
+            let integral = sum / count as f64;
+            let se = ((sum2 / count as f64 - integral * integral) / count as f64).sqrt();
+            // The specular lobe's acceptance fraction, from the sampler.
+            let p_spec = material.spec_probability(n.dot(v));
+            let accepted = (0..count)
+                .filter(|_| material.sample(n, v, 0.0, rng.f32(), rng.f32()).is_some())
+                .count() as f64
+                / count as f64;
+            let expected = p_spec as f64 * accepted + (1.0 - p_spec as f64);
+            assert!(
+                (integral - expected).abs() < 5.0 * se + 1e-3,
+                "integral {integral} (se {se}) vs {expected} for {surface:?}"
+            );
+        }
+    }
+
+    // Renders examples/materials.pipe at a reduced size and dumps raw linear
+    // frames, so a later run can compare before/after at matched spp and seed:
+    //
+    //   $env:BOBE_PHASE="old"
+    //   cargo test --release --lib sampling_probe -- --ignored --nocapture
+    //   cargo test --release --lib sampling_compare -- --ignored --nocapture
+    //
+    // The dumps live in target/sampling-proof/ and are never committed.
+
+    const PROBE_SIZE: (usize, usize) = (360, 640);
+    const PROBE_SPP: usize = 64;
+    const PROBE_REF_SPP: usize = 1024;
+
+    fn probe_dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("sampling-proof")
+    }
+
+    fn eval_pipe(name: &str) -> crate::eval::EvalOutput {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join(name);
+        let source = std::fs::read_to_string(&path).unwrap();
+        let tokens = crate::lexer::tokenize(&source).unwrap();
+        let program = crate::parser::parse_program(&tokens).unwrap();
+        crate::eval::eval(&program).unwrap()
+    }
+
+    fn probe_surface(material: &crate::eval::Material) -> Surface {
+        Surface {
+            color: material.color,
+            metallic: material.metallic,
+            roughness: material.roughness,
+            emission: material.emissive,
+            emission_strength: material.emission,
+        }
+    }
+
+    fn dump_raw(path: &std::path::Path, image: &Image) {
+        let mut bytes = Vec::with_capacity(8 + 12 * image.pixels.len());
+        bytes.extend_from_slice(&(image.width as u32).to_le_bytes());
+        bytes.extend_from_slice(&(image.height as u32).to_le_bytes());
+        for pixel in &image.pixels {
+            for channel in [pixel.x, pixel.y, pixel.z] {
+                bytes.extend_from_slice(&channel.to_le_bytes());
+            }
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn load_raw(path: &std::path::Path) -> (usize, usize, Vec<Vec3>) {
+        let bytes = std::fs::read(path).unwrap();
+        let width = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        let height = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let mut pixels = Vec::with_capacity(width * height);
+        for i in 0..width * height {
+            let at = 8 + i * 12;
+            let channel = |k: usize| {
+                f32::from_le_bytes(bytes[at + 4 * k..at + 4 * k + 4].try_into().unwrap())
+            };
+            pixels.push(Vec3::new(channel(0), channel(1), channel(2)));
+        }
+        (width, height, pixels)
+    }
+
+    /// PSNR on linear radiance with `peak` = the reference's brightest channel.
+    fn linear_psnr(a: &[Vec3], b: &[Vec3]) -> f32 {
+        let peak = b.iter().map(|p| p.max_element()).fold(0.0f32, f32::max).max(1e-6);
+        let mse = a.iter().zip(b).map(|(x, y)| (*x - *y).length_squared() as f64).sum::<f64>()
+            / (a.len() * 3) as f64;
+        10.0 * ((peak as f64 * peak as f64) / mse).log10() as f32
+    }
+
+    fn mean_luma(pixels: &[Vec3]) -> f32 {
+        let sum: f64 = pixels.iter().map(|p| luma(*p) as f64).sum();
+        (sum / pixels.len().max(1) as f64) as f32
+    }
+
+    /// The metal balls of materials.pipe: their centres and the mesh radius.
+    const METAL_BALLS: [(f32, f32, f32); 5] = [
+        (-1.05, 0.95, 0.6),  // gold
+        (0.0, 0.95, 0.6),    // steel
+        (1.05, 0.95, 0.6),   // copper
+        (-1.05, 0.95, 1.55), // chrome
+        (-1.05, 0.95, 2.5),  // brushed steel
+    ];
+
+    /// Which pixels' camera rays hit one of the metal balls (a sphere test).
+    fn metal_mask(scene: &Scene, width: usize, height: usize) -> Vec<bool> {
+        let camera = prepare_camera(&scene.camera, Vec3::splat(-1.0), Vec3::ONE, width as f32 / height as f32);
+        let mut mask = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                let px = ((x as f32 + 0.5) / width as f32) * 2.0 - 1.0;
+                let py = 1.0 - ((y as f32 + 0.5) / height as f32) * 2.0;
+                let ray = camera.ray(px, py);
+                let hit = METAL_BALLS.iter().any(|&(cx, cy, cz)| {
+                    let center = Vec3::new(cx, cy, cz);
+                    let t = (center - ray.origin).dot(ray.dir);
+                    t > 0.0 && (ray.origin + ray.dir * t - center).length_squared() <= 0.32 * 0.32
+                });
+                mask.push(hit);
+            }
+        }
+        mask
+    }
+
+    #[test]
+    #[ignore = "measurement: renders materials.pipe at 64 and 1024 spp; run in release with --ignored --nocapture"]
+    fn sampling_probe() {
+        // BOBE_PHASE names the dumps, BOBE_REF_SPP overrides the reference spp
+        // (0 skips it) and BOBE_CLAMP overrides the radiance clamp.
+        let phase = std::env::var("BOBE_PHASE").unwrap_or_else(|_| "old".to_string());
+        let output = eval_pipe("materials.pipe");
+        let mut scene = output.scene.clone();
+        scene.settings.width = PROBE_SIZE.0;
+        scene.settings.height = PROBE_SIZE.1;
+        scene.settings.seed = 1;
+        if let Ok(clamp) = std::env::var("BOBE_CLAMP") {
+            scene.settings.clamp = clamp.parse().unwrap();
+        }
+        let meshes: Vec<MeshSource> = output
+            .parts
+            .iter()
+            .map(|part| MeshSource {
+                geometry: &part.geometry,
+                surface: probe_surface(&part.material),
+            })
+            .collect();
+        std::fs::create_dir_all(probe_dir()).unwrap();
+
+        // Two seeds at the probe spp: their difference estimates the noise
+        // without any reference.
+        for (seed, suffix) in [(1u64, ""), (2, "b")] {
+            scene.settings.spp = PROBE_SPP;
+            scene.settings.seed = seed;
+            let started = std::time::Instant::now();
+            let image = render_scene(&scene, &meshes);
+            println!("{phase}{suffix} {PROBE_SPP} spp: {:?}", started.elapsed());
+            dump_raw(&probe_dir().join(format!("{phase}_64{suffix}.raw")), &image);
+        }
+
+        let ref_spp: usize = std::env::var("BOBE_REF_SPP")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(PROBE_REF_SPP);
+        if ref_spp > 0 {
+            scene.settings.spp = ref_spp;
+            scene.settings.seed = 999;
+            let started = std::time::Instant::now();
+            let reference = render_scene(&scene, &meshes);
+            println!("{phase} {ref_spp} spp reference: {:?}", started.elapsed());
+            dump_raw(&probe_dir().join(format!("{phase}_ref.raw")), &reference);
+        }
+    }
+
+    #[test]
+    #[ignore = "measurement: compares the raw dumps sampling_probe wrote; run in release"]
+    fn sampling_compare() {
+        let output = eval_pipe("materials.pipe");
+        // Every phase with dumps in the proof folder, in name order.
+        let mut phases: Vec<String> = std::fs::read_dir(probe_dir())
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| {
+                        let name = entry.ok()?.file_name().into_string().ok()?;
+                        name.strip_suffix("_64.raw").map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        phases.sort();
+        let mut refs = Vec::new();
+        for phase in &phases {
+            let path = probe_dir().join(format!("{phase}_ref.raw"));
+            if path.exists() {
+                refs.push((phase, load_raw(&path)));
+            }
+        }
+        let mask = metal_mask(&output.scene, PROBE_SIZE.0, PROBE_SIZE.1);
+        // Reference-free noise: the RMS of the half-difference of two seeds.
+        for phase in &phases {
+            let a = probe_dir().join(format!("{phase}_64.raw"));
+            let b = probe_dir().join(format!("{phase}_64b.raw"));
+            if !(a.exists() && b.exists()) {
+                continue;
+            }
+            let (_, _, pa) = load_raw(&a);
+            let (_, _, pb) = load_raw(&b);
+            let (mut metal, mut metal_n, mut other, mut other_n) = (0.0f64, 0usize, 0.0f64, 0usize);
+            for (i, (x, y)) in pa.iter().zip(&pb).enumerate() {
+                let d = ((luma(*x) - luma(*y)) as f64).powi(2) / 2.0;
+                if mask[i] {
+                    metal += d;
+                    metal_n += 1;
+                } else {
+                    other += d;
+                    other_n += 1;
+                }
+            }
+            println!(
+                "{phase} noise (2 seeds): metal RMS {:.4}, other RMS {:.4}",
+                (metal / metal_n.max(1) as f64).sqrt(),
+                (other / other_n.max(1) as f64).sqrt()
+            );
+        }
+        for phase in &phases {
+            let path = probe_dir().join(format!("{phase}_64.raw"));
+            if !path.exists() {
+                continue;
+            }
+            let (width, height, pixels) = load_raw(&path);
+            let preview = Image { width, height, pixels: pixels.clone(), aovs: None };
+            preview
+                .save_png(probe_dir().join(format!("{phase}.png")), 0.0, Tonemap::Aces)
+                .unwrap();
+            let displayed = |image: &[Vec3]| -> Vec<Vec3> {
+                image
+                    .iter()
+                    .map(|&p| {
+                        let c = Vec3::new(aces(p.x), aces(p.y), aces(p.z));
+                        Vec3::from_array(sampling::linear_to_srgb(c))
+                    })
+                    .collect()
+            };
+            for (ref_phase, (rw, rh, reference)) in &refs {
+                assert_eq!((*rw, *rh), (width, height));
+                println!(
+                    "{phase}_64 vs {ref_phase}_ref: linear PSNR {:.2} dB, mean luma {:.5} vs {:.5} (delta {:+.5}), flat RMS {:.4}, metal RMS {:.4}",
+                    linear_psnr(&pixels, reference),
+                    mean_luma(&pixels),
+                    mean_luma(reference),
+                    mean_luma(&pixels) - mean_luma(reference),
+                    flat_rms_masked(&displayed(&pixels), &displayed(reference), width, height, None),
+                    flat_rms_masked(&displayed(&pixels), &displayed(reference), width, height, Some(&mask)),
+                );
+            }
+        }
     }
 }

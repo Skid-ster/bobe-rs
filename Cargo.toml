@@ -11,9 +11,18 @@ path = "src/lib.rs"
 name = "bobers"
 path = "src/main.rs"
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
 [dependencies]
 glam = "0.34.3"
 manifold-rust = "0.19.10"
+# oidn 2.5.1 as published on crates.io is missing oidn_hashes/, so its
+# `bundled` feature cannot build from the package; the same release from git
+# has them. The OIDN archive itself is still SHA-256 pinned by the crate.
+oidn = { git = "https://github.com/Twinklebear/oidn-rs", tag = "2.5.1", default-features = false, features = ["bundled"] }
 png = "0.18.1"
 rayon = "1.12.0"
 serde_json = "1.0.157"
+sobol_burley = "0.5.0"

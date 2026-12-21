@@ -197,7 +197,7 @@ mod tests {
     use glam::Vec3;
 
     fn frame(colour: Vec3, width: usize, height: usize) -> Image {
-        Image { width, height, pixels: vec![colour; width * height] }
+        Image { width, height, pixels: vec![colour; width * height], aovs: None }
     }
 
     #[test]

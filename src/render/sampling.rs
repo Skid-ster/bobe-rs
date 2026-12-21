@@ -16,11 +16,11 @@ pub struct Rng {
 
 impl Rng {
     pub fn new(seed: u64) -> Self {
-        let mut rng = Rng { state: 0, inc: (0xda3e_39cb_94b9_5bdb << 1) | 1 };
-        rng.next_u32();
-        rng.state = rng.state.wrapping_add(seed);
-        rng.next_u32();
-        rng
+        // The same state two warm-up steps reach, folded into one:
+        // state = (inc + seed) * MULT + inc, with inc kept odd.
+        const MULT: u64 = 6364136223846793005;
+        const INC: u64 = (0xda3e_39cb_94b9_5bdb << 1) | 1;
+        Rng { state: INC.wrapping_add(seed).wrapping_mul(MULT).wrapping_add(INC), inc: INC }
     }
 
     pub fn next_u32(&mut self) -> u32 {
@@ -46,12 +46,109 @@ impl Rng {
 /// out instead of clumping.
 pub fn stratified(index: usize, spp: usize, rng: &mut Rng) -> (f32, f32) {
     let cells = (spp as f64).sqrt().ceil().max(1.0) as usize;
+    stratified_cells(index, cells, rng)
+}
+
+/// `stratified` with the grid size already known, so a pixel rendering many
+/// samples computes the square root once.
+pub fn stratified_cells(index: usize, cells: usize, rng: &mut Rng) -> (f32, f32) {
+    let cells = cells.max(1);
     let slot = index % (cells * cells);
     let (x, y) = (slot % cells, slot / cells);
     (
         (x as f32 + rng.f32()) / cells as f32,
         (y as f32 + rng.f32()) / cells as f32,
     )
+}
+
+/// Sobol samples are consumed in blocks of this many: each block is a fresh
+/// Owen scramble of a full 64-point net. It is also the sequence's per-index
+/// stride that keeps every index below the crate's 2^16-sample limit.
+pub const QMC_BLOCK: usize = 64;
+
+/// The sample count to actually render: whole 64-sample blocks above one
+/// block. A partial block on top of full ones measured *worse* than dropping
+/// it (96 spp: 27.09 dB vs 64 spp: 31.20 dB), so `--spp 96` renders 64 with a
+/// warning. Counts up to one block are kept as given (`--preview`'s 8 spp).
+pub fn guard_spp(spp: usize) -> usize {
+    let spp = spp.max(1);
+    if spp > QMC_BLOCK && spp % QMC_BLOCK != 0 { spp / QMC_BLOCK * QMC_BLOCK } else { spp }
+}
+
+/// Owen-scrambled Sobol, one dimension slot per decision.
+///
+/// Every call takes the next dimension whether the branch uses the value or
+/// not, so a decision always lands on the same dimension no matter how the
+/// path branches: the samples stay a net instead of drifting apart.
+#[derive(Clone, Debug)]
+pub struct Sampler {
+    /// The per-pixel block's Owen scramble seed.
+    scramble: u32,
+    /// The sample's index inside its block, below `QMC_BLOCK`.
+    index: u32,
+    /// The next dimension to hand out.
+    dim: u32,
+    /// Four dimensions from `sample_4d` (identical values to four `sample`
+    /// calls, computed with SIMD), served one at a time.
+    cache: [f32; 4],
+    cache_dim: u32,
+}
+
+impl Sampler {
+    pub fn new(scramble: u32, index: u32) -> Self {
+        Self { scramble, index, dim: 0, cache: [0.0; 4], cache_dim: u32::MAX }
+    }
+
+    /// One number in `[0, 1)`, from the next dimension slot.
+    pub fn next(&mut self) -> f32 {
+        let dim = self.dim;
+        self.dim += 1;
+        // The sequence has 256 dimensions. Past them, cycle through four with
+        // a shifted seed (the crate's documented padding trick); only paths
+        // with tens of bounces ever get there.
+        if dim >= 256 {
+            return sobol_burley::sample(self.index, dim % 4, self.scramble.wrapping_add(dim / 4));
+        }
+        if dim < self.cache_dim || dim >= self.cache_dim + 4 {
+            self.cache_dim = dim & !3;
+            self.cache = sobol_burley::sample_4d(self.index, self.cache_dim / 4, self.scramble);
+        }
+        self.cache[(dim - self.cache_dim) as usize]
+    }
+
+    /// The next two dimension slots, as a pair.
+    pub fn pair(&mut self) -> (f32, f32) {
+        (self.next(), self.next())
+    }
+
+    /// How many dimension slots have been consumed (for tests).
+    pub fn dim(&self) -> u32 {
+        self.dim
+    }
+}
+
+/// Where a path's random numbers come from: the QMC [`Sampler`] in a render,
+/// or the plain [`Rng`] in the measurement test that compares the two.
+pub trait SampleSource {
+    /// One number in `[0, 1)`.
+    fn next(&mut self) -> f32;
+
+    /// Two numbers in `[0, 1)`.
+    fn pair(&mut self) -> (f32, f32) {
+        (self.next(), self.next())
+    }
+}
+
+impl SampleSource for Rng {
+    fn next(&mut self) -> f32 {
+        self.f32()
+    }
+}
+
+impl SampleSource for Sampler {
+    fn next(&mut self) -> f32 {
+        Sampler::next(self)
+    }
 }
 
 /// Two unit vectors perpendicular to `n` (Duff et al.), so `n` itself can be
@@ -129,6 +226,20 @@ pub fn ggx_d(n_dot_h: f32, alpha: f32) -> f32 {
     let c = n_dot_h.max(0.0);
     let d = c * c * (a2 - 1.0) + 1.0;
     a2 / (PI * d * d)
+}
+
+/// The solid-angle density of a direction `l` produced by
+/// [`sample_ggx_vndf`] around `n` from `v`, with `h` the half vector
+/// `normalize(v + l)`: the visible-normal density `D(h) G1(v) (v.h) / (n.v)`
+/// over the reflection Jacobian `4 (v.h)`.
+pub fn ggx_vndf_pdf(n: Vec3, v: Vec3, h: Vec3, l: Vec3, alpha: f32) -> f32 {
+    let nv = n.dot(v);
+    let nl = n.dot(l);
+    let vh = v.dot(h);
+    if nv <= 0.0 || nl <= 0.0 || vh <= 0.0 {
+        return 0.0;
+    }
+    ggx_d(n.dot(h), alpha) * smith_g1(nv, alpha) / (4.0 * nv)
 }
 
 /// Smith masking-shadowing for one direction (Schlick-GGX with the height
@@ -250,6 +361,32 @@ mod tests {
     }
 
     #[test]
+    fn spp_guard_keeps_whole_blocks() {
+        // One block or less: kept as asked (previews and quick tests).
+        for spp in [1, 6, 8, 16, 32, 63, 64] {
+            assert_eq!(guard_spp(spp), spp, "{spp}");
+        }
+        // A partial block on top of full ones is dropped.
+        for (asked, kept) in [(65, 64), (80, 64), (96, 64), (100, 64), (127, 64), (128, 128), (129, 128), (192, 192)] {
+            assert_eq!(guard_spp(asked), kept, "{asked}");
+        }
+    }
+
+    #[test]
+    fn sampler_matches_the_raw_sobol_sequence() {
+        // The 4d cache must hand out exactly what per-dimension calls give.
+        let mut sampler = Sampler::new(1234, 17);
+        for dim in 0..12u32 {
+            let expected = sobol_burley::sample(17, dim, 1234);
+            assert_eq!(sampler.next(), expected, "dim {dim}");
+        }
+        assert_eq!(sampler.dim(), 12);
+        // A different scramble decorrelates the pixels.
+        let mut other = Sampler::new(1235, 17);
+        assert_ne!(other.next(), Sampler::new(1234, 17).next());
+    }
+
+    #[test]
     fn ggx_half_vectors_point_above_the_surface() {
         let n = Vec3::Z;
         let mut rng = Rng::new(5);
@@ -287,6 +424,46 @@ mod tests {
         }
         let mean = sum / count as f32;
         assert!(mean.z > 0.5, "half vectors lean toward the normal: {mean:?}");
+    }
+
+    #[test]
+    fn vndf_pdf_matches_the_sampler() {
+        // Over the hemisphere, the integral of the VNDF direction pdf equals
+        // the fraction of samples whose reflection stays above the surface:
+        // estimate the integral by uniform quadrature and that fraction by
+        // counting, and the two must agree.
+        let n = Vec3::Z;
+        let mut rng = Rng::new(21);
+        for (v, alpha) in [
+            (Vec3::Z, 0.3f32),
+            (Vec3::new(0.6, 0.0, 0.8).normalize(), 0.2),
+            (Vec3::new(0.9, 0.1, 0.3).normalize(), 0.5),
+        ] {
+            let count = 200_000;
+            let mut sum = 0.0f64;
+            let mut sum2 = 0.0f64;
+            for _ in 0..count {
+                let l = uniform_hemisphere(n, rng.f32(), rng.f32());
+                let h = (v + l).normalize_or_zero();
+                let value = (2.0 * PI as f64) * ggx_vndf_pdf(n, v, h, l, alpha) as f64;
+                sum += value;
+                sum2 += value * value;
+            }
+            let integral = sum / count as f64;
+            let se = ((sum2 / count as f64 - integral * integral) / count as f64).sqrt();
+            let accepted = (0..count)
+                .filter(|_| {
+                    let h = sample_ggx_vndf(n, v, alpha, rng.f32(), rng.f32());
+                    let l = (-v).reflect(h);
+                    l.z > 0.0
+                })
+                .count() as f64
+                / count as f64;
+            assert!(
+                (integral - accepted).abs() < 5.0 * se + 1e-3,
+                "{v:?} alpha {alpha}: integral {integral} vs accepted {accepted} (se {se})"
+            );
+        }
     }
 
     #[test]

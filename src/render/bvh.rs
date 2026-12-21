@@ -4,31 +4,50 @@
 //! explicit stack. Rays are two-sided: a hit on a back face is still a hit,
 //! flagged so shading can flip the normal.
 
-use glam::Vec3;
+use glam::{Vec3, Vec3A};
 
 /// One triangle with interpolated vertex normals and the material it shades
-/// with (an index into the renderer's material table).
+/// with (an index into the renderer's material table). The vectors are `Vec3A`
+/// (SSE-backed): every operation stays per-lane, so the results are the same
+/// floats as with `Vec3`, just computed four lanes at a time.
 #[derive(Clone, Copy, Debug)]
 pub struct Triangle {
-    pub v: [Vec3; 3],
-    pub n: [Vec3; 3],
+    pub v: [Vec3A; 3],
+    pub n: [Vec3A; 3],
     pub material: u32,
+    /// The edges out of `v[0]`, kept so a ray test does not recompute them.
+    edge1: Vec3A,
+    edge2: Vec3A,
+    /// The unnormalised face normal `edge1 x edge2`.
+    face: Vec3A,
+    /// The same normal, normalized once at build time.
+    face_n: Vec3A,
 }
 
 impl Triangle {
+    pub fn new(v: [Vec3; 3], n: [Vec3; 3], material: u32) -> Self {
+        let v = v.map(Vec3A::from);
+        let n = n.map(Vec3A::from);
+        let edge1 = v[1] - v[0];
+        let edge2 = v[2] - v[0];
+        let face = edge1.cross(edge2);
+        Self { v, n, material, edge1, edge2, face, face_n: face.normalize_or_zero() }
+    }
+
     pub fn centroid(&self) -> Vec3 {
-        (self.v[0] + self.v[1] + self.v[2]) / 3.0
+        Vec3::from((self.v[0] + self.v[1] + self.v[2]) / 3.0)
     }
 
     pub fn bounds(&self) -> (Vec3, Vec3) {
         (
-            self.v[0].min(self.v[1]).min(self.v[2]),
-            self.v[0].max(self.v[1]).max(self.v[2]),
+            Vec3::from(self.v[0].min(self.v[1]).min(self.v[2])),
+            Vec3::from(self.v[0].max(self.v[1]).max(self.v[2])),
         )
     }
 
     /// Möller-Trumbore, two-sided. Returns (t, u, v, front) with u/v the
     /// barycentric weights of `v[1]`/`v[2]`.
+    #[inline]
     pub fn intersect(
         &self,
         origin: Vec3,
@@ -36,10 +55,19 @@ impl Triangle {
         t_min: f32,
         t_max: f32,
     ) -> Option<(f32, f32, f32, bool)> {
-        let edge1 = self.v[1] - self.v[0];
-        let edge2 = self.v[2] - self.v[0];
-        let pvec = dir.cross(edge2);
-        let det = edge1.dot(pvec);
+        self.intersect_a(Vec3A::from(origin), Vec3A::from(dir), t_min, t_max)
+    }
+
+    #[inline]
+    fn intersect_a(
+        &self,
+        origin: Vec3A,
+        dir: Vec3A,
+        t_min: f32,
+        t_max: f32,
+    ) -> Option<(f32, f32, f32, bool)> {
+        let pvec = dir.cross(self.edge2);
+        let det = self.edge1.dot(pvec);
         if det.abs() < 1e-12 {
             return None;
         }
@@ -49,12 +77,12 @@ impl Triangle {
         if !(0.0..=1.0).contains(&u) {
             return None;
         }
-        let qvec = tvec.cross(edge1);
+        let qvec = tvec.cross(self.edge1);
         let v = dir.dot(qvec) * inv_det;
         if v < 0.0 || u + v > 1.0 {
             return None;
         }
-        let t = edge2.dot(qvec) * inv_det;
+        let t = self.edge2.dot(qvec) * inv_det;
         if t < t_min || t > t_max {
             return None;
         }
@@ -82,24 +110,23 @@ impl Hit {
             n = -n;
         }
         if n.length_squared() < 1e-12 {
-            n = (triangle.v[1] - triangle.v[0]).cross(triangle.v[2] - triangle.v[0]);
+            n = triangle.face;
         }
-        let n = n.normalize_or_zero();
+        let n = Vec3::from(n.normalize_or_zero());
         if n.dot(dir) > 0.0 { -n } else { n }
     }
 
     /// The geometric normal, oriented against the ray.
     pub fn geometric_normal(&self, triangle: &Triangle) -> Vec3 {
-        let ng = (triangle.v[1] - triangle.v[0]).cross(triangle.v[2] - triangle.v[0]);
-        let ng = ng.normalize_or_zero();
+        let ng = Vec3::from(triangle.face_n);
         if self.front { ng } else { -ng }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Node {
-    min: Vec3,
-    max: Vec3,
+    min: Vec3A,
+    max: Vec3A,
     /// Internal: the two children. Leaf: `left` is the first slot in `order`.
     left: u32,
     right: u32,
@@ -145,91 +172,150 @@ impl Bvh {
     }
 
     /// The nearest hit along the ray in `(t_min, t_max)`, if any.
+    #[inline]
     pub fn intersect(&self, origin: Vec3, dir: Vec3, t_max: f32) -> Option<Hit> {
         if self.nodes.is_empty() {
             return None;
         }
+        let origin = Vec3A::from(origin);
+        let dir = Vec3A::from(dir);
         let inv = dir.recip();
         let mut best: Option<Hit> = None;
         let mut closest = t_max;
-        let mut stack = [0u32; 64];
-        let mut depth = 0;
-        stack[depth] = 0;
-        depth += 1;
+        let mut stack = [StackEntry { node: 0, t: 0.0 }; STACK];
+        let mut depth = 1;
+        match slab(&self.nodes[0], origin, inv, closest) {
+            Some(t) => stack[0] = StackEntry { node: 0, t },
+            None => return None,
+        }
         while depth > 0 {
             depth -= 1;
-            let node = &self.nodes[stack[depth] as usize];
-            if !slab(node, origin, inv, closest) {
+            let entry = stack[depth];
+            if entry.t > closest {
                 continue;
             }
+            let node = &self.nodes[entry.node as usize];
             if node.count > 0 {
                 let start = node.left as usize;
                 for &slot in &self.order[start..start + node.count as usize] {
                     let triangle = &self.triangles[slot as usize];
-                    if let Some((t, u, v, front)) = triangle.intersect(origin, dir, 1e-4, closest)
+                    if let Some((t, u, v, front)) = triangle.intersect_a(origin, dir, 1e-4, closest)
                     {
                         closest = t;
                         best = Some(Hit { t, triangle: slot, u, v, front });
                     }
                 }
             } else {
-                if depth + 2 > stack.len() {
-                    continue;
+                // Test both children once, then descend into the nearer
+                // child first so a hit tightens `closest` before the other
+                // box is visited.
+                let left = slab(&self.nodes[node.left as usize], origin, inv, closest);
+                let right = slab(&self.nodes[node.right as usize], origin, inv, closest);
+                match (left, right) {
+                    (Some(tl), Some(tr)) => {
+                        if tl <= tr {
+                            stack[depth] = StackEntry { node: node.right, t: tr };
+                            stack[depth + 1] = StackEntry { node: node.left, t: tl };
+                        } else {
+                            stack[depth] = StackEntry { node: node.left, t: tl };
+                            stack[depth + 1] = StackEntry { node: node.right, t: tr };
+                        }
+                        depth += 2;
+                    }
+                    (Some(tl), None) => {
+                        stack[depth] = StackEntry { node: node.left, t: tl };
+                        depth += 1;
+                    }
+                    (None, Some(tr)) => {
+                        stack[depth] = StackEntry { node: node.right, t: tr };
+                        depth += 1;
+                    }
+                    (None, None) => {}
                 }
-                stack[depth] = node.left;
-                stack[depth + 1] = node.right;
-                depth += 2;
             }
         }
         best
     }
 
     /// Whether anything blocks the ray before `t_max` (shadow rays).
+    #[inline]
     pub fn occluded(&self, origin: Vec3, dir: Vec3, t_max: f32) -> bool {
         if self.nodes.is_empty() {
             return false;
         }
+        let origin = Vec3A::from(origin);
+        let dir = Vec3A::from(dir);
         let inv = dir.recip();
-        let mut stack = [0u32; 64];
-        let mut depth = 0;
-        stack[depth] = 0;
-        depth += 1;
+        let mut stack = [StackEntry { node: 0, t: 0.0 }; STACK];
+        let mut depth = 1;
+        match slab(&self.nodes[0], origin, inv, t_max) {
+            Some(t) => stack[0] = StackEntry { node: 0, t },
+            None => return false,
+        }
         while depth > 0 {
             depth -= 1;
-            let node = &self.nodes[stack[depth] as usize];
-            if !slab(node, origin, inv, t_max) {
-                continue;
-            }
+            let entry = stack[depth];
+            let node = &self.nodes[entry.node as usize];
             if node.count > 0 {
                 let start = node.left as usize;
                 for &slot in &self.order[start..start + node.count as usize] {
                     if self.triangles[slot as usize]
-                        .intersect(origin, dir, 1e-4, t_max)
+                        .intersect_a(origin, dir, 1e-4, t_max)
                         .is_some()
                     {
                         return true;
                     }
                 }
             } else {
-                if depth + 2 > stack.len() {
-                    continue;
+                let left = slab(&self.nodes[node.left as usize], origin, inv, t_max);
+                let right = slab(&self.nodes[node.right as usize], origin, inv, t_max);
+                match (left, right) {
+                    (Some(tl), Some(tr)) => {
+                        if tl <= tr {
+                            stack[depth] = StackEntry { node: node.right, t: tr };
+                            stack[depth + 1] = StackEntry { node: node.left, t: tl };
+                        } else {
+                            stack[depth] = StackEntry { node: node.left, t: tl };
+                            stack[depth + 1] = StackEntry { node: node.right, t: tr };
+                        }
+                        depth += 2;
+                    }
+                    (Some(tl), None) => {
+                        stack[depth] = StackEntry { node: node.left, t: tl };
+                        depth += 1;
+                    }
+                    (None, Some(tr)) => {
+                        stack[depth] = StackEntry { node: node.right, t: tr };
+                        depth += 1;
+                    }
+                    (None, None) => {}
                 }
-                stack[depth] = node.left;
-                stack[depth + 1] = node.right;
-                depth += 2;
             }
         }
         false
     }
 }
 
-/// Ray/box slab test, returning whether the box is hit in `(0, t_max)`.
-fn slab(node: &Node, origin: Vec3, inv: Vec3, t_max: f32) -> bool {
+/// One traversal stack entry: the node and the near distance its slab test
+/// gave when it was pushed, so popping never repeats the test.
+#[derive(Clone, Copy)]
+struct StackEntry {
+    node: u32,
+    t: f32,
+}
+
+/// The deepest the traversal stack can get: two entries per tree level.
+const STACK: usize = 2 * MAX_DEPTH + 4;
+
+/// Ray/box slab test, returning the near distance when the box is hit in
+/// `(0, t_max)`.
+#[inline]
+fn slab(node: &Node, origin: Vec3A, inv: Vec3A, t_max: f32) -> Option<f32> {
     let t0 = (node.min - origin) * inv;
     let t1 = (node.max - origin) * inv;
     let near = t0.min(t1).max_element().max(0.0);
     let far = t0.max(t1).min_element().min(t_max);
-    near <= far
+    if near <= far { Some(near) } else { None }
 }
 
 fn build_node(
@@ -250,7 +336,13 @@ fn build_node(
         max = max.max(hi);
     }
     let index = nodes.len() as u32;
-    nodes.push(Node { min, max, left: start as u32, right: 0, count: count as u32 });
+    nodes.push(Node {
+        min: Vec3A::from(min),
+        max: Vec3A::from(max),
+        left: start as u32,
+        right: 0,
+        count: count as u32,
+    });
     if count <= MAX_LEAF || depth >= MAX_DEPTH {
         return index;
     }
@@ -358,8 +450,8 @@ mod tests {
         let c = Vec3::new(1.0, 1.0, 0.0);
         let d = Vec3::new(-1.0, 1.0, 0.0);
         vec![
-            Triangle { v: [a, b, c], n: [Vec3::Z; 3], material: 0 },
-            Triangle { v: [a, c, d], n: [Vec3::Z; 3], material: 1 },
+            Triangle::new([a, b, c], [Vec3::Z; 3], 0),
+            Triangle::new([a, c, d], [Vec3::Z; 3], 1),
         ]
     }
 
@@ -385,7 +477,7 @@ mod tests {
     fn nearest_triangle_wins() {
         let mut triangles = quad();
         let mut far = triangles[0];
-        far.v = far.v.map(|v| v - Vec3::Z * 5.0);
+        far.v = far.v.map(|v| v - Vec3A::from(Vec3::Z * 5.0));
         triangles.push(far);
         let bvh = Bvh::new(triangles);
         let hit = bvh.intersect(Vec3::new(0.0, 0.0, 2.0), -Vec3::Z, f32::INFINITY).unwrap();
@@ -420,7 +512,7 @@ mod tests {
         for _ in 0..200 {
             let mut vertex = || Vec3::new(next(&mut state) * 4.0 - 2.0, next(&mut state) * 4.0 - 2.0, next(&mut state) * 4.0 - 2.0);
             let v = [vertex(), vertex(), vertex()];
-            triangles.push(Triangle { v, n: [Vec3::Z; 3], material: 0 });
+            triangles.push(Triangle::new(v, [Vec3::Z; 3], 0));
         }
         let bvh = Bvh::new(triangles.clone());
         for _ in 0..500 {

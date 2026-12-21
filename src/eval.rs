@@ -1309,14 +1309,17 @@ impl Evaluator {
                 if let Some(ground) = args.flag(99, "ground") {
                     settings.ground = ground;
                 }
+                if let Some(denoise) = args.flag(99, "denoise") {
+                    settings.denoise = denoise;
+                }
                 if let Some(tonemap) = args.word(99, "tonemap") {
                     settings.tonemap = match tonemap.to_ascii_lowercase().as_str() {
                         "none" | "linear" => render::Tonemap::None,
                         _ => render::Tonemap::Aces,
                     };
                 }
-                // denoise=, view=, transparent=, studio=, bloom=, lens= and
-                // round= are accepted but not implemented.
+                // view=, transparent=, studio=, bloom=, lens= and round= are
+                // accepted but not implemented.
                 Ok(Value::None)
             }
             "add" | "union"

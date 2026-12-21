@@ -1,0 +1,5 @@
+# Denoise wiring check: render(denoise=true) in the script, no CLI flag.
+box(1, 1, 1, z0=0) | mat(color=(0.8, 0.3, 0.2), roughness=0.3)
+light("area", at=(-2, -2, 3), look=(0, 0, 1), power=300, size=2)
+camera((2.5, -2.5, 2), (0, 0, 0.5), fov=40)
+render(size=(64, 48), spp=16, denoise=true)

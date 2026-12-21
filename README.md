@@ -157,7 +157,7 @@ scene       light("point"|"area"|"sun", at=, look=|dir=, color=, power=, size=, 
                   sun_color=, sky=, ground=)
             ground(color=, roughness=, metallic=)
             render(size=(w,h), spp=64, bounces=4, clamp=10, exposure=, seed=,
-                   tonemap=aces|none, ground=true, threads=, frames=, fps=)
+                   tonemap=aces|none, ground=true, threads=, frames=, fps=, denoise=false)
 
 time        t  frame  frames  fps      live during render(frames=N); a still is frame 0 of 1 at 30 fps
 
@@ -211,6 +211,7 @@ cargo run -- eval examples\character.pipe --render proof\character_render.png
 cargo run -- eval examples\materials.pipe --render proof\materials_render.png
 cargo run -- eval examples\character.pipe --render preview.png --preview
 cargo run -- eval examples\character.pipe --render proof\character_render.png --size 720x1280 --spp 64
+cargo run -- eval examples\character.pipe --render proof\character_denoised.png --size 720x1280 --spp 64 --denoise
 cargo run -- eval examples\r6_anim.pipe
 cargo run -- eval examples\r6_anim.pipe --out proof\r6_wave_walk_idle.json
 cargo run -- eval examples\r6_anim.pipe --render proof\r6_anim_bob\frame.png
@@ -230,10 +231,12 @@ statement that produces a mesh, so helper assignments count too - keep knobs as 
 build the final shapes in few statements.
 
 `--render out.png` path traces the scene the script described (camera, lights, world, render
-settings) and writes a PNG; `--preview` shrinks it to 400 px on the long side at 8 samples, and
-`--size WxH` / `--spp N` override the script's settings. With `render(frames=N)` (or
-`--frames N`) the script is evaluated once per frame with `t`/`frame` live, and `--render`
-writes numbered PNGs (`out_0000.png`, ...) or, for a `.gif` / `.y4m` path, one animated file.
+settings) and writes a PNG; `--preview` shrinks it to 400 px on the long side at 8 samples,
+`--size WxH` / `--spp N` override the script's settings, and `--denoise` (or
+`render(denoise=true)`) filters the linear frame with OIDN before the tone curve. With
+`render(frames=N)` (or `--frames N`) the script is evaluated once per frame with
+`t`/`frame` live, and `--render` writes numbered PNGs (`out_0000.png`, ...) or, for a
+`.gif` / `.y4m` path, one animated file.
 A script without a `camera(...)` is
 framed automatically around its parts, and one without lights gets a default sun, so every
 scene renders something.
@@ -567,12 +570,110 @@ The built-in CPU path tracer rendered two scenes at 720x1280 with 64 samples per
 (16 threads on an i5-13400): `examples/character.pipe` in 13.3 s and `examples/materials.pipe`
 in 21.4 s.
 
+### Path tracer performance
+
+The path tracer was optimized without changing the image: the same seed still produces
+the same sample sequence, and only the BVH's tie-breaking between exactly equal hits can
+differ. Measured back-to-back on this machine (i5-13400, 16 threads, release build,
+720x1280 at 64 spp):
+
+| Scene | Before | After | Speedup |
+|---|---|---|---|
+| `examples/character.pipe` | 15.2 s | 11.1 s | 1.37x |
+| `examples/materials.pipe` | 24.7 s | 16.9 s | 1.46x |
+| `character.pipe --preview` (225x400, 8 spp) | 0.21 s | 0.16 s | 1.31x |
+
+Each render is one frame, so seconds per frame equals the render time. Against the
+pre-change renders: 99.99 dB (character), 97.11 dB (materials) and bit-identical for the
+preview.
+
+What changed: thin LTO with one codegen unit; the BVH's nodes, triangles and test vectors
+in SSE-backed `Vec3A` (the same floats, four lanes at a time); triangle edges and the face
+normal precomputed at build time; children slab-tested once and visited front-to-back so a
+hit tightens the tests that follow; four-row tiles in the parallel loop for load balance;
+and per-material and per-pixel constants (GGX alpha, `f0`, diffuse scale, the
+stratification grid) hoisted out of the sample loop.
+
+### Sampler and denoiser
+
+Two further changes cut the grain itself:
+
+- **Owen-scrambled Sobol sampling** (`sobol_burley` 0.5.0): each pixel gets its own scramble
+  seed and every path decision takes a fixed dimension slot (pixel jitter, light pick, light
+  position, lobe choice, BSDF direction, Russian roulette), whether the branch uses the value
+  or not, so the samples stay a net as paths diverge. Samples are consumed in 64-sample
+  blocks, which also keeps the index below the sequence's 2^16 limit. Counts above one block
+  are rounded down to whole blocks with a warning: a partial block on top of full ones
+  measured *worse* (96 spp: 27.09 dB vs 64 spp: 31.20 dB).
+- **OIDN denoising** (`--denoise`, `render(denoise=true)`): the first hit's albedo and
+  world-space shading normal are averaged per pixel as guides, and Intel's `RT` filter runs
+  on the linear HDR frame before the tone curve. It uses the CUDA device when one is present
+  and the CPU otherwise.
+
+Measured with the two ignored measurement tests
+(`cargo test --release --lib -- --ignored --nocapture`), on a 128x96 sphere-on-plane scene
+with an area light and a sun, 64 spp, seed 1, against a 1024-spp reference (seed 999),
+PSNR on the ACES + sRGB image:
+
+| 64 spp | PSNR | flat-region RMS | time (1 thread) |
+|---|---|---|---|
+| iid PCG32 (before) | 20.19 dB | 0.1022 | 213 ms |
+| Owen-scrambled Sobol | 35.29 dB | 0.0171 | 270 ms |
+| Sobol + OIDN (high) | 42.39 dB | 0.0060 | +64 ms CPU |
+
+The sampler costs about 27% more time on this small scene (the research measured 41-44% on
+an even smaller one) and buys 15 dB; the denoiser then adds 7 dB more. Denoise time at the
+default 720x1280 frame, warm: **394 ms on the CPU** and **131 ms on the RTX 5060 Ti's CUDA
+device**. Renders stay deterministic per seed and identical across thread counts (QMC);
+OIDN makes no determinism guarantee, so denoising is a separate step and `denoise` stays
+out of the determinism test.
+
+### Lobes and MIS
+
+Two more sampling changes, from the research folder's roadmap:
+
+- **Fresnel lobe selection with one-sample lobe MIS** (`Material::spec_probability`,
+  `Material::sample`): the diffuse/specular choice at a bounce is weighted by the lobes'
+  energies (Fresnel at `n.v` against the metalness-weighted albedo) instead of `metallic`
+  alone, so a dielectric also samples its specular lobe, and the sample is weighted by the
+  full BSDF over the mixture density
+  (`f * cos / (p_spec * pdf_spec + (1 - p_spec) * pdf_diffuse)`). This removes the old
+  `max(1e-3)` lobe-probability bias and the missing indirect dielectric reflection.
+- **MIS between light sampling and BSDF sampling for the analytic lights**: a BSDF-sampled
+  ray now intersects the area rectangles and point-light disks analytically (the lights are
+  not in the BVH) and both strategies are weighted with the power heuristic from the same
+  solid-angle pdfs - one function (`Prepared::light_emission`) computes the light pdf for
+  NEE and for the hit, so the two weights always sum to one. The sun stays a delta and
+  NEE-only. The QMC dimension layout is unchanged (no new slots).
+
+Measured on `examples/materials.pipe` at 360x640 with the two probe tests
+(`sampling_probe` dumps raw linear frames, `sampling_compare` scores them), 64 spp seed 1
+against a 1024-spp reference seed 999. With `clamp=0`, where neither estimator is
+truncated, the noise is the RMS of two seeds' half-difference and the mean is the 1024-spp one:
+
+| clamp off | metal RMS | rest RMS | mean at 1024 spp |
+|---|---|---|---|
+| NEE only, no MIS (before) | 1.836 | 0.253 | 0.62211 |
+| MIS (after) | 0.157 | 0.051 | 0.62086 |
+
+The metal noise drops **12x** and the rest **5x**, and the converged mean is preserved to
+0.2%: the MIS pair is unbiased, not a different image. At the default clamp (10) the mean
+moves +4.8% (0.5690 -> 0.5965) because the clamp used to truncate the now-correct specular
+highlights - the same clamp hides most of the old estimator's spikes, which is why the old
+64-spp frame looks smooth. The chrome/metal flat-region RMS at the default clamp is
+0.0146 (before) vs 0.0199 (after) on the ACES-tonemapped image: the clamped old frame is
+smoother but biased, the new one is saltier because it now shows the lights reflected in
+the metals. The property is pinned by unit tests instead:
+`mis_strategies_agree_with_a_brute_force_direct_light` (both strategies against a
+quadrature of the direct light, for four material/view pairs) and
+`power_heuristic_weights_sum_to_one`.
+
 `proof/character_render.png`: an explorer stands on a grassy hill - blue shirt, navy trousers,
 black boots with a soft sheen, a skin-toned head with a brown hair cap, two black eyes and a
 small mouth. The warm key light from the left models the shirt and face, the cool fill lifts the
 right arm, and the character casts a soft shadow to the right across the green hill. The grain is
-visible at 100% (no denoiser), and the blue backdrop beyond the hill is the floor lit only by the
-sky, the noisiest part of the frame.
+visible at 100% (that proof render is not denoised), and the blue backdrop beyond the hill is the
+floor lit only by the sky, the noisiest part of the frame.
 
 `proof/materials_render.png`: twelve spheres on a grey gallery wall, one per material - rubber,
 concrete, an emissive "glow" ball, brushed steel, wood, marble, chrome, red plastic, ceramic,
@@ -605,7 +706,8 @@ bobe-rs/
   src/anim.rs         R6/R15 rigs, easing, pose keys, KeyframeSequence JSON
   src/render/mod.rs   path tracer: scene, camera, lights, shading, PNG output
   src/render/bvh.rs   bounding volume hierarchy over the scene triangles
-  src/render/sampling.rs  RNG, stratification, hemisphere/GGX sampling, colour
+  src/render/sampling.rs  Sobol sampler, RNG, hemisphere/GGX sampling, colour
+  src/render/denoise.rs   OIDN denoising with the albedo/normal guides
   src/main.rs         CLI (eval, spec)
   examples/base.pipe     mug + saucer sample
   examples/boolean.pipe  mug with a unioned handle + drilled block
@@ -626,9 +728,12 @@ bobe-rs/
 ```
 
 Dependencies: `glam` for vector math, `serde_json` for the GLB JSON, `manifold-rust`
-0.19.10 for boolean geometry, and `rayon` + `png` for the renderer (all MIT/Apache-2.0).
-`manifold-rust` is a pure-Rust port of Manifold 3.5.4 (Apache-2.0): no C++ toolchain, cmake or
-submodule clone, so the Windows build stays native. The project itself is MIT licensed.
+0.19.10 for boolean geometry, `rayon` + `png` for the renderer, `sobol_burley` for the QMC
+sampler, and `oidn` for `--denoise` (Intel Open Image Denoise is Apache-2.0; the crate is
+MIT and pinned to its 2.5.1 git tag because the crates.io package is missing files its
+`bundled` feature needs). `manifold-rust` is a pure-Rust port of Manifold 3.5.4
+(Apache-2.0): no C++ toolchain, cmake or submodule clone, so the Windows build stays native.
+The project itself is MIT licensed.
 
 ## Known limits (honest)
 
@@ -639,15 +744,16 @@ submodule clone, so the Windows build stays native. The project itself is MIT li
   side's is dropped (a cut's new inner surface is not given the cutter's material).
 - `mat` presets map onto colour/metallic/roughness/emission: transmission, ior, clearcoat,
   sheen and textures are parsed and dropped (glass is just white and smooth).
-- The path tracer is a subset of Bob's renderer. It has no textures or HDRI, no denoiser, no
+- The path tracer is a subset of Bob's renderer. It has no textures or HDRI, no
   glass/transmission/refraction, no depth of field (`aperture=`/`focus=` are ignored), no bloom,
   lens effects or transparent RGBA output, and no spot lights (a spot is a point light). Direct
   light comes from next-event estimation without MIS, so very smooth metals show small bright
   highlights; emissive materials are visible but do not light the scene (no emitter sampling);
   the sky is a three-band gradient, not Bob's physical sky model (`physical=` is accepted and
-  ignored); `view=`, `studio=` and `denoise=` are accepted and ignored. Point lights
+  ignored); `view=` and `studio=` are accepted and ignored. Point lights
   are sampled as spheres of their `radius=`, area lights as rectangles. ACES and none are the
-  tone curves: agx/filmic/standard fall back to ACES. Renders are deterministic per seed.
+  tone curves: agx/filmic/standard fall back to ACES. Renders are deterministic per seed
+  (denoising is a separate OIDN step, outside that guarantee).
 - Boolean normals ride through the kernel as interpolated vertex properties. Flat and curved
   shading survive, but a heavily cut curved surface can show slightly smeared normals; only
   normals that interpolate to zero are rebuilt from the adjacent faces.
@@ -702,7 +808,7 @@ submodule clone, so the Windows build stays native. The project itself is MIT li
 3. **Materials**: full PBR options (transmission, ior, clearcoat, sheen, textures),
    per-part material warnings on `add`, and sRGB tuple/hex parity everywhere.
 4. **More modelling**: sweep, loft, sheet, gear, thread, text3d, and `extrude2d` holes.
-5. **Renderer depth**: MIS and emissive-mesh light sampling, textures and HDRI, a denoiser,
+5. **Renderer depth**: MIS and emissive-mesh light sampling, textures and HDRI,
    depth of field, glass, bloom and lens effects, and Bob's physical sky.
 6. **Animation, deeper**: R15 joint data from real avatar descriptions, IK, physics,
    `CurveAnimation`, face tracks, an MCP server so agents can drive Studio directly, and
