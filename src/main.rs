@@ -98,7 +98,8 @@ animation   rig("r6") rig("r15")     a blocky character rig; joints(r) lists the
                     with dir=In|Out|InOut, or easing="QuadInOut"
 
 scene       light("point"|"area"|"sun", at=, look=|dir=, color=, power=, size=, radius=)
-            sun(dir, strength=3, color=, angle=)   camera(at, look, fov=40)
+            sun(dir, strength=3, color=, angle=)   camera(at, look, fov=40,
+                  aperture=, focus=)
             world(top=, horizon=, bottom=, color=, strength=, sun=, sun_strength=,
                   sun_color=, sky=, ground=)
             ground(color=, roughness=, metallic=)   the plane under the parts

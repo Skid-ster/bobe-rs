@@ -153,7 +153,8 @@ operations  move(x, y, z)
             del("name")                   drop a part and its variable
 
 scene       light("point"|"area"|"sun", at=, look=|dir=, color=, power=, size=, radius=)
-            sun(dir, strength=3, color=, angle=)   camera(at, look, fov=40)
+            sun(dir, strength=3, color=, angle=)   camera(at, look, fov=40,
+                  aperture=, focus=)
             world(top=, horizon=, bottom=, color=, strength=, sun=, sun_strength=,
                   sun_color=, sky=, ground=)
             ground(color=, roughness=, metallic=)
@@ -722,6 +723,18 @@ quadrature of one triangle's emission, for three material/view pairs) and
   `the_indirect_clamp_caps_luminance_and_keeps_hue` and
   `the_clamp_only_touches_indirect_light`.
 
+- **Depth of field**: `camera(aperture=, focus=)` is a thin lens: `aperture` is the lens
+  radius in metres, `focus` the distance to the focal plane (0 focuses on the look point).
+  The lens sample is drawn only when the aperture is non-zero, so pinhole renders keep their
+  exact sample sequence. Every lens ray through a pixel meets on the focal plane, so a
+  surface there renders exactly as a pinhole render does - pinned by
+  `depth_of_field_blurs_out_of_focus_geometry` (focused peak 0.44544 vs pinhole 0.44544;
+  defocused spreads over 264 pixels with a 0.19 peak).
+- **Point lights fixed**: the disk light's solid-angle pdf used the cosine at the *shading*
+  point with the wrong sign, clamped to 1e-4, which made every point light ~1e4 times too
+  dim (they never lit anything). The pdf now uses the true cosine; pinned by
+  `point_light_nee_matches_a_disk_quadrature` (0.32807 vs 0.32821).
+
 `proof/character_render.png`: an explorer stands on a grassy hill - blue shirt, navy trousers,
 black boots with a soft sheen, a skin-toned head with a brown hair cap, two black eyes and a
 small mouth. The warm key light from the left models the shirt and face, the cool fill lifts the
@@ -816,7 +829,7 @@ The project itself is MIT licensed.
   stronger specular lobe), sheen a grazing diffuse lobe, not full coat/sheen BRDFs, and
   textures are still dropped.
 - The path tracer is a subset of Bob's renderer. It has no textures or HDRI,
-  no depth of field (`aperture=`/`focus=` are ignored), no bloom,
+  no bloom,
   lens effects or transparent RGBA output, and no spot lights (a spot is a point light). Direct
   light comes from next-event estimation, MIS-weighted against BSDF sampling for analytic
   lights and emissive triangles (the sun stays a delta, NEE-only); the sky is a three-band
@@ -879,8 +892,8 @@ The project itself is MIT licensed.
 3. **Materials**: textures and texture coordinates, true coat/sheen BRDFs,
    per-part material warnings on `add`, and sRGB tuple/hex parity everywhere.
 4. **More modelling**: sweep, loft, sheet, gear, thread, text3d, and `extrude2d` holes.
-5. **Renderer depth**: textures and HDRI, depth of field, bloom and lens
-   effects, and Bob's physical sky.
+5. **Renderer depth**: textures and HDRI, bloom and lens effects, and Bob's
+   physical sky.
 6. **Animation, deeper**: R15 joint data from real avatar descriptions, IK, physics,
    `CurveAnimation`, face tracks, an MCP server so agents can drive Studio directly, and
    armature/skin export in the GLB.

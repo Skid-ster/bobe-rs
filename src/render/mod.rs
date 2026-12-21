@@ -68,12 +68,23 @@ pub struct Camera {
     pub eye: Vec3,
     pub look: Vec3,
     pub fov: f32,
+    /// The thin lens's radius in metres; 0 is a pinhole (no depth of field).
+    pub aperture: f32,
+    /// The distance to the focal plane; 0 focuses on the look point.
+    pub focus: f32,
     pub set: bool,
 }
 
 impl Default for Camera {
     fn default() -> Self {
-        Self { eye: Vec3::new(4.0, -6.0, 4.0), look: Vec3::ZERO, fov: 40.0, set: false }
+        Self {
+            eye: Vec3::new(4.0, -6.0, 4.0),
+            look: Vec3::ZERO,
+            fov: 40.0,
+            aperture: 0.0,
+            focus: 0.0,
+            set: false,
+        }
     }
 }
 
@@ -609,14 +620,25 @@ struct PreparedCamera {
     up: Vec3,
     tan_half: f32,
     aspect: f32,
+    /// The thin lens's radius (0 = pinhole) and the focal plane distance.
+    aperture: f32,
+    focus: f32,
 }
 
 impl PreparedCamera {
-    fn ray(&self, px: f32, py: f32) -> Ray {
+    /// The camera ray through image point `(px, py)` from lens offset
+    /// `(lens_x, lens_y)`: all lens rays through a pixel meet on the focal
+    /// plane, so a point there renders exactly as a pinhole would.
+    fn ray(&self, px: f32, py: f32, lens_x: f32, lens_y: f32) -> Ray {
         let dir = self.fwd
             + self.right * (px * self.tan_half * self.aspect)
             + self.up * (py * self.tan_half);
-        Ray { origin: self.pos, dir: dir.normalize_or_zero() }
+        if self.aperture <= 0.0 {
+            return Ray { origin: self.pos, dir: dir.normalize_or_zero() };
+        }
+        let focus_point = self.pos + dir * self.focus;
+        let origin = self.pos + self.right * lens_x + self.up * lens_y;
+        Ray { origin, dir: (focus_point - origin).normalize_or_zero() }
     }
 }
 
@@ -828,7 +850,10 @@ impl Prepared {
                 let center_distance = to_center.length().max(1e-4);
                 let axis = to_center / center_distance;
                 let r = radius.min(center_distance * 0.5).max(1e-6);
-                let cos_light = (-wi).dot(axis).max(1e-4);
+                // The disk faces `origin`: the cosine at the light between the
+                // direction to the shading point (-wi) and the disk's axis is
+                // the same as wi against the axis from origin to the light.
+                let cos_light = wi.dot(axis).max(1e-4);
                 // A uniform disk: p_A = 1 / (pi r^2), converted to solid angle.
                 let pdf = d2 / (PI * r * r * cos_light);
                 let emission = light.color * (light.power / (4.0 * PI * PI * r * r));
@@ -1187,7 +1212,17 @@ impl Prepared {
             let (jx, jy) = sampler.pair();
             let px = ((x as f32 + jx) / self.width as f32) * 2.0 - 1.0;
             let py = 1.0 - ((y as f32 + jy) / self.height as f32) * 2.0;
-            let ray = self.camera.ray(px, py);
+            // The lens sample (a disk) only exists with depth of field on, so
+            // a pinhole render keeps its exact sample sequence.
+            let (lens_x, lens_y) = if self.camera.aperture > 0.0 {
+                let (u1, u2) = sampler.pair();
+                let r = u1.max(0.0).sqrt() * self.camera.aperture;
+                let phi = TAU * u2;
+                (r * phi.cos(), r * phi.sin())
+            } else {
+                (0.0, 0.0)
+            };
+            let ray = self.camera.ray(px, py, lens_x, lens_y);
             let mut aov = AovSample::default();
             sum += self.trace(ray, &mut sampler, &mut aov);
             albedo += aov.albedo;
@@ -1438,7 +1473,17 @@ fn prepare_camera(camera: &Camera, lo: Vec3, hi: Vec3, aspect: f32) -> PreparedC
     }
     let right = right.normalize();
     let up = right.cross(fwd).normalize();
-    PreparedCamera { pos, fwd, right, up, tan_half: half.tan(), aspect }
+    PreparedCamera {
+        pos,
+        fwd,
+        right,
+        up,
+        tan_half: half.tan(),
+        aspect,
+        aperture: camera.aperture.max(0.0),
+        // No explicit focus distance: focus on the camera's target.
+        focus: if camera.focus > 0.0 { camera.focus } else { (target - pos).length().max(1e-4) },
+    }
 }
 
 #[cfg(test)]
@@ -1454,7 +1499,7 @@ mod tests {
         scene.settings.spp = 6;
         scene.settings.bounces = 3;
         scene.camera =
-            Camera { eye: Vec3::new(2.5, -2.5, 2.0), look: Vec3::new(0.0, 0.0, 0.4), fov: 40.0, set: true };
+            Camera { eye: Vec3::new(2.5, -2.5, 2.0), look: Vec3::new(0.0, 0.0, 0.4), fov: 40.0, ..Camera::default() };
         scene.lights.push(Light {
             kind: LightKind::Area,
             at: Vec3::new(-1.5, -2.0, 3.0),
@@ -1589,6 +1634,53 @@ mod tests {
         }
     }
 
+    /// Depth of field: a thin bar at distance 3 is sharp when the focal plane
+    /// is on it and spread (dimmer, wider) when the focus is much closer.
+    #[test]
+    fn depth_of_field_blurs_out_of_focus_geometry() {
+        let mut scene = Scene::default();
+        scene.settings.width = 64;
+        scene.settings.height = 48;
+        scene.settings.spp = 128;
+        scene.settings.bounces = 1;
+        scene.settings.ground = false;
+        scene.world.strength = 0.0;
+        scene.camera = Camera {
+            eye: Vec3::new(0.0, -3.0, 0.0),
+            look: Vec3::ZERO,
+            fov: 40.0,
+            set: true,
+            ..Camera::default()
+        };
+        let bar = geom::box_mesh(0.1, 0.1, 1.0, Some(-0.5));
+        let mesh = [MeshSource {
+            geometry: &bar,
+            surface: Surface { color: [1.0, 1.0, 1.0], roughness: 0.9, ..Surface::default() },
+        }];
+        let mut measure = |aperture: f32, focus: f32| {
+            scene.camera.aperture = aperture;
+            scene.camera.focus = focus;
+            let image = render_scene(&scene, &mesh);
+            let max = image.pixels.iter().map(|p| luminance(*p)).fold(0.0f32, f32::max);
+            let lit = image.pixels.iter().filter(|p| luminance(**p) > 1e-4).count();
+            (max, lit)
+        };
+        // A pinhole is the aperture-0 reference.
+        let (pinhole_max, _pinhole_lit) = measure(0.0, 0.0);
+        let (sharp_max, sharp_lit) = measure(0.08, 3.0);
+        let (blurred_max, blurred_lit) = measure(0.08, 1.0);
+        // Focus on the bar: all lens rays meet on the focal plane, so the
+        // image is the pinhole image (the bar's 0.1 m depth is the only blur).
+        assert!(
+            (sharp_max - pinhole_max).abs() < 1e-3,
+            "focused peak {sharp_max} vs pinhole {pinhole_max}"
+        );
+
+        // Focus far in front of it: the same energy over more, dimmer pixels.
+        assert!(blurred_max < 0.7 * sharp_max, "{blurred_max} vs {sharp_max}");
+        assert!(blurred_lit > sharp_lit, "{blurred_lit} vs {sharp_lit}");
+    }
+
     #[test]
     fn auto_camera_frames_the_parts() {
         let camera = prepare_camera(&Camera::default(), Vec3::splat(-1.0), Vec3::splat(1.0), 0.5);
@@ -1632,7 +1724,7 @@ mod tests {
                 let (jx, jy) = sampling::stratified_cells(sample, cells, &mut rng);
                 let px = ((x as f32 + jx) / self.width as f32) * 2.0 - 1.0;
                 let py = 1.0 - ((y as f32 + jy) / self.height as f32) * 2.0;
-                let ray = self.camera.ray(px, py);
+                let ray = self.camera.ray(px, py, 0.0, 0.0);
                 let mut aov = AovSample::default();
                 sum += self.trace(ray, &mut rng, &mut aov);
             }
@@ -2349,6 +2441,74 @@ mod tests {
         }
     }
 
+    /// A point light is a disk of its radius facing the shading point: NEE
+    /// must estimate the analytic disk integral. (This caught a sign error
+    /// that made every point light ~1e4 times too dim.)
+    #[test]
+    fn point_light_nee_matches_a_disk_quadrature() {
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.settings.clamp = 0.0;
+        scene.world.strength = 0.0;
+        scene.lights.push(Light {
+            kind: LightKind::Point,
+            at: Vec3::new(0.8, -0.6, 2.2),
+            power: 300.0,
+            radius: 0.4,
+            ..Light::default()
+        });
+        let prepared = prepare_scene(&scene, &[]);
+        let light = &prepared.lights[0];
+        let PreparedLightKind::Point { radius } = light.kind else { unreachable!() };
+        let p = Vec3::ZERO;
+        let n = Vec3::Z;
+        let v = Vec3::Z;
+        let material = Material::prepare(&Surface {
+            color: [0.6, 0.5, 0.4],
+            roughness: 0.35,
+            ..Surface::default()
+        });
+        // The same disk the sampler uses: through the centre, facing p.
+        let to_center = light.at - p;
+        let center_distance = to_center.length();
+        let axis = to_center / center_distance;
+        let r = radius.min(center_distance * 0.5).max(1e-6);
+        let emission = light.color * (light.power / (4.0 * PI * PI * r * r));
+        let (t, b) = sampling::onb(axis);
+        let steps = 160;
+        let (dr, dphi) = (r / steps as f32, TAU / steps as f32);
+        let mut truth = 0.0f64;
+        for i in 0..steps {
+            let rr = (i as f32 + 0.5) * dr;
+            for j in 0..steps {
+                let phi = (j as f32 + 0.5) * dphi;
+                let x = light.at + (t * phi.cos() + b * phi.sin()) * rr;
+                let to = x - p;
+                let d2 = to.length_squared();
+                let wi = to / d2.sqrt();
+                let cos_s = n.dot(wi).max(0.0);
+                let cos_l = wi.dot(axis).abs();
+                truth += luma(material.eval(n, v, wi) * emission * cos_s * cos_l / d2) as f64
+                    * (rr * dr * dphi) as f64;
+            }
+        }
+
+        let mut rng = Rng::new(13);
+        let count = 100_000;
+        let (mut sum, mut sum2) = (0.0f64, 0.0f64);
+        for _ in 0..count {
+            let x = luma(prepared.direct(p, n, v, &material, 1e-4, &mut rng)) as f64;
+            sum += x;
+            sum2 += x * x;
+        }
+        let count = count as f64;
+        let mean = sum / count;
+        let se = ((sum2 / count - mean * mean) / count).sqrt();
+        println!("point light NEE {mean:.5} vs disk quadrature {truth:.5} (se {se:.6})");
+        assert!((mean - truth).abs() < 4.0 * se, "{mean} vs {truth}");
+        assert!(mean > 0.0);
+    }
+
     /// The emitter CDF is weighted by emitted power: brighter and larger
     /// triangles get proportionally more of the selection mass.
     #[test]
@@ -2624,7 +2784,7 @@ mod tests {
             for x in 0..width {
                 let px = ((x as f32 + 0.5) / width as f32) * 2.0 - 1.0;
                 let py = 1.0 - ((y as f32 + 0.5) / height as f32) * 2.0;
-                let ray = camera.ray(px, py);
+                let ray = camera.ray(px, py, 0.0, 0.0);
                 let hit = METAL_BALLS.iter().any(|&(cx, cy, cz)| {
                     let center = Vec3::new(cx, cy, cz);
                     let t = (center - ray.origin).dot(ray.dir);

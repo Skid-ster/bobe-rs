@@ -1177,7 +1177,13 @@ impl Evaluator {
                 if let Some(fov) = args.opt_num(99, "fov", span)? {
                     self.scene.camera.fov = fov as f32;
                 }
-                // aperture=, focus= and ortho= are accepted but not implemented.
+                if let Some(aperture) = args.opt_num(99, "aperture", span)? {
+                    self.scene.camera.aperture = aperture.max(0.0) as f32;
+                }
+                if let Some(focus) = args.opt_num(99, "focus", span)? {
+                    self.scene.camera.focus = focus.max(0.0) as f32;
+                }
+                // ortho= is accepted but not implemented.
                 self.scene.camera.set = true;
                 Ok(Value::None)
             }
