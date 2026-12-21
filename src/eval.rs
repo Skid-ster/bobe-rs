@@ -1019,6 +1019,30 @@ impl Evaluator {
                 positive(t, "t", call.span)?;
                 self.placed(geom::box_mesh(sx, sy, t, None), &map, call.span)
             }
+            "load" | "import" => {
+                // Bob's load("file.obj|.stl", yup=): an OBJ or STL mesh from disk.
+                let map = bind(call, &["path"], &["path", "file", "yup", "z0", "at", "rot"])?;
+                let Some((expr, span)) = map.get("path").or_else(|| map.get("file")) else {
+                    return Err(EvalError::new("load: missing path string", call.span));
+                };
+                let value = self.eval_expr(expr)?;
+                let path = match &value {
+                    Value::Str(path) | Value::Sym(path) => path.clone(),
+                    other => {
+                        return Err(EvalError::new(
+                            format!("load: path must be a string, found {}", other.type_name()),
+                            *span,
+                        ))
+                    }
+                };
+                let mut geometry =
+                    crate::import::load_mesh(&path).map_err(|error| EvalError::new(error, *span))?;
+                if self.bool_optional(&map, "yup")?.unwrap_or(false) {
+                    // Y-up to Z-up as Bob's load(yup=true) does: (x, y, z) -> (x, -z, y).
+                    geometry.transform(Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2));
+                }
+                self.placed(geometry, &map, call.span)
+            }
             "sweep" => {
                 let map = bind(
                     call,
@@ -5114,5 +5138,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.clip.unwrap().keys.len(), 2);
+    }
+
+    #[test]
+    fn load_reads_a_mesh_file_and_turns_y_up() {
+        let dir = std::env::temp_dir().join(format!("bobe-rs-eval-load-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tri.obj");
+        std::fs::write(&path, "v 0 0 0\nv 0 1 0\nv 1 0 0\nf 1 2 3\n").unwrap();
+        let script_path = path.to_string_lossy().replace('\\', "/");
+        let out = eval_src(&format!("m = load(\"{script_path}\")")).unwrap();
+        let (min, max) = out.parts[0].geometry.bounds().unwrap();
+        assert_eq!((min, max), (Vec3::ZERO, Vec3::new(1.0, 1.0, 0.0)));
+        // yup turns Y-up into Z-up: the y extent becomes the z extent.
+        let out = eval_src(&format!("m = import(\"{script_path}\", yup=true)")).unwrap();
+        let (min, max) = out.parts[0].geometry.bounds().unwrap();
+        assert!(min.length() < 1e-6, "{min:?}");
+        assert!((max - Vec3::new(1.0, 0.0, 1.0)).length() < 1e-6, "{max:?}");
+        // Placement keywords apply as they do to every shape.
+        let out = eval_src(&format!("m = load(\"{script_path}\", z0=2)")).unwrap();
+        assert_eq!(out.parts[0].geometry.bounds().unwrap().0.z, 2.0);
+        // A path that is not a string, and a file that is not there.
+        let err = eval_src("m = load(1)").unwrap_err();
+        assert!(err.to_string().contains("path must be a string"), "{err}");
+        let err = eval_src("m = load(\"nope.obj\")").unwrap_err();
+        assert!(err.to_string().contains("reading nope.obj"), "{err}");
+        std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -8,7 +8,8 @@ primitives (box, cylinder, cone, sphere, icosphere, torus, tube, revolve), mesh
 transforms/concatenation/materials, boolean operations (union, cut, intersect), edge bevels on
 convex solids, the sheet operations (shell, solidify, Catmull-Clark subsurf), mirror/array/radial
 patterns, align/on placement, the math builtins, splines and shading controls, the runtime names
-(`units`, `del`, `t`/`frame`/`frames`/`fps`), `--set`/`--variant` splicing, OBJ + GLB export
+(`units`, `del`, `t`/`frame`/`frames`/`fps`), `--set`/`--variant` splicing, OBJ + STL import
+and OBJ + GLB export
 (with `group()` producing a real glTF node hierarchy), a CPU path tracer with a BVH, lights,
 camera, world and PNG output, plus a Roblox animation surface: R6/R15 rigs, joint posing with
 Roblox easing, KeyframeSequence JSON export and multi-frame rendering (numbered PNGs, GIF,
@@ -25,7 +26,8 @@ y4m), with the geometry checks Bob-style tools report.
   extruded between two z values, with optional `holes=`), `sweep`, `loft`, `sheet`,
   `text3d`, `gear`, `thread` and `plane`, with Bob's defaults, `axis=x|y|z`, `z0=`,
   `at=` and `rot=`. Sculta's shape names work too: `cube`, `uvsphere`, `lathe`, `ngon`,
-  `tube_cyl`, `prism`, `text`, `helix`.
+  `tube_cyl`, `prism`, `text`, `helix`. `load("file.obj")` (alias `import`) reads an OBJ
+  or STL mesh from disk, `yup=true` rotating Y-up into Z-up.
 - Operations: `move`, `rot`, `scale`, `add` (boolean union), `union`, `cut`,
   `intersect` (true booleans, all taking `at=`), `join` (plain merge), `bevel` (and `fillet`,
   the same cut with a rounded default), `shell`/`solidify`, `offset`, `deform` (bend, twist,
@@ -870,6 +872,7 @@ bobe-rs/
   src/bevel.rs        edge selection, the convex chamfer/round cut and the general
                       boolean-cutter path
   src/eval.rs         evaluator, argument binding, materials, scene commands
+  src/import.rs       OBJ and STL mesh readers (`load()`, `bobers inspect`)
   src/export/obj.rs   OBJ writer
   src/export/glb.rs   GLB (binary glTF 2.0) writer
   src/export/gif.rs   GIF89a writer for rendered frames
@@ -984,9 +987,9 @@ The project itself is MIT licensed.
   concatenated by `join`), as Bob's `to_mesh` does.
 - GLB uses unsigned-int indices and one primitive per part; no texture coordinates. Group
   nodes and inst sharing are GLB-only (OBJ writes flat objects).
-- CLI parity is partial. `inspect` is missing (there is no OBJ/STL mesh loader in the base),
-  `--strict`/`--no-strict` are accepted but bobeRS has no strict outline validation to switch,
-  and a `--variant` with `--out` keeps bobeRS's numbered outputs instead of Bob's batch error.
+- CLI parity is partial. `--strict`/`--no-strict` are accepted but bobeRS has no strict
+  outline validation to switch, and a `--variant` with `--out` keeps bobeRS's numbered
+  outputs instead of Bob's batch error. `inspect` reads OBJ and STL only (no GLB/3MF/STEP).
   The JSON has no `warnings`, `log`, `open_at` (where a leak is), `surface_area` or material
   name (`material` is a bobeRS object of colour/metallic/roughness), and its numbers are
   full-precision serde_json while Bob's compact form rounds to 4 significant digits
@@ -1000,5 +1003,5 @@ The project itself is MIT licensed.
    spot lights, transparent RGBA output, and Bob's physical sky.
 3. **Animation, deeper**: IK, physics, smooth skin weights, and an MCP server so agents can
    drive Studio directly.
-4. **CLI parity, remaining**: `inspect`, strict outline validation, and the JSON fields the
+4. **CLI parity, remaining**: strict outline validation, and the JSON fields the
    base has no data for (`warnings`, `log`, `open_at`, `surface_area`, material names).

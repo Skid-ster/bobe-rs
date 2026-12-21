@@ -61,6 +61,7 @@ shapes      box(w, d=w, h=d, z0=, at=, rot=)   centred in X/Y; z0= sets the bott
             thread(r_minor, r_major=1.15*r_minor, pitch=0.3*r_minor, turns=4, segs=28)
                                           screw thread, also spelled helix
             plane(sx=1, sy=sx, t=0.001)    thin slab
+            load(path, yup=false)          an OBJ or STL mesh from disk; also import
             every shape takes z0=, at=(x,y,z)|[points] and rot=(rx,ry,rz)
 
 operations  move(x, y, z)                  translate
@@ -159,6 +160,7 @@ cli         bobers eval script.pipe                    build and print part chec
             bobers eval script.pipe --out-dir out --ext glb --ext obj
             bobers eval script.pipe --out-dir out --variant "w=2"   out/script_0.glb
             bobers render script.pipe --out out.png   eval that needs a picture output
+            bobers inspect file.obj|file.stl           load a mesh and print its checks
             bobers spec [topic]                        this text, or one section
 "##;
 
@@ -189,6 +191,21 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("{}", spec_text(topic)?);
             Ok(())
         }
+        "inspect" => {
+            let Some(path) = args.get(1) else {
+                return Err("inspect needs a file".into());
+            };
+            let geometry = bobe_rs::import::load_mesh(path)?;
+            let part = Part {
+                name: Some(path.clone()),
+                geometry,
+                material: Material::default(),
+                group: None,
+                shared: None,
+            };
+            println!("{}", part_summary(&part, 0));
+            Ok(())
+        }
         "help" | "-h" | "--help" => {
             print_help();
             Ok(())
@@ -207,6 +224,7 @@ fn print_help() {
     println!("usage:");
     println!("  bobers eval <script.pipe>... [options]");
     println!("  bobers render <script.pipe>... --out out.png [options]");
+    println!("  bobers inspect <file.obj|file.stl>   load a mesh and print its checks");
     println!("  bobers spec [topic]   print the supported subset grammar");
     println!("  bobers help           this text");
     println!();
@@ -1091,8 +1109,21 @@ mod tests {
         let cli = spec_text("cli").unwrap();
         assert!(cli.starts_with("cli "), "{cli}");
         assert!(cli.contains("bobers eval script.pipe"));
+        assert!(cli.contains("bobers inspect"));
         assert!(!cli.contains("shapes"));
         assert!(spec_text("shapes").unwrap().contains("box(w"));
+        assert!(spec_text("shapes").unwrap().contains("load(path"));
         assert!(spec_text("nope").is_err());
+    }
+
+    #[test]
+    fn inspect_loads_a_mesh_file() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join("base.obj");
+        let args = ["inspect".to_string(), path.to_string_lossy().into_owned()];
+        assert!(run(&args).is_ok());
+        let args = ["inspect".to_string(), "no such file.obj".to_string()];
+        assert!(run(&args).is_err());
+        let args = ["inspect".to_string()];
+        assert!(run(&args).is_err());
     }
 }
