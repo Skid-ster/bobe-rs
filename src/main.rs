@@ -145,7 +145,7 @@ cli         bobers eval script.pipe                    build and print part chec
             bobers eval script.pipe --out scene.glb --scene   write every part
             bobers eval script.pipe --out anim.json    write the pose keys as KeyframeSequence JSON
             bobers eval script.pipe --render out.png  path trace the scene as PNG
-            bobers eval script.pipe --render out.png --preview   400 px, 8 spp
+            bobers eval script.pipe --render out.png --preview   400 px wide, max 8 spp
             bobers eval script.pipe --render out.png --size 720x1280 --spp 64
             bobers eval script.pipe --render out.png --denoise   OIDN denoise the still
             bobers eval script.pipe --render frames.png       one numbered PNG per frame
@@ -224,7 +224,7 @@ fn print_help() {
     println!("  --spp N               samples per pixel");
     println!("  --denoise             OIDN denoise the render");
     println!("  --frames N            override render(frames=)");
-    println!("  --fps F               override render(fps=)");
+    println!("  --fps N               override render(fps=) (a whole number, as in Bob)");
     println!("  --set name=value      replace the script's first top-level `name = ...`");
     println!("  --variant \"a=1;b=2\"   one more run per variant");
 }
@@ -318,12 +318,15 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--fps" => {
                 i += 1;
                 let value = args.get(i).ok_or("`--fps` needs a number")?;
-                let fps: f64 =
-                    value.parse().map_err(|_| format!("`--fps {value}` is not a number"))?;
-                if !fps.is_finite() || fps <= 0.0 {
-                    return Err(format!("`--fps {value}` must be above 0"));
+                // Bob's --fps is a whole number (the script's render(fps=) keeps
+                // a real one), so a fraction is refused here.
+                let fps: usize = value
+                    .parse()
+                    .map_err(|_| format!("`--fps {value}` is not a whole number"))?;
+                if fps == 0 {
+                    return Err(format!("`--fps {value}` must be at least 1"));
                 }
-                o.fps = Some(fps);
+                o.fps = Some(fps as f64);
             }
             "--set" => {
                 i += 1;
@@ -632,7 +635,11 @@ fn render_outputs(
         return Ok(None);
     }
     let total_frames = o.frames.unwrap_or(output.scene.settings.frames).max(1);
-    let fps = o.fps.unwrap_or(output.scene.settings.fps).max(1e-6);
+    let fps = o.fps.unwrap_or(output.scene.settings.fps);
+    // Bob's render limits.
+    if total_frames > 10_000 || !(1.0..=1000.0).contains(&fps) {
+        return Err("frames must be 1 to 10000 and fps 1 to 1000".into());
+    }
     let animated = plan.renders.iter().any(|path| is_animated(path));
     if total_frames <= 1 && !animated {
         let mut scene = output.scene.clone();
@@ -804,13 +811,14 @@ fn apply_render_overrides(
     denoise: bool,
 ) {
     if preview {
-        // Bob's --preview: 400 px on the long side, 8 samples.
-        let long = scene.settings.width.max(scene.settings.height).max(1);
-        let scale = 400.0 / long as f32;
-        scene.settings.width = ((scene.settings.width as f32 * scale).round() as usize).max(1);
-        scene.settings.height = ((scene.settings.height as f32 * scale).round() as usize).max(1);
-        scene.settings.spp = 8;
-        scene.settings.bounces = scene.settings.bounces.min(2);
+        // Bob's --preview: 400 pixels wide at the script's aspect (never
+        // enlarged), at most 8 samples.
+        if scene.settings.width > 400 {
+            scene.settings.height =
+                (scene.settings.height * 400 / scene.settings.width).max(1);
+            scene.settings.width = 400;
+        }
+        scene.settings.spp = scene.settings.spp.min(8);
     }
     // As in Bob, a zero override is "not set".
     if let Some((width, height)) = size.filter(|(width, height)| *width > 0 && *height > 0) {
@@ -1106,6 +1114,53 @@ mod tests {
             (scene.settings.width, scene.settings.height, scene.settings.spp, scene.settings.fps),
             (32, 24, 2, 12.0)
         );
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn fps_takes_a_whole_number() {
+        let o = parse_options(&args(&["a.pipe", "--fps", "12"])).unwrap();
+        assert_eq!(o.fps, Some(12.0));
+        // Bob's --fps is a usize: a fraction, zero or a word is refused.
+        for bad in ["2.5", "0", "x"] {
+            assert!(parse_options(&args(&["--fps", bad])).is_err(), "{bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn preview_is_bobs_400_wide_look() {
+        let mut scene = render::Scene::default();
+        scene.settings.width = 640;
+        scene.settings.height = 480;
+        scene.settings.spp = 64;
+        scene.settings.bounces = 4;
+        apply_render_overrides(&mut scene, true, None, None, None, None, false);
+        assert_eq!((scene.settings.width, scene.settings.height), (400, 300));
+        assert_eq!(scene.settings.spp, 8);
+        assert_eq!(scene.settings.bounces, 4, "preview does not cut bounces");
+
+        // A portrait keeps its aspect from the width, as Bob's does.
+        let mut scene = render::Scene::default();
+        scene.settings.width = 720;
+        scene.settings.height = 1280;
+        apply_render_overrides(&mut scene, true, None, None, None, None, false);
+        assert_eq!((scene.settings.width, scene.settings.height), (400, 711));
+
+        // A small scene is not enlarged.
+        let mut scene = render::Scene::default();
+        scene.settings.width = 100;
+        scene.settings.height = 80;
+        apply_render_overrides(&mut scene, true, None, None, None, None, false);
+        assert_eq!((scene.settings.width, scene.settings.height), (100, 80));
+
+        // A low sample count is kept: preview caps at 8, it does not raise it.
+        let mut scene = render::Scene::default();
+        scene.settings.spp = 2;
+        apply_render_overrides(&mut scene, true, None, None, None, None, false);
+        assert_eq!(scene.settings.spp, 2);
     }
 
     #[test]

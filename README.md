@@ -271,10 +271,16 @@ smaller one's size, up to 8 parts). `print(...)` and `clearance(a, b)` fill the 
 `DIR/<stem>.<ext>` (`DIR/<stem>_<k>.<ext>` for variant k), with one JSON line per run;
 `--ext` picks the extension (it may repeat, and defaults to `glb` with `--out-dir`), and
 `--ext png|gif|y4m` renders instead of exporting. One failing run does not stop the rest,
-and the exit code is 1 if any failed. `--out` is refused in a batch, as in Bob.
-`--size` takes `WxH` or one number for a square. A script path of `-` reads stdin, `bobers
+and the exit code is 1 if any failed. `--out` is refused in a batch, as in Bob. The output
+folder (and any `--out` parent) is created when missing, a bobeRS extension: Bob needs the
+folder to exist.
+`--size` takes `WxH` or one number for a square (`W,H` and uppercase `X` are bobeRS
+extensions; Bob splits only on a lowercase `x`). A script path of `-` reads stdin, `bobers
 spec TOPIC` prints one section of the spec, and `bobers version` prints the version.
-`--strict`/`--no-strict` are accepted, but bobeRS does not validate outlines strictly yet, so
+`--fps N` overrides `render(fps=)` with a whole number, as in Bob; the script's
+`render(fps=)` keeps a real number (bobeRS does not truncate it to a whole number for the
+frame loop the way Bob does). `--strict`/`--no-strict` are accepted, but bobeRS does not
+validate outlines strictly yet, so
 they change nothing. `--set name=value` replaces the expression of the script's first top-level
 `name = ...` and `--variant "a=1;b=2"` is one more run on top of `--set` (with `--out`,
 variant k goes to `<stem>_<k>.<ext>`, as in Bob's batch mode). Parts are every top-level
@@ -282,12 +288,14 @@ statement that produces a mesh, so helper assignments count too - keep knobs as 
 build the final shapes in few statements.
 
 `--render out.png` path traces the scene the script described (camera, lights, world, render
-settings) and writes a PNG; `--preview` shrinks it to 400 px on the long side at 8 samples,
-`--size WxH` / `--spp N` override the script's settings, and `--denoise` (or
+settings) and writes a PNG; `--preview` renders 400 px wide at the script's aspect (never
+enlarged) with at most 8 samples, `--size WxH` / `--spp N` override the script's settings, and
+`--denoise` (or
 `render(denoise=true)`) filters the linear frame with OIDN before the tone curve. With
 `render(frames=N)` (or `--frames N`) the script is evaluated once per frame with
 `t`/`frame` live, and `--render` writes numbered PNGs (`out_0000.png`, ...) or, for a
-`.gif` / `.y4m` path, one animated file.
+`.gif` / `.y4m` path, one animated file. As in Bob, frames must be 1 to 10000 and fps 1 to
+1000 when rendering.
 A script without a `camera(...)` is
 framed automatically around its parts, and one without lights gets a default sun, so every
 scene renders something.
@@ -994,13 +1002,16 @@ The project itself is MIT licensed.
   concatenated by `join`), as Bob's `to_mesh` does.
 - GLB uses unsigned-int indices and one primitive per part; no texture coordinates. Group
   nodes and inst sharing are GLB-only (OBJ writes flat objects).
-- CLI parity is partial. `inspect` is missing (there is no OBJ/STL mesh loader in the base),
-  `--strict`/`--no-strict` are accepted but bobeRS has no strict outline validation to switch
-  (the model lane owns the importer and inspect), and a `--variant` with `--out` keeps bobeRS's
-  numbered outputs instead of Bob's batch error. JSON numbers are full-precision serde_json
-  while Bob's compact form rounds to 4 significant digits (`--full` is exact in both); Bob's
-  `material` is the name while bobeRS adds the `surface` object of
-  colour/metallic/roughness, and named colours like `"ceramic"` are a bobeRS extension.
+- CLI parity is partial. `inspect` is missing (there is no OBJ/STL mesh loader in the base; the
+  model lane owns the importer and inspect), `--strict`/`--no-strict` are accepted but strict
+  outline validation is not implemented (it belongs to that lane too), and a `--variant`
+  without `--out-dir` keeps bobeRS's numbered outputs instead of Bob's batch mode (Bob treats
+  any `--variant` as a batch and refuses `--out` with it). `--out-dir` and `--out` parents are
+  created when missing where Bob needs the folder to exist, and `--size` also takes `W,H` or
+  uppercase `X`. JSON numbers are full-precision serde_json while Bob's compact form rounds to
+  4 significant digits (`--full` is exact in both); Bob's `material` is the name while bobeRS
+  adds the `surface` object of colour/metallic/roughness, and named colours like `"ceramic"`
+  are a bobeRS extension.
 
 ## Next steps
 

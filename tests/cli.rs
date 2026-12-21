@@ -354,6 +354,37 @@ fn render_is_eval_that_needs_a_picture() {
 }
 
 #[test]
+fn fps_is_whole_on_the_cli_but_real_in_the_script() {
+    let dir = scratch("fps");
+    let script = dir.join("scene.pipe");
+    let scene = |fps: &str| {
+        format!(
+            "b = box(1, 1, 1)\n\
+             camera((3, -4, 2.5), (0, 0, 0.5))\n\
+             light(\"point\", at=(2, -2, 3), power=30)\n\
+             render(size=(16, 12), spp=1{fps})\n"
+        )
+    };
+    let png = dir.join("f.png");
+    // Bob's --fps is a whole number.
+    std::fs::write(&script, scene("")).unwrap();
+    let result = bobers(&[
+        "eval", script.to_str().unwrap(), "--render", png.to_str().unwrap(), "--fps", "2.5",
+    ]);
+    assert!(!result.status.success(), "a fractional --fps was accepted");
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("whole number"),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    // The script's render(fps=) keeps a real number (bobeRS does not truncate).
+    std::fs::write(&script, scene(", fps=2.5")).unwrap();
+    let result = bobers(&["eval", script.to_str().unwrap(), "--render", png.to_str().unwrap()]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(png.exists());
+}
+
+#[test]
 fn spec_takes_a_topic_and_version_prints() {
     let result = bobers(&["spec", "cli"]);
     assert!(result.status.success());
