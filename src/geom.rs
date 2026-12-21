@@ -3,13 +3,21 @@
 
 use std::collections::HashMap;
 
-use glam::{Mat3, Mat4, Vec3};
+use glam::{Mat3, Mat4, Vec2, Vec3};
 
 /// A triangle mesh with per-vertex normals, indexed by `u32`.
+///
+/// `uvs` is parallel to `positions` (texture coordinates in metres, one tile
+/// per metre) when non-empty. Every primitive built here gets box-projected
+/// UVs (the dominant normal axis picks the plane, as Bob's triplanar photo
+/// textures do in world space); operations that rebuild the mesh without
+/// them (booleans) leave it empty, and consumers regenerate it on demand
+/// with [`Geometry::ensure_uvs`].
 #[derive(Clone, Debug, Default)]
 pub struct Geometry {
     pub positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,
+    pub uvs: Vec<Vec2>,
     pub indices: Vec<u32>,
 }
 
@@ -30,7 +38,36 @@ impl Geometry {
         let index = self.positions.len() as u32;
         self.positions.push(position);
         self.normals.push(normal);
+        self.uvs.push(box_uv(position, normal));
         index
+    }
+
+    /// Whether the mesh carries texture coordinates parallel to its
+    /// positions.
+    pub fn has_uvs(&self) -> bool {
+        self.uvs.len() == self.positions.len() && !self.positions.is_empty()
+    }
+
+    /// Fill `uvs` with box-projected coordinates when it is missing (a mesh
+    /// rebuilt by a boolean, or built by hand): the dominant normal axis per
+    /// vertex picks the projection plane, so every face of a box gets an
+    /// undistorted map.
+    pub fn ensure_uvs(&mut self) {
+        if self.has_uvs() {
+            return;
+        }
+        self.uvs = self
+            .positions
+            .iter()
+            .zip(&self.normals)
+            .map(|(position, normal)| box_uv(*position, *normal))
+            .collect();
+        // A mesh with positions but no normals still gets a map (normal zero
+        // projects on z, the least surprising default).
+        if self.uvs.len() < self.positions.len() {
+            self.uvs
+                .extend(self.positions[self.uvs.len()..].iter().map(|p| box_uv(*p, Vec3::ZERO)));
+        }
     }
 
     fn push_triangle(&mut self, a: u32, b: u32, c: u32) {
@@ -40,8 +77,16 @@ impl Geometry {
     /// Concatenate `other` onto this mesh (no vertex welding, no boolean).
     pub fn append(&mut self, other: &Geometry) {
         let base = self.positions.len() as u32;
+        let self_ok = self.positions.is_empty() || self.uvs.len() == self.positions.len();
+        let other_ok = other.positions.is_empty() || other.uvs.len() == other.positions.len();
+        let keep_uvs = self_ok && other_ok;
         self.positions.extend_from_slice(&other.positions);
         self.normals.extend_from_slice(&other.normals);
+        if keep_uvs {
+            self.uvs.extend_from_slice(&other.uvs);
+        } else {
+            self.uvs.clear();
+        }
         self.indices.extend(other.indices.iter().map(|index| index + base));
     }
 
@@ -121,7 +166,9 @@ impl Geometry {
     pub fn flat_normals(&mut self) {
         let mut positions = Vec::with_capacity(self.indices.len());
         let mut normals = Vec::with_capacity(self.indices.len());
+        let mut uvs = Vec::with_capacity(self.indices.len());
         let mut indices = Vec::with_capacity(self.indices.len());
+        let keep_uvs = self.has_uvs();
         for triangle in self.indices.chunks_exact(3) {
             let a = self.positions[triangle[0] as usize];
             let b = self.positions[triangle[1] as usize];
@@ -130,10 +177,16 @@ impl Geometry {
             let base = positions.len() as u32;
             positions.extend_from_slice(&[a, b, c]);
             normals.extend_from_slice(&[normal, normal, normal]);
+            if keep_uvs {
+                for corner in triangle {
+                    uvs.push(self.uvs[*corner as usize]);
+                }
+            }
             indices.extend_from_slice(&[base, base + 1, base + 2]);
         }
         self.positions = positions;
         self.normals = normals;
+        self.uvs = uvs;
         self.indices = indices;
     }
 
@@ -303,6 +356,19 @@ fn position_key(position: Vec3) -> [i64; 3] {
         (position.y as f64 * 1e6).round() as i64,
         (position.z as f64 * 1e6).round() as i64,
     ]
+}
+
+/// Box-projected texture coordinates of a point: the dominant axis of the
+/// normal picks which two position components become `(u, v)`.
+pub fn box_uv(position: Vec3, normal: Vec3) -> Vec2 {
+    let a = normal.abs();
+    if a.z >= a.x && a.z >= a.y {
+        Vec2::new(position.x, position.y)
+    } else if a.x >= a.y {
+        Vec2::new(position.y, position.z)
+    } else {
+        Vec2::new(position.x, position.z)
+    }
 }
 
 struct DisjointSet {
@@ -1797,16 +1863,75 @@ mod tests {
     fn stats_point_at_where_a_mesh_is_open() {
         // A single triangle: three boundary edges, so it is open, and the leak
         // location is the middle of its first edge.
-        let g = Geometry {
-            positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
-            normals: vec![Vec3::Z; 3],
-            indices: vec![0, 1, 2],
-        };
+        let mut g = Geometry::new();
+        g.positions = vec![Vec3::ZERO, Vec3::X, Vec3::Y];
+        g.normals = vec![Vec3::Z; 3];
+        g.indices = vec![0, 1, 2];
         let s = g.stats();
         assert!(!s.watertight());
         assert_eq!(s.open_at, Some(Vec3::new(0.5, 0.0, 0.0)));
         // A closed box has none.
         assert_eq!(box_mesh(1.0, 1.0, 1.0, None).stats().open_at, None);
+    }
+
+    #[test]
+    fn box_uv_picks_the_dominant_normal_axis() {
+        let p = Vec3::new(1.0, 2.0, 3.0);
+        assert_eq!(box_uv(p, Vec3::Z), Vec2::new(1.0, 2.0));
+        assert_eq!(box_uv(p, -Vec3::Z), Vec2::new(1.0, 2.0));
+        assert_eq!(box_uv(p, Vec3::X), Vec2::new(2.0, 3.0));
+        assert_eq!(box_uv(p, Vec3::Y), Vec2::new(1.0, 3.0));
+        // Ties go to the earlier axis, so a zero normal maps on z.
+        assert_eq!(box_uv(p, Vec3::ZERO), Vec2::new(1.0, 2.0));
+    }
+
+    #[test]
+    fn primitives_carry_uvs_parallel_to_their_positions() {
+        let meshes = [
+            box_mesh(1.0, 2.0, 3.0, None),
+            cylinder_mesh(0.5, 1.0, 12, None),
+            sphere_mesh(0.5, 12, None),
+            torus_mesh(1.0, 0.25, 12, 8),
+            icosphere_mesh(0.5, 1),
+        ];
+        for g in meshes {
+            assert!(g.has_uvs(), "a primitive without uvs");
+            assert_eq!(g.uvs.len(), g.positions.len());
+        }
+    }
+
+    #[test]
+    fn uvs_survive_append_and_flatten_but_not_a_missing_side() {
+        let mut a = box_mesh(1.0, 1.0, 1.0, None);
+        let b = box_mesh(1.0, 1.0, 1.0, Some(1.0));
+        a.append(&b);
+        assert_eq!(a.uvs.len(), a.positions.len());
+
+        let mut bare = box_mesh(1.0, 1.0, 1.0, None);
+        bare.uvs.clear();
+        let mut c = box_mesh(1.0, 1.0, 1.0, None);
+        c.append(&bare);
+        assert!(c.uvs.is_empty(), "one side without uvs drops them");
+
+        let mut flat = box_mesh(1.0, 1.0, 1.0, None);
+        let corner_uv = flat.uvs[0];
+        flat.flat_normals();
+        assert_eq!(flat.uvs.len(), flat.positions.len());
+        // A corner keeps its original uv through the split.
+        assert_eq!(flat.uvs[0], corner_uv);
+    }
+
+    #[test]
+    fn ensure_uvs_fills_a_bare_mesh() {
+        let mut g = box_mesh(1.0, 1.0, 1.0, None);
+        let expected = g.uvs.clone();
+        g.uvs.clear();
+        g.ensure_uvs();
+        assert_eq!(g.uvs, expected);
+        // Idempotent: a mesh that has them is untouched.
+        let again = g.uvs.clone();
+        g.ensure_uvs();
+        assert_eq!(g.uvs, again);
     }
 
     #[test]

@@ -175,22 +175,23 @@ operations  move(x, y, z)
             smooth(angle=35) / flat()      shading; with no mesh they set the default
             mat(name|color=, metallic=, roughness=, emissive=, emission=,
                 transmission=, ior=, clearcoat=, clearcoat_roughness=, sheen=,
-                sheen_roughness=, sheen_color=)
+                sheen_roughness=, sheen_color=, texture=, tscale=, round=)
             color(r, g, b, alpha=)          set only the colour (a tuple or "#rrggbb")
             inst(part, at=, rot=, scale=, name=)   copies as name_0, name_1, ... (a count)
             units("m"|"cm"|"mm"|"um"|"in"|"ft")   the scene's unit name (geometry stays metres)
             del("name")                   drop a part and its variable
 
-scene       light("point"|"area"|"sun", at=, look=|dir=, color=, power=, size=, radius=)
+scene       light("point"|"spot"|"area"|"sun", at=, look=|dir=, color=, power=, size=, radius=, angle=, blend=)
             sun(dir, strength=3, color=, angle=)   camera(at, look, fov=40,
                   aperture=, focus=)
             world(top=, horizon=, bottom=, color=, strength=, sun=, sun_strength=,
-                  hdri=,
+                  hdri=, physical=,
                   sun_color=, sky=, ground=)
             ground(color=, roughness=, metallic=)
             render(size=(w,h), spp=64, bounces=4, clamp=10, exposure=, seed=,
                    tonemap=aces|none, ground=true, threads=, frames=, fps=, denoise=false,
-                   bloom=, lens=)
+                   bloom=, lens=, transparent=, view=iso|front|back|left|right|top,
+                   studio=, round=)
 
 time        t  frame  frames  fps      live during render(frames=N); a still is frame 0 of 1 at 30 fps
 
@@ -373,9 +374,9 @@ child of its group node.
 ## Test output
 
 ```
-running 297 tests
+running 332 tests
 ...
-test result: ok. 293 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out
+test result: ok. 323 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out
 
 Running unittests src\main.rs
 running 11 tests
@@ -393,7 +394,7 @@ running 2 tests
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
 Running tests\e2e.rs
-running 15 tests
+running 17 tests
 test base_example_builds_a_saucer_and_a_mug ... ok
 test base_example_exports_obj_and_glb ... ok
 test bevel_example_builds_watertight_parts ... ok
@@ -402,14 +403,16 @@ test boolean_example_exports_glb ... ok
 test cli_evaluates_and_writes_both_formats ... ok
 test cli_exports_animation_json ... ok
 test cli_renders_a_png_preview ... ok
+test cli_renders_a_textured_part ... ok
 test cli_renders_numbered_animation_frames ... ok
+test cli_renders_transparent_rgba ... ok
 test cli_set_and_variant_splice_top_level_values ... ok
 test cli_spec_prints_the_subset ... ok
 test ops_example_builds_and_exports_a_group_hierarchy ... ok
 test path_traced_scene_writes_a_png ... ok
 test r15_glb_blends_at_the_elbow ... ok
 test rig_glb_exports_the_joint_hierarchy ... ok
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
 Running tests\mcp.rs
 running 2 tests
@@ -776,7 +779,7 @@ Two further changes cut the grain itself:
   on the linear HDR frame before the tone curve. It uses the CUDA device when one is present
   and the CPU otherwise.
 
-Measured with the two ignored measurement tests
+Measured with the sampler and denoise measurement tests
 (`cargo test --release --lib -- --ignored --nocapture`), on a 128x96 sphere-on-plane scene
 with an area light and a sun, 64 spp, seed 1, against a 1024-spp reference (seed 999),
 PSNR on the ACES + sRGB image:
@@ -1012,19 +1015,34 @@ The project itself is MIT licensed.
   stronger specular lobe), sheen a grazing diffuse lobe, not full coat/sheen BRDFs. The extra
   coat/sheen data a true lobe needs (`clearcoat_roughness=`, `sheen_roughness=`,
   `sheen_color=`) is carried in the material, but the renderer does not use it yet: how the
-  lobes shade is the renderer's. Textures are still dropped.
+  lobes shade is the renderer's. A colour map
+  is a PNG (`mat(texture="file.png", tscale=metres_per_tile)`), sampled through the geometry's
+  texture coordinates; roughness and bump maps are not read.
 - The path tracer is a subset of Bob's renderer. It has HDRI environments
   (`world(hdri="sky.hdr")`, an equirectangular Radiance `.hdr` replacing the
   gradient sky and importance-sampled by luminance) and bloom/lens effects
-  (`render(bloom=, lens=)`), but no material textures,
-  no transparent RGBA output, and no spot lights (a spot is a point light). Direct
+  (`render(bloom=, lens=)`), and material colour maps (PNG, through
+  box-projected UVs). Direct
   light comes from next-event estimation, MIS-weighted against BSDF sampling for analytic
   lights and emissive triangles (the sun stays a delta, NEE-only); the sky is a three-band
-  gradient, not Bob's physical sky model (`physical=` is accepted and ignored); `view=` and
-  `studio=` are accepted and ignored. Point lights
-  are sampled as spheres of their `radius=`, area lights as rectangles. ACES and none are the
-  tone curves: agx/filmic/standard fall back to ACES. Renders are deterministic per seed
+  gradient, or Bob's physical clear-sky model with `world(physical=haze)` (the haze is the Mie
+  turbidity, and as in Bob it turns the sun on at strength 3; `fog=` and `glow=` are accepted
+  and ignored). Point lights
+  are sampled as spheres of their `radius=`, spots as the same sphere masked by their
+  `angle=` cone (softened by `blend=`), and area lights by area - or by solid angle (uniform in
+  the bounding cone) when the light's geometric term spans more than 10x from the shading point,
+  where area sampling measured 62x noisier; area stays better (1.05x-15x) in ordinary framing.
+  Next-event estimation picks a light by its estimated contribution at the shading point
+  (power over distance², cone-aware for spots) rather than by power alone; emissive triangles
+  and the sky keep global weights. ACES and none are the
+  tone curves: agx/filmic/standard fall back to ACES. `render(transparent=true)` writes RGBA
+  (alpha is camera-ray coverage, no ground or backdrop, the sky still lights the scene).
+  Renders are deterministic per seed
   (denoising is a separate OIDN step, outside that guarantee).
+- `view=` presets apply only when no `camera()` is given (as in Bob). `studio=` adds Bob's
+  three-point area-light rig; an unlit scene with a default world gets it automatically, with
+  the default sky dimmed to 0.3. `round=` blends the shading normal toward the neighbouring
+  face's normal within the radius of a hard edge (edge records are paired by welded position).
 - Boolean normals ride through the kernel as interpolated vertex properties. Flat and curved
   shading survive, but a heavily cut curved surface can show slightly smeared normals; only
   normals that interpolate to zero are rebuilt from the adjacent faces.
@@ -1084,7 +1102,10 @@ The project itself is MIT licensed.
 - A comprehension's iterable, `and`/`or` operands, and `def` bodies follow Bob; a list of
   meshes assigned to a name merges into one part when used as a mesh (unioned, or
   concatenated by `join`), as Bob's `to_mesh` does.
-- GLB uses unsigned-int indices and one primitive per part; no texture coordinates. Group
+- GLB uses unsigned-int indices and one primitive per part. A textured part carries
+  TEXCOORD_0 and its PNG is embedded as the material's baseColorTexture; UVs are
+  box-projected per vertex (the dominant normal axis picks the plane), so a boolean that
+  rebuilds a mesh loses the channel and it is regenerated. Group
   nodes and inst sharing are GLB-only (OBJ writes flat objects).
 - CLI parity is partial. A `--variant` with `--out` keeps bobeRS's numbered
   outputs instead of Bob's batch error, and `inspect` reads OBJ and STL only
@@ -1098,12 +1119,11 @@ The project itself is MIT licensed.
 
 ## Next steps
 
-1. **Materials**: textures and texture coordinates, and true coat/sheen BRDFs.
-2. **Renderer depth**: solid-angle light sampling, contribution-aware light selection,
-   spot lights, transparent RGBA output, and Bob's physical sky.
+1. **Materials**: true coat/sheen BRDFs, and roughness/bump maps.
+2. **Renderer depth**: `fog=`/`glow=` (accepted and ignored), and richer spot/area light shapes.
 3. **Animation, deeper**: the Studio-side bridge (a Studio plugin) that lets `bobers-mcp`
    drive Studio directly - the server itself ships now. IK and physics have no Bob
    counterpart to port (his animation is the `@anim` frame sweep), so they are not planned
    as parity work.
-4. **CLI parity, remaining**: Bob's exact compact JSON rounding, and `inspect` for the
-   formats Bob reads beyond OBJ/STL (GLB/3MF/STEP).
+4. **CLI parity, remaining**: Bob's exact compact JSON rounding, `inspect` for the formats
+   Bob reads beyond OBJ/STL (GLB/3MF/STEP), and strict outline validation.

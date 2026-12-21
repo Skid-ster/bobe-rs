@@ -98,7 +98,7 @@ operations  move(x, y, z)                  translate
             smooth(angle=35) / flat()      shading; with no mesh they set the default
             mat(name|color=, metallic=, roughness=, emissive=, emission=,
                 transmission=, ior=, clearcoat=, clearcoat_roughness=, sheen=,
-                sheen_roughness=, sheen_color=)
+                sheen_roughness=, sheen_color=, texture=, tscale=, round=)
             color(r, g, b, alpha=)          set only the colour (a tuple or "#rrggbb")
                                           presets: steel gold copper glass ceramic wood ...
             inst(part, at=, rot=, scale=, name=)   copies as name_0, name_1, ... (a count)
@@ -126,16 +126,17 @@ animation   rig("r6") rig("r15")     a blocky character rig; joints(r) lists the
             easing: Linear Sine Back Quad Quart Quint Bounce Elastic Cubic Expo Circ
                     with dir=In|Out|InOut, or easing="QuadInOut"
 
-scene       light("point"|"area"|"sun", at=, look=|dir=, color=, power=, size=, radius=)
+scene       light("point"|"spot"|"area"|"sun", at=, look=|dir=, color=, power=, size=, radius=, angle=, blend=)
             sun(dir, strength=3, color=, angle=)   camera(at, look, fov=40,
                   aperture=, focus=)
             world(top=, horizon=, bottom=, color=, strength=, sun=, sun_strength=,
-                  hdri=,
+                  hdri=, physical=,
                   sun_color=, sky=, ground=)
             ground(color=, roughness=, metallic=)   the plane under the parts
             render(size=(w,h), spp=64, bounces=4, clamp=10, exposure=, seed=,
                    tonemap=aces|none, ground=true, threads=, frames=, fps=, denoise=false,
-                   bloom=, lens=)
+                   bloom=, lens=, transparent=, view=iso|front|back|left|right|top,
+                   studio=, round=)
 
 math        sqrt sin cos tan asin acos atan atan2 abs floor ceil round radians degrees
             exp log pow int float min max len sum range linspace clamp lerp ease
@@ -901,6 +902,9 @@ fn surface(material: &Material) -> render::Surface {
         ior: material.ior,
         clearcoat: material.clearcoat,
         sheen: material.sheen,
+        texture: material.texture.clone(),
+        tscale: material.tscale,
+        round: material.round,
     }
 }
 
@@ -1253,6 +1257,8 @@ mod tests {
                 positions: vec![glam::Vec3::ZERO, glam::Vec3::X, glam::Vec3::Y],
                 normals: vec![glam::Vec3::Z; 3],
                 indices: vec![0, 1, 2],
+                // The UV channel the renderer lane added; a bare triangle has none.
+                uvs: Vec::new(),
             },
             material: Material::default(),
             group: None,

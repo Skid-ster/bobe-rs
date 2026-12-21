@@ -12,17 +12,19 @@ pub mod bvh;
 pub mod denoise;
 pub mod hdr;
 pub mod sampling;
+pub mod texture;
 
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
 
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use rayon::prelude::*;
 
-use crate::geom::Geometry;
+use crate::geom::{self, Geometry};
 use bvh::{Bvh, Triangle};
 use sampling::{SampleSource, Sampler, PI, TAU};
+use texture::Texture;
 
 /// A surface as the script's `mat` describes it: sRGB colour, metal and
 /// roughness, an emissive colour (sRGB) with a strength, and the dielectric
@@ -38,6 +40,12 @@ pub struct Surface {
     pub ior: f32,
     pub clearcoat: f32,
     pub sheen: f32,
+    /// An image texture (PNG path) modulating the colour, and how many metres
+    /// one tile covers.
+    pub texture: Option<String>,
+    pub tscale: f32,
+    /// Round the shading normal near hard edges as if they had this radius.
+    pub round: f32,
 }
 
 impl Default for Surface {
@@ -52,6 +60,9 @@ impl Default for Surface {
             ior: 1.5,
             clearcoat: 0.0,
             sheen: 0.0,
+            texture: None,
+            tscale: 1.0,
+            round: 0.0,
         }
     }
 }
@@ -92,6 +103,7 @@ impl Default for Camera {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LightKind {
     Point,
+    Spot,
     Area,
     Sun,
 }
@@ -113,6 +125,10 @@ pub struct Light {
     pub size: (f32, f32),
     /// A sun's angular radius in degrees, or a light's soft radius.
     pub radius: f32,
+    /// A spot's cone angle in degrees and the soft share of its edge (Bob's
+    /// `angle=`/`blend=`).
+    pub angle: f32,
+    pub blend: f32,
 }
 
 impl Default for Light {
@@ -125,6 +141,8 @@ impl Default for Light {
             power: 800.0,
             size: (1.0, 0.0),
             radius: 0.1,
+            angle: 45.0,
+            blend: 0.15,
         }
     }
 }
@@ -144,6 +162,12 @@ pub struct World {
     pub sun_size: f32,
     /// An equirectangular HDRI (a `.hdr` path): it replaces the gradient sky.
     pub hdri: Option<String>,
+    /// Haze (Mie turbidity) of Bob's physical sky: > 0 switches the sky from
+    /// the three-band gradient to the clear-sky scattering model.
+    pub physical: f32,
+    /// Whether `world()`/`sky()` was called: until it is, an unlit scene gets
+    /// the studio rig and a dimmed sky, as in Bob.
+    pub set: bool,
 }
 
 impl Default for World {
@@ -158,6 +182,8 @@ impl Default for World {
             sun_strength: 0.0,
             sun_size: 2.0,
             hdri: None,
+            physical: 0.0,
+            set: false,
         }
     }
 }
@@ -196,6 +222,16 @@ pub struct RenderSettings {
     pub bloom: f32,
     /// Lens strength (vignette + chromatic split) on the linear frame (0 = off).
     pub lens: f32,
+    /// RGBA output: alpha is camera-ray coverage, no ground, the sky still
+    /// lights the scene.
+    pub transparent: bool,
+    /// The camera preset when no camera() is given: iso front back left right top.
+    pub view: usize,
+    /// Add the three-point studio rig (also added automatically when nothing
+    /// lights the scene).
+    pub studio: bool,
+    /// Rounded-edge shading radius for materials without their own.
+    pub round: f32,
 }
 
 impl Default for RenderSettings {
@@ -216,6 +252,10 @@ impl Default for RenderSettings {
             denoise: false,
             bloom: 0.0,
             lens: 0.0,
+            transparent: false,
+            view: 0,
+            studio: false,
+            round: 0.0,
         }
     }
 }
@@ -252,6 +292,9 @@ pub struct Image {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<Vec3>,
+    /// Per-pixel coverage in `[0, 1]` for `render(transparent=true)`
+    /// (camera rays that hit anything); `None` for an opaque frame.
+    pub alpha: Option<Vec<f32>>,
     /// First-hit albedo and shading normal, when the render captured them
     /// for the denoiser (`render(denoise=true)`).
     pub aovs: Option<DenoiseAovs>,
@@ -287,7 +330,8 @@ impl Image {
         out
     }
 
-    /// Write the frame as an 8-bit RGB PNG.
+    /// Write the frame as an 8-bit PNG: RGB, or RGBA when the frame has an
+    /// alpha channel (`render(transparent=true)`).
     pub fn save_png(
         &self,
         path: impl AsRef<Path>,
@@ -300,11 +344,21 @@ impl Image {
         }
         let file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut encoder = png::Encoder::new(BufWriter::new(file), self.width as u32, self.height as u32);
-        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_color(if self.alpha.is_some() { png::ColorType::Rgba } else { png::ColorType::Rgb });
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut bytes = self.rgb8(exposure, tonemap);
+        if let Some(alpha) = &self.alpha {
+            // Straight alpha: the colour is the mean of the covered rays.
+            let mut rgba = Vec::with_capacity(self.pixels.len() * 4);
+            for (pixel, a) in bytes.chunks_exact(3).zip(alpha) {
+                rgba.extend_from_slice(pixel);
+                rgba.push((a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+            }
+            bytes = rgba;
+        }
         writer
-            .write_image_data(&self.rgb8(exposure, tonemap))
+            .write_image_data(&bytes)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         writer.finish().map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(())
@@ -451,10 +505,16 @@ struct Material {
     ior: f32,
     /// The grazing fabric sheen (0..1).
     sheen: f32,
+    /// The colour map's slot in the renderer's texture table, if any.
+    texture: Option<u32>,
+    /// UV multiplier: `1 / tscale`, so a bigger tile size shrinks the pattern.
+    uv_scale: f32,
+    /// Rounded-edge shading radius (0 = sharp).
+    round: f32,
 }
 
 impl Material {
-    fn prepare(surface: &Surface) -> Self {
+    fn prepare(surface: &Surface, textures: &[String]) -> Self {
         let albedo = sampling::srgb_to_linear(surface.color);
         let metallic = surface.metallic.clamp(0.0, 1.0);
         let roughness = surface.roughness.clamp(0.0, 1.0);
@@ -481,7 +541,25 @@ impl Material {
             transmission,
             ior: surface.ior.clamp(1.0, 4.0),
             sheen: surface.sheen.clamp(0.0, 1.0),
+            texture: surface
+                .texture
+                .as_ref()
+                .and_then(|path| textures.iter().position(|known| known == path))
+                .map(|slot| slot as u32),
+            uv_scale: 1.0 / surface.tscale.max(1e-3),
+            round: surface.round.max(0.0),
         }
+    }
+
+    /// This material with its colour map sampled at `uv` folded into the
+    /// albedo (Bob multiplies the photo texture into the material colour).
+    fn shaded(&self, textures: &[Texture], uv: Vec2) -> Self {
+        let Some(slot) = self.texture else {
+            return *self;
+        };
+        let mut shaded = *self;
+        shaded.albedo *= textures[slot as usize].sample(uv * self.uv_scale);
+        shaded
     }
 
     /// The probability of picking the specular lobe when scattering at
@@ -626,6 +704,18 @@ fn power_heuristic(a: f32, b: f32) -> f32 {
     if a2 + b2 <= 0.0 { 0.0 } else { a2 / (a2 + b2) }
 }
 
+/// A spot light's cone mask for the direction `toward` (from the light to the
+/// shading point) against the light's `dir`: 1 in the core, a smooth falloff
+/// over the blended edge, 0 outside.
+fn cone_factor(cos_out: f32, cos_in: f32, toward: Vec3, dir: Vec3) -> f32 {
+    let ca = toward.dot(dir);
+    if ca <= cos_out {
+        return 0.0;
+    }
+    let s = ((ca - cos_out) / (cos_in - cos_out).max(1e-6)).clamp(0.0, 1.0);
+    smoothstep(s)
+}
+
 /// The perceptual luminance of a linear colour: the weight light selection and
 /// the clamp are measured in.
 fn luminance(c: Vec3) -> f32 {
@@ -637,6 +727,111 @@ fn triangle_area(triangle: &Triangle) -> f32 {
     0.5 * (Vec3::from(triangle.v[1]) - Vec3::from(triangle.v[0]))
         .cross(Vec3::from(triangle.v[2]) - Vec3::from(triangle.v[0]))
         .length()
+}
+
+/// The solid angle of the spherical triangle `a, b, c` (unit vectors) on the
+/// unit sphere: Van Oosterom-Strackee's form of Girard's theorem,
+/// `tan(Ω/2) = |a·(b×c)| / (1 + a·b + b·c + c·a)` with atan2 for the quadrant.
+fn spherical_triangle_area(a: Vec3, b: Vec3, c: Vec3) -> f32 {
+    let numerator = a.dot(b.cross(c)).abs();
+    let denominator = 1.0 + a.dot(b) + b.dot(c) + c.dot(a);
+    2.0 * numerator.atan2(denominator)
+}
+
+/// Whether a rectangle light is better sampled by solid angle than by area at
+/// `p`: when the area sampler's weight `1/q_A = d²/cos` at the worst corner is
+/// more than ten times the centre's, its heavy tail dominates its variance.
+/// Both densities are exact, so the choice is a pure variance decision
+/// (measured: 62x lower variance for solid angle on a 4x4 light 0.3 m away,
+/// while area wins by 1.05x-15x in ordinary framing).
+fn sample_by_solid_angle(
+    p: Vec3,
+    center: Vec3,
+    edge_u: Vec3,
+    edge_v: Vec3,
+    normal: Vec3,
+) -> bool {
+    let weight = |q: Vec3| {
+        let to = q - p;
+        let d2 = to.length_squared().max(1e-6);
+        let cos = (-to / d2.sqrt()).dot(normal).max(1e-3);
+        d2 / cos
+    };
+    let centre = weight(center);
+    let mut corner = 0.0f32;
+    for (a, b) in [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+        corner = corner.max(weight(center + edge_u * a + edge_v * b));
+    }
+    corner > 10.0 * centre
+}
+
+/// The solid angle a rectangle (centre `center`, half-extent vectors `edge_u`
+/// and `edge_v`) subtends from `p`, as the sum of its two spherical triangles.
+fn rectangle_solid_angle(p: Vec3, center: Vec3, edge_u: Vec3, edge_v: Vec3) -> f32 {
+    let corner = |a: f32, b: f32| (center + edge_u * a + edge_v * b - p).normalize_or_zero();
+    let (p0, p1, p2, p3) =
+        (corner(-0.5, -0.5), corner(0.5, -0.5), corner(0.5, 0.5), corner(-0.5, 0.5));
+    spherical_triangle_area(p0, p1, p2) + spherical_triangle_area(p0, p2, p3)
+}
+
+/// The bounding cone of a rectangle from `p`: its axis and the cosine of its
+/// half angle (the farthest corner). `None` when `p` is on the plane.
+fn rectangle_cone(p: Vec3, center: Vec3, edge_u: Vec3, edge_v: Vec3) -> Option<(Vec3, f32)> {
+    let to = center - p;
+    let distance = to.length();
+    if distance < 1e-6 {
+        return None;
+    }
+    let axis = to / distance;
+    let mut cos_max = 1.0f32;
+    for (a, b) in [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+        let dir = (center + edge_u * a + edge_v * b - p).normalize_or_zero();
+        cos_max = cos_max.min(axis.dot(dir));
+    }
+    Some((axis, cos_max.clamp(-1.0, 1.0 - 1e-6)))
+}
+
+/// Sample a direction uniformly in the bounding cone of a rectangle and keep
+/// it only when it lands on the rectangle. Returns the direction, the distance
+/// to it and the density: uniform in the cone, `1 / Ω_cone`, for every
+/// accepted direction (a rejected sample contributes zero, so the cone's
+/// density - not the rectangle's solid angle - is the one MIS must use).
+fn sample_rectangle_solid_angle(
+    p: Vec3,
+    center: Vec3,
+    edge_u: Vec3,
+    edge_v: Vec3,
+    normal: Vec3,
+    u1: f32,
+    u2: f32,
+) -> Option<(Vec3, f32, f32)> {
+    let (axis, cos_max) = rectangle_cone(p, center, edge_u, edge_v)?;
+    // The emitting side only: `normal` points from the light into the scene.
+    if axis.dot(normal) >= 0.0 {
+        return None;
+    }
+    // Uniform in the cap: cos over [cos_max, 1], azimuth uniform.
+    let cos_theta = 1.0 - u1 * (1.0 - cos_max);
+    let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+    let phi = TAU * u2;
+    let (t, b) = sampling::onb(axis);
+    let wi = (t * phi.cos() + b * phi.sin()) * sin_theta + axis * cos_theta;
+    // Does it hit the rectangle?
+    let denom = wi.dot(normal);
+    if denom.abs() < 1e-9 {
+        return None;
+    }
+    let t_hit = (center - p).dot(normal) / denom;
+    if t_hit <= 1e-6 {
+        return None;
+    }
+    let rel = p + wi * t_hit - center;
+    if (rel.dot(edge_u) / edge_u.length_squared()).abs() > 0.5
+        || (rel.dot(edge_v) / edge_v.length_squared()).abs() > 0.5
+    {
+        return None;
+    }
+    Some((wi, t_hit, 1.0 / (TAU * (1.0 - cos_max))))
 }
 
 /// One emissive triangle in the light-sampling CDF: its slot in the BVH, its
@@ -653,6 +848,8 @@ struct Emitter {
 enum PreparedLightKind {
     /// A sphere: its radius softens the highlight and the shadow.
     Point { radius: f32 },
+    /// A point inside a cone: cosines of the outer and inner half angles.
+    Spot { radius: f32, cos_out: f32, cos_in: f32 },
     /// A rectangle: the two edge vectors and its emission normal.
     Area { edge_u: Vec3, edge_v: Vec3, normal: Vec3 },
     /// `dir` points toward the sun.
@@ -665,15 +862,26 @@ struct PreparedLight {
     dir: Vec3,
     color: Vec3,
     power: f32,
-    /// Selection weight and its cumulative sum over the lights.
+    /// Selection weight (power times colour), the base of the
+    /// contribution-aware pick.
     weight: f32,
-    cdf: f32,
 }
 
 fn prepare_light(light: &Light) -> PreparedLight {
     let color = sampling::srgb_to_linear(light.color);
     let kind = match light.kind {
         LightKind::Point => PreparedLightKind::Point { radius: light.radius.max(0.0) },
+        LightKind::Spot => {
+            // Blender's convention (as in Bob): a spot has the intensity of a
+            // point light of the same power, masked by the cone.
+            let half = (light.angle.clamp(0.0, 180.0) * 0.5).to_radians();
+            let blend = light.blend.clamp(0.0, 1.0);
+            PreparedLightKind::Spot {
+                radius: light.radius.max(0.0),
+                cos_out: half.cos(),
+                cos_in: (half * (1.0 - blend)).cos(),
+            }
+        }
         LightKind::Sun => PreparedLightKind::Sun,
         LightKind::Area => {
             let normal = light.dir.normalize_or(-Vec3::Z);
@@ -695,7 +903,6 @@ fn prepare_light(light: &Light) -> PreparedLight {
         color,
         power: light.power.max(0.0),
         weight: light.power.max(0.0) * color.max_element().max(1e-6),
-        cdf: 0.0,
     }
 }
 
@@ -880,16 +1087,20 @@ impl EnvDistribution {
 struct Prepared {
     bvh: Bvh,
     materials: Vec<Material>,
+    /// The colour maps the materials sample, in the slots `Material::texture`
+    /// indexes.
+    textures: Vec<Texture>,
     lights: Vec<PreparedLight>,
-    light_total: f32,
     /// Every emissive triangle, by emitted power.
     emitters: Vec<Emitter>,
-    /// The combined selection weight: analytic lights + emitters + sky.
-    select_total: f32,
-    sky_top: Vec3,
-    sky_horizon: Vec3,
-    sky_bottom: Vec3,
-    sky_strength: f32,
+    /// The summed selection weight of the emissive triangles.
+    emitter_total: f32,
+    /// The sky the scene sees (gradient or physical) with its sampling table.
+    sky: SkyModel,
+    /// Per triangle edge, the neighbour's face normal across a hard edge
+    /// (three per triangle, indexed by `Triangle::edge`); empty unless a
+    /// material rounds its edges.
+    edge_normals: Vec<Vec3>,
     /// The sky's selection weight (`4π * ∫ luminance dω`), 0 when it is black.
     sky_weight: f32,
     /// Luminance per `z` bin (the bin centres) and its cumulative sum: the
@@ -913,6 +1124,8 @@ struct Prepared {
     /// Post-process strengths on the linear frame (0 = off).
     bloom: f32,
     lens: f32,
+    /// RGBA output: colour is the mean of the rays that hit, alpha their share.
+    transparent: bool,
 }
 
 /// The three-band sky radiance along `dir`: horizon to top above the horizon,
@@ -926,11 +1139,84 @@ fn sky_color(top: Vec3, horizon: Vec3, bottom: Vec3, dir: Vec3) -> Vec3 {
     }
 }
 
+/// `smoothstep` of `x` over `[a, b]` (Bob's `smooth_step`).
+fn smooth_range(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Optical transmittance toward elevation cosine `z`: Rayleigh and Mie
+/// extinction (the Mie scaled by `k`, for light that scattered high up) and
+/// ozone, over a Kasten-Young air mass. Bob's `sky_tr`.
+fn sky_transmittance(haze: f32, z: f32, k: f32) -> Vec3 {
+    let z = z.max(0.0) * 800.0;
+    let air_mass = (z * z + 1601.0).sqrt() - z;
+    let rayleigh = Vec3::new(0.046, 0.108, 0.265);
+    let mie = Vec3::splat(0.023 * haze);
+    let ozone = Vec3::new(0.03, 0.035, 0.002);
+    let optical = (rayleigh + mie) * k + ozone;
+    let depth = optical * -air_mass;
+    Vec3::new(depth.x.exp(), depth.y.exp(), depth.z.exp())
+}
+
+/// The analytic sky: Bob's three-band gradient, or his physical clear-sky
+/// model when `physical` (the haze / Mie turbidity) is above zero.
+#[derive(Clone, Copy)]
+struct SkyModel {
+    top: Vec3,
+    horizon: Vec3,
+    bottom: Vec3,
+    strength: f32,
+    physical: f32,
+    sun_dir: Vec3,
+    sun_strength: f32,
+}
+
+impl SkyModel {
+    fn gradient(&self, dir: Vec3) -> Vec3 {
+        sky_color(self.top, self.horizon, self.bottom, dir) * self.strength
+    }
+
+    /// The sky along `dir`: the gradient, or single scattering (Rayleigh plus
+    /// a Henyey-Greenstein Mie phase) lit by the sun as seen through the air,
+    /// fading as the sun sinks into the Earth's shadow. The physical model
+    /// blends into the ground band below the horizon.
+    fn radiance(&self, dir: Vec3) -> Vec3 {
+        if self.physical <= 0.0 {
+            return self.gradient(dir);
+        }
+        let d = dir.normalize_or_zero();
+        let haze = self.physical;
+        let sun = self.sun_dir;
+        let cg = d.dot(sun).clamp(-1.0, 1.0);
+        let mie = 0.021 * haze;
+        let hg = 1.5776 - 1.52 * cg;
+        let pm = mie * 0.0337 / (hg * hg.sqrt()).max(1e-6);
+        let rayleigh = Vec3::new(0.046, 0.108, 0.265);
+        let scatter = rayleigh * (0.0597 * (1.0 + cg * cg)) + Vec3::splat(pm);
+        let extinction = rayleigh + Vec3::splat(mie * 1.1);
+        let view = sky_transmittance(haze, d.z, 1.0);
+        // Light scattered higher up crossed less air; a second, short path
+        // stands in for multiple scattering, which keeps the sky blue as the
+        // sun sets.
+        let k = 1.0 - d.z.clamp(0.0, 1.0);
+        let sun_air = sky_transmittance(haze, sun.z, k * k * k * k)
+            + sky_transmittance(haze, sun.z, 0.15) * 0.2;
+        let ratio =
+            Vec3::new(scatter.x / extinction.x, scatter.y / extinction.y, scatter.z / extinction.z);
+        let lit = ratio
+            * (Vec3::ONE - view)
+            * sun_air
+            * (4.0 * self.sun_strength * self.strength * smooth_range(-0.12, 0.0, sun.z));
+        lit.lerp(self.bottom * luminance(lit), (-d.z).max(0.0).sqrt())
+    }
+}
+
 impl Prepared {
     fn sky(&self, dir: Vec3) -> Vec3 {
         match &self.env {
-            Some(map) => map.sample(dir) * self.sky_strength,
-            None => sky_color(self.sky_top, self.sky_horizon, self.sky_bottom, dir) * self.sky_strength,
+            Some(map) => map.sample(dir) * self.sky.strength,
+            None => self.sky.radiance(dir),
         }
     }
 
@@ -986,13 +1272,77 @@ impl Prepared {
         1e-4 * (1.0 + p.length())
     }
 
+    /// The shading normal of a hit, rounded near hard edges: within `radius`
+    /// of an edge it turns toward the neighbouring face's normal, reaching the
+    /// mean of the two on the edge itself (Bob's rounded edges).
+    fn rounded_normal(&self, triangle: &Triangle, hit: &bvh::Hit, n: Vec3, radius: f32) -> Vec3 {
+        if radius <= 0.0 || triangle.edge == u32::MAX {
+            return n;
+        }
+        let double_area = triangle.double_area();
+        let opposite = triangle.opposite_edges();
+        let bary = [1.0 - hit.u - hit.v, hit.u, hit.v];
+        let mut n = n;
+        for k in 0..3 {
+            let neighbour = self.edge_normals[(triangle.edge as usize) * 3 + k];
+            if neighbour.length_squared() <= 0.0 {
+                continue;
+            }
+            // The distance from corner k's edge, in metres.
+            let distance = bary[k] * double_area / opposite[k].max(1e-30);
+            if distance < radius {
+                let s = 0.5 - 0.5 * distance / radius;
+                n = n.lerp(neighbour, s);
+            }
+        }
+        n.normalize_or_zero()
+    }
+
+    /// How much light `light` is expected to contribute at `p`: its power
+    /// times colour, over the squared distance (a sun is distance-free), and
+    /// zero outside a spot's cone. This is what next-event estimation picks
+    /// lights by - a light behind the point or far away rarely wins.
+    fn light_weight_at(&self, p: Vec3, light: &PreparedLight) -> f32 {
+        let to = light.at - p;
+        let mut weight = match light.kind {
+            PreparedLightKind::Sun => light.weight,
+            _ => light.weight / to.length_squared().max(1e-4),
+        };
+        if let PreparedLightKind::Spot { cos_out, cos_in, .. } = light.kind {
+            weight *= cone_factor(cos_out, cos_in, -to.normalize_or_zero(), light.dir);
+        }
+        weight
+    }
+
+    /// The summed selection weight of the analytic lights at `p`.
+    fn light_total_at(&self, p: Vec3) -> f32 {
+        self.lights.iter().map(|light| self.light_weight_at(p, light)).sum()
+    }
+
+    /// The total selection weight at `p`: the lights (contribution-aware),
+    /// the emissive triangles and the sky (both global).
+    fn select_total_at(&self, p: Vec3) -> f32 {
+        self.light_total_at(p) + self.emitter_total + self.sky_weight
+    }
+
+    /// The probability with which next-event estimation picks light `index`
+    /// at `p`. The BSDF-hit strategy weights against the same value, so the
+    /// two MIS strategies can never disagree.
+    fn light_select(&self, p: Vec3, index: usize) -> f32 {
+        let total = self.select_total_at(p);
+        if total <= 0.0 {
+            return 0.0;
+        }
+        self.light_weight_at(p, &self.lights[index]) / total
+    }
+
     /// Where a BSDF-sampled ray met an analytic light: the distance, which
     /// light and the point.
     fn intersect_lights(&self, origin: Vec3, dir: Vec3, min_t: f32) -> Option<LightHit> {
         let mut best: Option<LightHit> = None;
         for (index, light) in self.lights.iter().enumerate() {
             let t = match &light.kind {
-                PreparedLightKind::Point { radius } => {
+                PreparedLightKind::Point { radius } | PreparedLightKind::Spot { radius, .. } => {
                     // The same disk the NEE samples: through `at`, facing the
                     // shading point, of the effective radius.
                     let to_center = light.at - origin;
@@ -1056,7 +1406,18 @@ impl Prepared {
         let d = d2.sqrt();
         let wi = to / d;
         match &light.kind {
-            PreparedLightKind::Point { radius } => {
+            PreparedLightKind::Point { radius } | PreparedLightKind::Spot { radius, .. } => {
+                // A spot's cone masks the emission (its sampling density is
+                // still the disk's, so the mask is part of the integrand).
+                let cone = match &light.kind {
+                    PreparedLightKind::Spot { cos_out, cos_in, .. } => {
+                        cone_factor(*cos_out, *cos_in, -wi, light.dir)
+                    }
+                    _ => 1.0,
+                };
+                if cone <= 0.0 {
+                    return None;
+                }
                 let to_center = light.at - origin;
                 let center_distance = to_center.length().max(1e-4);
                 let axis = to_center / center_distance;
@@ -1067,7 +1428,7 @@ impl Prepared {
                 let cos_light = wi.dot(axis).max(1e-4);
                 // A uniform disk: p_A = 1 / (pi r^2), converted to solid angle.
                 let pdf = d2 / (PI * r * r * cos_light);
-                let emission = light.color * (light.power / (4.0 * PI * PI * r * r));
+                let emission = light.color * (light.power / (4.0 * PI * PI * r * r)) * cone;
                 Some((emission, pdf))
             }
             PreparedLightKind::Area { edge_u, edge_v, normal } => {
@@ -1076,7 +1437,15 @@ impl Prepared {
                     return None;
                 }
                 let area = edge_u.cross(*edge_v).length().max(1e-6);
-                let pdf = d2 / (area * cos_light);
+                // The density of whichever strategy the hybrid picks (the
+                // same rule direct() samples with).
+                let pdf = if sample_by_solid_angle(origin, light.at, *edge_u, *edge_v, *normal) {
+                    let (_, cos_max) =
+                        rectangle_cone(origin, light.at, *edge_u, *edge_v).unwrap_or((Vec3::Z, 1.0));
+                    1.0 / (TAU * (1.0 - cos_max)).max(1e-9)
+                } else {
+                    d2 / (area * cos_light)
+                };
                 let emission = light.color * (light.power / (PI * area));
                 Some((emission, pdf))
             }
@@ -1084,8 +1453,11 @@ impl Prepared {
         }
     }
 
-    fn trace<S: SampleSource>(&self, mut ray: Ray, sampler: &mut S, aov: &mut AovSample) -> Vec3 {
+    /// Trace one camera ray. Returns the radiance and whether the camera ray
+    /// hit anything at all (the alpha coverage of a transparent frame).
+    fn trace<S: SampleSource>(&self, mut ray: Ray, sampler: &mut S, aov: &mut AovSample) -> (Vec3, bool) {
         let mut radiance = Vec3::ZERO;
+        let mut covered = false;
         let mut throughput = Vec3::ONE;
         let bounces = self.bounces.max(1);
         *aov = AovSample::default();
@@ -1096,6 +1468,9 @@ impl Prepared {
         // MIS weight is one.
         let mut bsdf_pdf = 0.0f32;
         let mut bsdf_delta = false;
+        // The last surface vertex, for the per-point light selection of MIS
+        // (the ray origin is biased off it).
+        let mut last_p = Vec3::ZERO;
         // Only the indirect tail is clamped: the first vertex's direct light
         // and whatever the camera sees are left exact (Bob's `acc` clamp).
         let clamp = |c: Vec3, depth: usize| {
@@ -1113,7 +1488,7 @@ impl Prepared {
                         if let Some((emission, light_pdf)) =
                             self.light_emission(light, light_hit.point, ray.origin)
                         {
-                            let select = light.weight.max(1e-6) / self.select_total;
+                            let select = self.light_select(last_p, light_hit.light);
                             let weight = if bsdf_delta {
                                 1.0
                             } else {
@@ -1130,16 +1505,28 @@ impl Prepared {
                 // camera ray, which is not part of any MIS pair.
                 let mut weight = 1.0;
                 if depth > 0 && bsdf_pdf > 0.0 && !bsdf_delta && self.sky_weight > 0.0 {
-                    let select = self.sky_weight / self.select_total;
+                    let select = self.sky_weight / self.select_total_at(last_p);
                     weight = power_heuristic(bsdf_pdf, select * self.sky_pdf(ray.dir));
                 }
                 radiance += clamp(throughput * self.sky(ray.dir) * weight, depth);
                 break;
             };
             let triangle = &self.bvh.triangles()[hit.triangle as usize];
-            let material = &self.materials[triangle.material as usize];
+            if depth == 0 {
+                covered = true;
+            }
+            let base = &self.materials[triangle.material as usize];
+            let uv = hit.uv(triangle);
+            let material = base.shaded(&self.textures, uv);
+            let material = &material;
             let p = ray.at(hit.t);
-            let n = hit.normal(triangle, ray.dir);
+            last_p = p;
+            let n = self.rounded_normal(
+                triangle,
+                &hit,
+                hit.normal(triangle, ray.dir),
+                material.round,
+            );
             let ng = hit.geometric_normal(triangle);
             if n.length_squared() < 0.5 {
                 break;
@@ -1165,7 +1552,7 @@ impl Prepared {
                 if depth > 0 && bsdf_pdf > 0.0 && !bsdf_delta {
                     let area = triangle_area(triangle);
                     let select = (luminance(material.emission) * area).max(0.0)
-                        / self.select_total.max(1e-6);
+                        / self.select_total_at(last_p).max(1e-6);
                     let d2 = (p - ray.origin).length_squared().max(1e-12);
                     let cos_light = ray.dir.dot(ng).abs().max(1e-6);
                     let light_pdf = d2 / (cos_light * area.max(1e-6));
@@ -1238,7 +1625,7 @@ impl Prepared {
                 throughput /= q;
             }
         }
-        radiance
+        (radiance, covered)
     }
 
     /// Next-event estimation: one light, chosen by power, sampled directly.
@@ -1253,10 +1640,15 @@ impl Prepared {
         bias: f32,
         sampler: &mut S,
     ) -> Vec3 {
-        if self.select_total <= 0.0 {
+        // Contribution-aware selection: each light's weight here is its
+        // estimated contribution at this point, so a distant or behind-the-
+        // point light is rarely picked.
+        let light_total = self.light_total_at(p);
+        let select_total = light_total + self.emitter_total + self.sky_weight;
+        if select_total <= 0.0 {
             return Vec3::ZERO;
         }
-        let pick = sampler.next() * self.select_total;
+        let pick = sampler.next() * select_total;
 
         // The light sample's two numbers are drawn whatever the kind: a sun
         // has no position to sample and a triangle reuses them as barycentrics,
@@ -1266,15 +1658,21 @@ impl Prepared {
         // Radiance arriving from the light, the geometric term, the
         // solid-angle density of this sample and the selection probability of
         // the strategy that drew it, per kind.
-        let (wi, li, distance, light_pdf, select) = if pick < self.light_total {
-            let light = self
-                .lights
-                .iter()
-                .find(|light| light.cdf >= pick)
-                .unwrap_or_else(|| self.lights.last().unwrap());
-            let select = light.weight.max(1e-6) / self.select_total;
+        let (wi, li, distance, light_pdf, select) = if pick < light_total {
+            // The light whose running per-point weight passes the pick.
+            let mut running = 0.0;
+            let mut index = self.lights.len() - 1;
+            for (i, light) in self.lights.iter().enumerate() {
+                running += self.light_weight_at(p, light);
+                if running >= pick {
+                    index = i;
+                    break;
+                }
+            }
+            let light = &self.lights[index];
+            let select = self.light_weight_at(p, light) / select_total;
             let (wi, li, distance, light_pdf) = match &light.kind {
-                PreparedLightKind::Point { radius } => {
+                PreparedLightKind::Point { radius } | PreparedLightKind::Spot { radius, .. } => {
                     // A sphere light: sample its disk as seen from p, so the
                     // highlight has a real size instead of a delta spike.
                     let to_center = light.at - p;
@@ -1293,31 +1691,47 @@ impl Prepared {
                     };
                     (wi, emission / pdf, distance, pdf)
                 }
-                PreparedLightKind::Area { edge_u, edge_v, .. } => {
-                    let sample = light.at + *edge_u * (u1 - 0.5) + *edge_v * (u2 - 0.5);
-                    let to = sample - p;
-                    let distance = to.length().max(1e-4);
-                    let wi = to / distance;
-                    let Some((emission, pdf)) = self.light_emission(light, sample, p) else {
-                        return Vec3::ZERO;
-                    };
-                    (wi, emission / pdf, distance, pdf)
+                PreparedLightKind::Area { edge_u, edge_v, normal } => {
+                    if sample_by_solid_angle(p, light.at, *edge_u, *edge_v, *normal) {
+                        // Uniform in the bounding cone (rejection), for lights
+                        // so close that the area sampler's 1/d² tail is worse.
+                        let Some((wi, distance, pdf)) = sample_rectangle_solid_angle(
+                            p, light.at, *edge_u, *edge_v, *normal, u1, u2,
+                        ) else {
+                            return Vec3::ZERO;
+                        };
+                        let area = edge_u.cross(*edge_v).length().max(1e-6);
+                        let emission = light.color * (light.power / (PI * area));
+                        (wi, emission / pdf, distance, pdf)
+                    } else {
+                        // Uniform over the rectangle's area: the density is
+                        // proportional to the geometric term it cancels.
+                        let sample =
+                            light.at + *edge_u * (u1 - 0.5) + *edge_v * (u2 - 0.5);
+                        let to = sample - p;
+                        let distance = to.length().max(1e-4);
+                        let wi = to / distance;
+                        let Some((emission, pdf)) = self.light_emission(light, sample, p) else {
+                            return Vec3::ZERO;
+                        };
+                        (wi, emission / pdf, distance, pdf)
+                    }
                 }
                 PreparedLightKind::Sun => {
                     (light.dir, light.color * light.power, f32::INFINITY, 0.0)
                 }
             };
             (wi, li, distance, light_pdf, select)
-        } else if pick < self.select_total - self.sky_weight {
+        } else if pick < light_total + self.emitter_total {
             // An emissive triangle, sampled uniformly by area. Its emission is
             // two-sided, exactly as a BSDF hit shades it.
-            let pick = pick - self.light_total;
+            let pick = pick - light_total;
             let emitter = self
                 .emitters
                 .iter()
                 .find(|emitter| emitter.cdf >= pick)
                 .unwrap_or_else(|| self.emitters.last().unwrap());
-            let select = emitter.weight.max(1e-6) / self.select_total;
+            let select = emitter.weight.max(1e-6) / select_total;
             let triangle = &self.bvh.triangles()[emitter.triangle as usize];
             let a = Vec3::from(triangle.v[0]);
             let b = Vec3::from(triangle.v[1]);
@@ -1343,7 +1757,7 @@ impl Prepared {
             (wi, emission / light_pdf, distance, light_pdf, select)
         } else {
             // The sky, sampled proportionally to its luminance.
-            let select = self.sky_weight / self.select_total;
+            let select = self.sky_weight / select_total;
             let (wi, pdf) = self.sample_sky(u1, u2);
             let li = self.sky(wi) / pdf.max(1e-9);
             (wi, li, f32::INFINITY, pdf, select)
@@ -1379,7 +1793,7 @@ impl Prepared {
         // the image does not depend on the tiling.
         const TILE_ROWS: usize = 4;
         let tile = self.width * TILE_ROWS.min(self.height);
-        let mut frame = vec![(Vec3::ZERO, AovSample::default()); self.width * self.height];
+        let mut frame = vec![(Vec3::ZERO, AovSample::default(), 0.0); self.width * self.height];
         frame
             .par_chunks_mut(tile)
             .enumerate()
@@ -1390,35 +1804,40 @@ impl Prepared {
                 }
             });
         let mut pixels = Vec::with_capacity(frame.len());
+        let mut coverage = Vec::with_capacity(frame.len());
         let mut albedo = Vec::with_capacity(frame.len());
         let mut normal = Vec::with_capacity(frame.len());
-        for (radiance, aov) in frame {
+        for (radiance, aov, alpha) in frame {
             pixels.push(radiance);
+            coverage.push(alpha);
             if self.capture_aovs {
                 albedo.push(aov.albedo);
                 normal.push(aov.normal);
             }
         }
         // Bloom first, then the lens: the vignette darkens the glow's edges
-        // as a real lens would.
-        if self.bloom > 0.0 {
+        // as a real lens would. Transparent frames skip both, which would
+        // spread colour over pixels with alpha 0.
+        if self.bloom > 0.0 && !self.transparent {
             apply_bloom(&mut pixels, self.width, self.height, self.bloom);
         }
-        if self.lens > 0.0 {
+        if self.lens > 0.0 && !self.transparent {
             apply_lens(&mut pixels, self.width, self.height, self.lens);
         }
         Image {
             width: self.width,
             height: self.height,
             pixels,
+            alpha: self.transparent.then_some(coverage),
             aovs: self.capture_aovs.then(|| DenoiseAovs { albedo, normal }),
         }
     }
-    fn pixel(&self, x: usize, y: usize) -> (Vec3, AovSample) {
+    fn pixel(&self, x: usize, y: usize) -> (Vec3, AovSample, f32) {
         let spp = self.spp;
         let mut sum = Vec3::ZERO;
         let mut albedo = Vec3::ZERO;
         let mut normal = Vec3::ZERO;
+        let mut hits = 0usize;
         for sample in 0..spp {
             // Sobol points are scrambled in blocks of 64: each block is a full
             // net of its own, so the sequence index stays below the crate's
@@ -1443,12 +1862,31 @@ impl Prepared {
             };
             let ray = self.camera.ray(px, py, lens_x, lens_y);
             let mut aov = AovSample::default();
-            sum += self.trace(ray, &mut sampler, &mut aov);
-            albedo += aov.albedo;
-            normal += aov.normal;
+            let (radiance, covered) = self.trace(ray, &mut sampler, &mut aov);
+            if !self.transparent {
+                sum += radiance;
+                albedo += aov.albedo;
+                normal += aov.normal;
+            } else if covered {
+                // Transparent: the colour is the mean over the rays that hit,
+                // the alpha their share.
+                sum += radiance;
+                albedo += aov.albedo;
+                normal += aov.normal;
+                hits += 1;
+            }
         }
         let scale = 1.0 / spp as f32;
-        (sum * scale, AovSample { albedo: albedo * scale, normal: normal * scale })
+        if self.transparent {
+            let norm = 1.0 / hits.max(1) as f32;
+            (
+                sum * norm,
+                AovSample { albedo: albedo * norm, normal: normal * norm },
+                hits as f32 * scale,
+            )
+        } else {
+            (sum * scale, AovSample { albedo: albedo * scale, normal: normal * scale }, 1.0)
+        }
     }
 }
 
@@ -1483,14 +1921,59 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
     let has_bounds = lo.x.is_finite() && hi.x.is_finite();
     let (lo, hi) = if has_bounds { (lo, hi) } else { (Vec3::splat(-0.5), Vec3::splat(0.5)) };
 
-    let camera = prepare_camera(&scene.camera, lo, hi, aspect);
+    let camera = prepare_camera(&scene.camera, lo, hi, aspect, scene.settings.view);
 
     // Materials and triangles: one material slot per mesh, plus the ground.
+    // Colour maps load once per distinct path; a failed load stays white so
+    // the material colour shows through, and the slot order is unchanged.
+    let mut texture_paths: Vec<String> = Vec::new();
+    for mesh in meshes {
+        if let Some(path) = &mesh.surface.texture {
+            if !texture_paths.contains(path) {
+                texture_paths.push(path.clone());
+            }
+        }
+    }
+    let textures: Vec<Texture> = texture_paths
+        .iter()
+        .map(|path| match Texture::load(path) {
+            Ok(texture) => texture,
+            Err(error) => {
+                eprintln!("warning: texture {error}; using the material colour");
+                Texture::white()
+            }
+        })
+        .collect();
     let mut materials = Vec::new();
     let mut triangles = Vec::new();
+    // Rounded-edge records: three neighbour normals per triangle edge.
+    let mut edge_normals: Vec<Vec3> = Vec::new();
     for mesh in meshes {
         let slot = materials.len() as u32;
-        materials.push(Material::prepare(&mesh.surface));
+        // render(round=) is the default for materials without their own.
+        let mut surface = mesh.surface.clone();
+        if surface.round <= 0.0 {
+            surface.round = scene.settings.round;
+        }
+        materials.push(Material::prepare(&surface, &texture_paths));
+        let base = triangles.len();
+        // Welded corner ids of each pushed triangle, for edge pairing.
+        let mut corners: Vec<[u32; 3]> = Vec::new();
+        let mut weld: std::collections::HashMap<[i64; 3], u32> = std::collections::HashMap::new();
+        let welded: Vec<u32> = mesh
+            .geometry
+            .positions
+            .iter()
+            .map(|position| {
+                let key = [
+                    (position.x as f64 * 1e6).round() as i64,
+                    (position.y as f64 * 1e6).round() as i64,
+                    (position.z as f64 * 1e6).round() as i64,
+                ];
+                let next = weld.len() as u32;
+                *weld.entry(key).or_insert(next)
+            })
+            .collect();
         let indices = &mesh.geometry.indices;
         for triangle in indices.chunks_exact(3) {
             let (a, b, c) =
@@ -1504,6 +1987,15 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
             let normal = |i: usize| {
                 mesh.geometry.normals.get(i).copied().unwrap_or(Vec3::ZERO)
             };
+            // The UV channel when the geometry carries one, box projection
+            // otherwise (a mesh rebuilt by a boolean).
+            let uv = |i: usize| {
+                mesh.geometry
+                    .uvs
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| geom::box_uv(mesh.geometry.positions[i], normal(i)))
+            };
             triangles.push(Triangle::new(
                 [
                     mesh.geometry.positions[a],
@@ -1511,13 +2003,46 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
                     mesh.geometry.positions[c],
                 ],
                 [normal(a), normal(b), normal(c)],
+                [uv(a), uv(b), uv(c)],
                 slot,
             ));
+            corners.push([welded[a], welded[b], welded[c]]);
+        }
+        // Rounded edges: pair each triangle edge with its neighbour (by
+        // welded position) and keep the neighbour's face normal per corner.
+        if materials[slot as usize].round > 0.0 {
+            let edge_base = edge_normals.len() as u32;
+            edge_normals.extend(std::iter::repeat_n(Vec3::ZERO, corners.len() * 3));
+            let mut pairs: std::collections::HashMap<(u32, u32), (usize, usize)> =
+                std::collections::HashMap::new();
+            for (i, corner) in corners.iter().enumerate() {
+                for k in 0..3 {
+                    let (a, b) = (corner[(k + 1) % 3], corner[(k + 2) % 3]);
+                    let key = if a < b { (a, b) } else { (b, a) };
+                    match pairs.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(entry) => {
+                            let (j, jk) = *entry.get();
+                            let here = triangles[base + i].face_normal();
+                            let there = triangles[base + j].face_normal();
+                            edge_normals[(edge_base as usize + i) * 3 + k] = there;
+                            edge_normals[(edge_base as usize + j) * 3 + jk] = here;
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert((i, k));
+                        }
+                    }
+                }
+            }
+            for (i, triangle) in triangles[base..].iter_mut().enumerate() {
+                triangle.edge = edge_base + i as u32;
+            }
         }
     }
 
     // The ground: a big plane under the lowest part (or z = 0 with no parts).
-    let ground_enabled = scene.ground.enabled && scene.settings.ground;
+    // A transparent frame has no ground or backdrop: alpha is camera coverage.
+    let ground_enabled =
+        scene.ground.enabled && scene.settings.ground && !scene.settings.transparent;
     if ground_enabled {
         let z = if has_bounds { lo.z - 1e-4 } else { -1e-4 };
         let extent = if has_bounds {
@@ -1526,12 +2051,15 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
             10.0
         };
         let slot = materials.len() as u32;
-        materials.push(Material::prepare(&Surface {
-            color: scene.ground.color,
-            metallic: scene.ground.metallic,
-            roughness: scene.ground.roughness,
-            ..Surface::default()
-        }));
+        materials.push(Material::prepare(
+            &Surface {
+                color: scene.ground.color,
+                metallic: scene.ground.metallic,
+                roughness: scene.ground.roughness,
+                ..Surface::default()
+            },
+            &texture_paths,
+        ));
         let corners = [
             Vec3::new(-extent, -extent, z),
             Vec3::new(extent, -extent, z),
@@ -1542,38 +2070,55 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
             triangles.push(Triangle::new(
                 [corners[a], corners[b], corners[c]],
                 [Vec3::Z; 3],
+                [corners[a], corners[b], corners[c]].map(|corner| geom::box_uv(corner, Vec3::Z)),
                 slot,
             ));
         }
     }
 
+    // The sky the scene sees: the gradient, or Bob's physical model.
+    let mut sky = SkyModel {
+        top: sampling::srgb_to_linear(scene.world.top),
+        horizon: sampling::srgb_to_linear(scene.world.horizon),
+        bottom: sampling::srgb_to_linear(scene.world.bottom),
+        strength: scene.world.strength.max(0.0),
+        physical: scene.world.physical.max(0.0),
+        sun_dir: scene.world.sun_dir.normalize_or(Vec3::Z),
+        sun_strength: scene.world.sun_strength.max(0.0),
+    };
+
     // Lights: the script's, plus the world sun when it is on. A scene with
     // neither gets a default sun so an unlit script still renders.
     let mut lights: Vec<PreparedLight> = scene.lights.iter().map(prepare_light).collect();
     if scene.world.sun_strength > 0.0 {
-        lights.push(prepare_light(&Light {
+        let mut sun = prepare_light(&Light {
             kind: LightKind::Sun,
             dir: scene.world.sun_dir.normalize_or(Vec3::Z),
             color: scene.world.sun_color,
             power: scene.world.sun_strength,
             ..Light::default()
-        }));
+        });
+        if sky.physical > 0.0 {
+            // A physical sky reddens its sun through the same air the sky
+            // scatters in, and it sets below the horizon.
+            sun.color *= sky_transmittance(sky.physical, sky.sun_dir.z, 1.0)
+                * smooth_range(-0.03, 0.01, sky.sun_dir.z);
+        }
+        lights.push(sun);
     }
-    if lights.is_empty() {
-        lights.push(prepare_light(&Light {
-            kind: LightKind::Sun,
-            dir: scene.world.sun_dir.normalize_or(Vec3::Z),
-            color: scene.world.sun_color,
-            power: 3.0,
-            ..Light::default()
-        }));
+    // Bob's studio rig: on request, or when nothing lights the scene and the
+    // world is still the default (an unlit script gets a shaped part instead
+    // of a flat sun). The default sky dims so the rig shapes it.
+    let auto_rig =
+        scene.lights.is_empty() && scene.world.sun_strength <= 0.0 && !scene.world.set;
+    if scene.settings.studio || auto_rig {
+        if !scene.world.set {
+            sky.strength *= 0.3;
+        }
+        for rig_light in studio_rig(lo, hi) {
+            lights.push(prepare_light(&rig_light));
+        }
     }
-    let mut total = 0.0;
-    for light in &mut lights {
-        total += light.weight;
-        light.cdf = total;
-    }
-
     // Emissive triangles are samplable lights too, by emitted power. They are
     // already visible to BSDF rays through the BVH; this CDF lets NEE reach
     // them directly, which is the variance win (the mean is unchanged: the
@@ -1608,17 +2153,24 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
 
     // The sky as a light: a 64-bin luminance table over z (uniform azimuth),
     // so NEE can aim at it and MIS can weight the misses.
-    let sky_top = sampling::srgb_to_linear(scene.world.top);
-    let sky_horizon = sampling::srgb_to_linear(scene.world.horizon);
-    let sky_bottom = sampling::srgb_to_linear(scene.world.bottom);
-    let sky_strength = scene.world.strength.max(0.0);
     let dz = 2.0 / SKY_BINS as f32;
     let mut sky_l = [0.0f32; SKY_BINS];
     for (bin, value) in sky_l.iter_mut().enumerate() {
         let z = -1.0 + (bin as f32 + 0.5) * dz;
-        *value = luminance(
-            sky_color(sky_top, sky_horizon, sky_bottom, Vec3::new(0.0, 0.0, z)) * sky_strength,
-        );
+        if sky.physical > 0.0 {
+            // The physical sky depends on the azimuth from the sun: average a
+            // few directions per band so the 1D table still guides NEE.
+            const AZIMUTHS: usize = 8;
+            let r = (1.0 - z * z).max(0.0).sqrt();
+            let mut sum = 0.0;
+            for a in 0..AZIMUTHS {
+                let phi = a as f32 / AZIMUTHS as f32 * TAU;
+                sum += luminance(sky.radiance(Vec3::new(r * phi.cos(), r * phi.sin(), z)));
+            }
+            *value = sum / AZIMUTHS as f32;
+        } else {
+            *value = luminance(sky.gradient(Vec3::new(0.0, 0.0, z)));
+        }
     }
     let sky_l_total: f32 = sky_l.iter().sum();
     let mut sky_cdf = [0.0f32; SKY_BINS];
@@ -1646,14 +2198,12 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
     let prepared = Prepared {
         bvh: Bvh::new(triangles),
         materials,
+        textures,
         lights,
-        light_total: total,
         emitters,
-        select_total: total + emitter_total + sky_weight,
-        sky_top,
-        sky_horizon,
-        sky_bottom,
-        sky_strength,
+        emitter_total,
+        edge_normals,
+        sky,
         sky_weight,
         sky_l,
         sky_l_total,
@@ -1671,6 +2221,7 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         capture_aovs: scene.settings.denoise,
         bloom: scene.settings.bloom.max(0.0),
         lens: scene.settings.lens.max(0.0),
+        transparent: scene.settings.transparent,
     };
     prepared
 }
@@ -1688,14 +2239,50 @@ pub fn render_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Image {
     }
 }
 
-fn prepare_camera(camera: &Camera, lo: Vec3, hi: Vec3, aspect: f32) -> PreparedCamera {
+/// Default three-point studio rig, scaled to the scene (Bob's `studio_rig`):
+/// a warm key, a dim cool fill and a white rim, all soft area lights.
+fn studio_rig(lo: Vec3, hi: Vec3) -> Vec<Light> {
+    let center = (lo + hi) * 0.5;
+    let r = ((hi - lo).length() * 0.5).max(0.1);
+    let mk = |offset: Vec3, power: f32, size: f32, color: [f32; 3]| {
+        let at = center + offset * r;
+        Light {
+            kind: LightKind::Area,
+            at,
+            dir: (center - at).normalize_or(-Vec3::Z),
+            color,
+            power,
+            size: (size, 0.0),
+            radius: 0.0,
+            angle: 60.0,
+            blend: 0.2,
+        }
+    };
+    let s = r * r;
+    vec![
+        mk(Vec3::new(-2.2, -2.6, 2.8), 100.0 * s, r * 1.6, [1.0, 0.96, 0.9]),
+        mk(Vec3::new(3.0, -1.6, 1.2), 25.0 * s, r * 2.0, [0.85, 0.9, 1.0]),
+        mk(Vec3::new(0.6, 3.0, 2.4), 60.0 * s, r * 1.2, [1.0, 1.0, 1.0]),
+    ]
+}
+
+fn prepare_camera(camera: &Camera, lo: Vec3, hi: Vec3, aspect: f32, view: usize) -> PreparedCamera {
     let center = (lo + hi) * 0.5;
     let radius = ((hi - lo).length() * 0.5).max(1e-3);
     let half = (camera.fov.clamp(1.0, 180.0)).to_radians() * 0.5;
     let (pos, target) = if camera.set {
         (camera.eye, camera.look)
     } else {
-        let dir = Vec3::new(1.0, -1.35, 0.95).normalize();
+        // Bob's view presets: iso front back left right top.
+        let dir = match view {
+            1 => Vec3::new(0.0, -1.0, 0.0),
+            2 => Vec3::new(0.0, 1.0, 0.0),
+            3 => Vec3::new(-1.0, 0.0, 0.0),
+            4 => Vec3::new(1.0, 0.0, 0.0),
+            5 => Vec3::new(0.0, -0.001, 1.0),
+            _ => Vec3::new(1.0, -1.35, 0.95),
+        }
+        .normalize();
         // Fit the vertical field (or the horizontal one in portrait).
         let fit = if aspect < 1.0 { (half.tan() * aspect).atan() } else { half };
         let distance = radius / fit.sin().max(1e-4) * 1.08;
@@ -1791,6 +2378,95 @@ mod tests {
         assert_eq!(a.pixels, b.pixels);
     }
 
+    /// A flat-colour PNG written to a temp file; returns its path.
+    fn flat_texture(name: &str, value: u8) -> std::path::PathBuf {
+        let path = std::env::temp_dir()
+            .join(format!("bobe-render-tex-{}-{name}.png", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 2, 2);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[value; 12]).unwrap();
+        writer.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn a_flat_texture_matches_the_same_flat_colour() {
+        // A flat map times white is the map's colour: the same image as the
+        // material colour the map encodes.
+        let value = 128u8;
+        let path = flat_texture("grey", value);
+        let scene = simple_scene();
+        let sphere = geom::sphere_mesh_rings(0.5, 16, 12);
+        let s = value as f32 / 255.0;
+        let plain = render_scene(
+            &scene,
+            &[MeshSource { geometry: &sphere, surface: Surface { color: [s, s, s], ..Surface::default() } }],
+        );
+        let textured = render_scene(
+            &scene,
+            &[MeshSource {
+                geometry: &sphere,
+                surface: Surface {
+                    color: [1.0, 1.0, 1.0],
+                    texture: Some(path.to_string_lossy().into_owned()),
+                    ..Surface::default()
+                },
+            }],
+        );
+        std::fs::remove_file(&path).ok();
+        for (a, b) in plain.pixels.iter().zip(&textured.pixels) {
+            assert!((*a - *b).abs().max_element() < 1e-4, "{a:?} vs {b:?}");
+        }
+    }
+
+    #[test]
+    fn texture_coordinates_come_from_the_geometry() {
+        // A 2x2 checker: any change of UV shows.
+        let path = std::env::temp_dir()
+            .join(format!("bobe-render-checker-{}.png", std::process::id()));
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 2, 2);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255])
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let scene = simple_scene();
+        let surface = Surface {
+            color: [1.0, 1.0, 1.0],
+            texture: Some(path.to_string_lossy().into_owned()),
+            ..Surface::default()
+        };
+        let plane = geom::box_mesh(2.0, 2.0, 0.01, None);
+        let boxed = render_scene(&scene, &[MeshSource { geometry: &plane, surface: surface.clone() }]);
+        // The same mesh with its UVs stretched four times in u: a different image.
+        let mut stretched = plane.clone();
+        for uv in &mut stretched.uvs {
+            uv.x *= 4.0;
+        }
+        let stretched =
+            render_scene(&scene, &[MeshSource { geometry: &stretched, surface: surface.clone() }]);
+        // Without a UV channel the renderer box-projects, matching the original.
+        let mut bare = plane.clone();
+        bare.uvs.clear();
+        let bare = render_scene(&scene, &[MeshSource { geometry: &bare, surface }]);
+        std::fs::remove_file(&path).ok();
+        assert!(
+            boxed.pixels.iter().zip(&stretched.pixels).any(|(a, b)| (*a - *b).abs().max_element() > 1e-3),
+            "stretched uvs should change the image"
+        );
+        for (a, b) in boxed.pixels.iter().zip(&bare.pixels) {
+            assert!((*a - *b).abs().max_element() < 1e-5, "the fallback is the box projection");
+        }
+    }
+
     #[test]
     fn renders_are_identical_across_thread_counts() {
         // Every pixel owns its sampler, so the tiling must not change values.
@@ -1802,6 +2478,629 @@ mod tests {
         scene.settings.threads = 2;
         let two = render_scene(&scene, &mesh);
         assert_eq!(one.pixels, two.pixels);
+    }
+
+    #[test]
+    fn the_physical_sky_scatters_blue_and_reddens_at_sunset() {
+        let day = SkyModel {
+            top: Vec3::ZERO,
+            horizon: Vec3::ZERO,
+            bottom: Vec3::ZERO,
+            strength: 1.0,
+            physical: 2.0,
+            sun_dir: Vec3::new(0.4, -0.5, 0.75).normalize(),
+            sun_strength: 3.0,
+        };
+        // A clear midday zenith is blue, not red.
+        let zenith = day.radiance(Vec3::Z);
+        assert!(zenith.z > zenith.x * 1.5, "a clear sky is blue: {zenith:?}");
+        // At the sun's elevation the glow toward it beats the opposite azimuth.
+        let elevation = day.sun_dir.z;
+        let r = (1.0 - elevation * elevation).max(0.0).sqrt();
+        let az = day.sun_dir.truncate().normalize_or(glam::Vec2::X);
+        let toward = day.radiance(Vec3::new(az.x * r, az.y * r, elevation));
+        let away = day.radiance(Vec3::new(-az.x * r, -az.y * r, elevation));
+        assert!(luminance(toward) > luminance(away), "{toward:?} vs {away:?}");
+        // Near sunset the horizon toward the sun is warm (red over blue).
+        let sunset = SkyModel { sun_dir: Vec3::new(1.0, 0.0, 0.02).normalize(), ..day };
+        let horizon = sunset.radiance(Vec3::new(1.0, 0.0, 0.05).normalize());
+        assert!(horizon.x > horizon.z, "a sunset horizon is warm: {horizon:?}");
+        // Thick air at the horizon removes more light, and more blue, than
+        // the thin air overhead.
+        let low = sky_transmittance(2.0, 0.0, 1.0);
+        let high = sky_transmittance(2.0, 1.0, 1.0);
+        assert!(low.max_element() < high.max_element(), "{low:?} {high:?}");
+        assert!(low.z / low.x < high.z / high.x, "blue is scattered out first");
+        // physical = 0 is the plain gradient.
+        let gradient = SkyModel { physical: 0.0, ..day };
+        let dir = Vec3::new(0.3, 0.2, 0.9).normalize();
+        assert_eq!(gradient.radiance(dir), gradient.gradient(dir));
+    }
+
+    #[test]
+    fn a_physical_sky_renders_blue_above_the_horizon() {
+        let mut scene = Scene::default();
+        scene.settings.width = 8;
+        scene.settings.height = 6;
+        scene.settings.spp = 1;
+        scene.settings.ground = false;
+        scene.world.physical = 2.0;
+        scene.world.sun_dir = Vec3::new(0.2, -0.3, 0.8).normalize();
+        scene.world.sun_strength = 3.0;
+        // Looking along +Y with +Z up: the top row of the frame sees the sky.
+        scene.camera = Camera {
+            eye: Vec3::new(0.0, 0.0, 1.0),
+            look: Vec3::new(0.0, 1.0, 1.0),
+            fov: 90.0,
+            ..Camera::default()
+        };
+        let image = render_scene(&scene, &[]);
+        let top = image.pixels[0];
+        assert!(luminance(top) > 1e-4, "the physical sky is black: {top:?}");
+        assert!(top.z > top.x, "a clear daytime sky is blue: {top:?}");
+    }
+
+    #[test]
+    fn a_spot_light_lights_only_its_cone() {
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.world.strength = 0.0;
+        scene.lights.push(Light {
+            kind: LightKind::Spot,
+            at: Vec3::new(0.0, 0.0, 2.0),
+            dir: Vec3::NEG_Z,
+            power: 100.0,
+            angle: 30.0,
+            blend: 0.2,
+            ..Light::default()
+        });
+        let prepared = prepare_scene(&scene, &[]);
+        let material = Material::prepare(&Surface::default(), &[]);
+        let (n, v) = (Vec3::Z, Vec3::Z);
+        let mut rng = Rng::new(7);
+        let mut inside = 0.0;
+        let mut outside = 0.0;
+        for _ in 0..200 {
+            inside += luma(prepared.direct(Vec3::ZERO, n, v, &material, 1e-4, &mut rng));
+            outside += luma(prepared.direct(
+                Vec3::new(1.5, 0.0, 0.0),
+                n,
+                v,
+                &material,
+                1e-4,
+                &mut rng,
+            ));
+        }
+        assert!(inside > 0.0, "the cone's axis is lit");
+        assert_eq!(outside, 0.0, "beyond the cone there is no light");
+    }
+
+    #[test]
+    fn a_wide_spot_is_a_point_light() {
+        // angle 180 with blend 0 masks nothing in the upper hemisphere, and the
+        // disk sampling is the same, so the two estimates agree exactly.
+        let light = |kind| Light {
+            kind,
+            at: Vec3::new(0.2, -0.3, 2.0),
+            power: 50.0,
+            angle: 180.0,
+            blend: 0.0,
+            ..Light::default()
+        };
+        let estimate = |kind| {
+            let mut scene = Scene::default();
+            scene.settings.ground = false;
+            scene.world.strength = 0.0;
+            scene.lights.push(light(kind));
+            let prepared = prepare_scene(&scene, &[]);
+            let material = Material::prepare(&Surface::default(), &[]);
+            let mut rng = Rng::new(11);
+            let mut sum = 0.0;
+            for _ in 0..100 {
+                sum += luma(prepared.direct(Vec3::ZERO, Vec3::Z, Vec3::Z, &material, 1e-4, &mut rng));
+            }
+            sum
+        };
+        let spot = estimate(LightKind::Spot);
+        let point = estimate(LightKind::Point);
+        assert!(point > 0.0);
+        assert!((spot - point).abs() < 1e-6 * point.max(1.0), "{spot} vs {point}");
+    }
+
+    #[test]
+    fn transparent_output_has_coverage_alpha() {
+        let mut scene = Scene::default();
+        scene.settings.width = 16;
+        scene.settings.height = 12;
+        scene.settings.spp = 4;
+        scene.settings.ground = false;
+        scene.settings.transparent = true;
+        let cube = geom::box_mesh(1.0, 1.0, 1.0, None);
+        let meshes = [MeshSource { geometry: &cube, surface: Surface::default() }];
+        let image = render_scene(&scene, &meshes);
+        let alpha = image.alpha.as_ref().expect("transparent frames carry alpha");
+        assert_eq!(alpha.len(), 16 * 12);
+        // The centre is covered, a corner is not.
+        assert_eq!(alpha[6 * 16 + 8], 1.0);
+        assert_eq!(alpha[0], 0.0);
+        assert!(image.pixels[6 * 16 + 8].max_element() > 0.0, "the part is shaded");
+        assert_eq!(image.pixels[0], Vec3::ZERO, "an uncovered pixel is clear");
+
+        // The PNG is RGBA.
+        let path = std::env::temp_dir().join(format!("bobe-alpha-{}.png", std::process::id()));
+        image.save_png(&path, 0.0, Tonemap::None).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(bytes[25], 6, "colour type 6 is RGBA");
+
+        // Without transparent= the frame is opaque RGB.
+        let mut opaque_scene = scene.clone();
+        opaque_scene.settings.transparent = false;
+        let opaque = render_scene(&opaque_scene, &meshes);
+        assert!(opaque.alpha.is_none());
+        // A fully covered pixel is the same estimator as the opaque render
+        // (same samples, all of them counted), so it matches exactly.
+        let centre = 6 * 16 + 8;
+        assert_eq!(opaque.pixels[centre], image.pixels[centre]);
+    }
+
+    #[test]
+    #[ignore = "measurement: renders two 512-spp references; run with --ignored --nocapture"]
+    fn spot_light_measurement() {
+        // A spot is a point light masked by a cone: its noise must measure
+        // like the point light's, against each one's own 512-spp reference.
+        let sphere = geom::sphere_mesh_rings(0.5, 32, 24);
+        let plane = geom::box_mesh(6.0, 6.0, 0.05, Some(-0.05));
+        let meshes = [
+            MeshSource {
+                geometry: &sphere,
+                surface: Surface { color: [0.9, 0.2, 0.2], roughness: 0.4, ..Surface::default() },
+            },
+            MeshSource {
+                geometry: &plane,
+                surface: Surface { color: [0.7, 0.7, 0.72], roughness: 0.8, ..Surface::default() },
+            },
+        ];
+        let mut measured = Vec::new();
+        for (label, kind) in [("point", LightKind::Point), ("spot", LightKind::Spot)] {
+            let mut scene = measurement_scene();
+            scene.settings.denoise = false;
+            scene.lights.clear();
+            scene.lights.push(Light {
+                kind,
+                at: Vec3::new(-1.5, -2.0, 3.0),
+                dir: Vec3::new(0.4, 0.5, -0.7).normalize(),
+                power: 120.0,
+                radius: 0.5,
+                angle: 50.0,
+                blend: 0.25,
+                ..Light::default()
+            });
+            let (width, height) = (scene.settings.width, scene.settings.height);
+            let mut reference_scene = scene.clone();
+            reference_scene.settings.spp = 512;
+            reference_scene.settings.seed = 999;
+            let reference =
+                displayed(&render_scene(&reference_scene, &meshes), 0.0, Tonemap::Aces);
+            let test = displayed(&render_scene(&scene, &meshes), 0.0, Tonemap::Aces);
+            let (db, rms) = (psnr(&test, &reference), flat_rms(&test, &reference, width, height));
+            println!("{label} 64 spp: {db:.2} dB, flat RMS {rms:.4}");
+            measured.push(db);
+        }
+        let (point, spot) = (measured[0], measured[1]);
+        assert!(
+            (spot - point).abs() < 1.5,
+            "the spot should measure like the point light: {spot:.2} vs {point:.2} dB"
+        );
+    }
+
+    #[test]
+    fn rectangle_solid_angle_matches_its_area_integral() {
+        // A 1x1 rectangle 3 m away, head on: Ω ≈ A cos / d² = 1/9.
+        let center = Vec3::new(0.0, 0.0, 3.0);
+        let (edge_u, edge_v) = (Vec3::X, Vec3::Y);
+        let omega = rectangle_solid_angle(Vec3::ZERO, center, edge_u, edge_v);
+        assert!((omega - 1.0 / 9.0).abs() < 0.01, "{omega}");
+        // The exact spherical value against direct integration over the area.
+        let steps = 160;
+        let mut sum = 0.0f64;
+        for i in 0..steps {
+            for j in 0..steps {
+                let x = (i as f32 + 0.5) / steps as f32 - 0.5;
+                let y = (j as f32 + 0.5) / steps as f32 - 0.5;
+                let to = center + edge_u * x + edge_v * y;
+                let d2 = to.length_squared();
+                let cos = to.z.abs() / to.length();
+                sum += (cos / d2) as f64 * (1.0 / (steps * steps) as f64);
+            }
+        }
+        assert!((omega as f64 - sum).abs() < sum * 0.01, "{omega} vs {sum}");
+    }
+
+    #[test]
+    fn solid_angle_area_sampling_is_uniform_and_hits_the_rectangle() {
+        // A rectangle 3 m away, seen head on.
+        let center = Vec3::new(0.0, 0.0, 3.0);
+        let (edge_u, edge_v, normal) = (Vec3::X, Vec3::Y, Vec3::NEG_Z);
+        let omega = rectangle_solid_angle(Vec3::ZERO, center, edge_u, edge_v);
+        let (_, cos_max) = rectangle_cone(Vec3::ZERO, center, edge_u, edge_v).unwrap();
+        let cone = TAU * (1.0 - cos_max);
+        let mut rng = Rng::new(3);
+        let count = 20_000;
+        let mut accepted = 0;
+        for _ in 0..count {
+            let (u1, u2) = (rng.f32(), rng.f32());
+            if let Some((wi, distance, pdf)) =
+                sample_rectangle_solid_angle(Vec3::ZERO, center, edge_u, edge_v, normal, u1, u2)
+            {
+                accepted += 1;
+                // Every accepted direction carries the cone's density.
+                assert!((pdf - 1.0 / cone).abs() < 1e-3, "{pdf} vs {}", 1.0 / cone);
+                // And really hits the rectangle at that distance.
+                let x = wi * distance;
+                assert!((x.z - 3.0).abs() < 1e-3, "{x:?}");
+                assert!(x.x.abs() <= 0.5 + 1e-3 && x.y.abs() <= 0.5 + 1e-3, "{x:?}");
+            }
+        }
+        // The accepted share is the rectangle's solid angle over the cone's.
+        let expected = omega / cone;
+        let rate = accepted as f32 / count as f32;
+        assert!((rate - expected).abs() < 0.02, "{rate} vs {expected}");
+        // Behind the emitting side nothing is sampled.
+        assert!(
+            sample_rectangle_solid_angle(Vec3::new(0.0, 0.0, 6.0), center, edge_u, edge_v, normal, 0.5, 0.5)
+                .is_none()
+        );
+    }
+
+    /// Solid-angle light sampling against the old uniform-area sampling on a
+    /// large, close light over a grazing surface: the case the `dist²/cos`
+    /// term blows up. Both estimate the same direct-light integral.
+    ///
+    /// `cargo test --lib solid_angle_sampling_measures -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement: prints the variance of both light-sampling estimators"]
+    fn solid_angle_sampling_measures_less_noise_than_area_sampling() {
+        // (label, light centre, light normal, surface normal, light size)
+        let cases = [
+            ("close facing", Vec3::new(0.0, 0.0, 1.2), Vec3::NEG_Z, Vec3::Z, 2.0),
+            ("very close large", Vec3::new(0.0, 0.0, 0.3), Vec3::NEG_Z, Vec3::Z, 4.0),
+            ("close edge-on", Vec3::new(1.5, 0.0, 0.6), Vec3::NEG_X, Vec3::Z, 2.0),
+            ("mid facing", Vec3::new(0.0, 0.0, 3.0), Vec3::NEG_Z, Vec3::Z, 1.0),
+            ("mid grazing surface", Vec3::new(0.0, 0.0, 3.0), Vec3::NEG_Z, Vec3::new(0.9, 0.0, 0.436).normalize(), 1.0),
+        ];
+        let mut ratios = Vec::new();
+        for (label, at, light_dir, n, size) in cases {
+            let mut scene = Scene::default();
+            scene.settings.ground = false;
+            scene.world.strength = 0.0;
+            scene.lights.push(Light {
+                kind: LightKind::Area,
+                at,
+                dir: light_dir,
+                power: 100.0,
+                size: (size, size),
+                ..Light::default()
+            });
+            let prepared = prepare_scene(&scene, &[]);
+            let light = &prepared.lights[0];
+            let (edge_u, edge_v, normal) = match &light.kind {
+                PreparedLightKind::Area { edge_u, edge_v, normal } => (*edge_u, *edge_v, *normal),
+                _ => unreachable!(),
+            };
+            let area = edge_u.cross(edge_v).length();
+            let emission = light.color * (light.power / (PI * area));
+            let material = Material::prepare(
+                &Surface { color: [0.7, 0.7, 0.7], roughness: 0.3, ..Surface::default() },
+                &[],
+            );
+            let v = n;
+            let p = Vec3::ZERO;
+            let mut rng = Rng::new(21);
+            let count = 200_000;
+            let (mut solid, mut solid2, mut by_area, mut area2) =
+                (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for _ in 0..count {
+                let (u1, u2) = (rng.f32(), rng.f32());
+                let s = match sample_rectangle_solid_angle(
+                    p, light.at, edge_u, edge_v, normal, u1, u2,
+                ) {
+                    Some((wi, _, pdf)) => {
+                        let cos = n.dot(wi).max(0.0);
+                        luma(material.eval(n, v, wi) * emission * cos / pdf) as f64
+                    }
+                    None => 0.0,
+                };
+                solid += s;
+                solid2 += s * s;
+                let (u1, u2) = (rng.f32(), rng.f32());
+                let x = light.at + edge_u * (u1 - 0.5) + edge_v * (u2 - 0.5);
+                let to = x - p;
+                let d2 = to.length_squared();
+                let wi = to / d2.sqrt();
+                let cos_s = n.dot(wi).max(0.0);
+                let cos_l = (-wi).dot(normal).max(0.0);
+                let a = if cos_l > 0.0 {
+                    let pdf = d2 / (area * cos_l);
+                    luma(material.eval(n, v, wi) * emission * cos_s / pdf) as f64
+                } else {
+                    0.0
+                };
+                by_area += a;
+                area2 += a * a;
+            }
+            let mean = |s: f64| s / count as f64;
+            let var = |s: f64, s2: f64| s2 / count as f64 - (s / count as f64).powi(2);
+            let (ms, ma) = (mean(solid), mean(by_area));
+            let (vs, va) = (var(solid, solid2), var(by_area, area2));
+            println!(
+                "{label}: solid mean {ms:.5} var {vs:.6}; area mean {ma:.5} var {va:.6} (variance ratio {:.3})",
+                vs / va
+            );
+            // Both estimate the same integral (within their standard errors).
+            let sigma = ((vs + va) / count as f64).sqrt();
+            assert!((ms - ma).abs() < 4.0 * sigma, "{label}: {ms} vs {ma} (se {sigma})");
+            ratios.push((label, vs / va, sample_by_solid_angle(Vec3::ZERO, at, edge_u, edge_v, normal)));
+        }
+        // Where the hybrid picks solid angle it must win big; where it keeps
+        // area sampling, area must be at least as good (ratio > 1 means the
+        // solid-angle estimator has the larger variance).
+        for (label, ratio, solid) in &ratios {
+            if *solid {
+                assert!(*ratio < 0.1, "{label} (solid): {ratio}");
+            } else {
+                assert!(*ratio > 0.9, "{label} (area): {ratio}");
+            }
+        }
+    }
+
+    #[test]
+    fn contribution_aware_selection_favours_the_near_light() {
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.world.strength = 0.0;
+        for z in [1.0, 10.0] {
+            scene.lights.push(Light {
+                kind: LightKind::Point,
+                at: Vec3::new(0.0, 0.0, z),
+                power: 100.0,
+                radius: 0.05,
+                ..Light::default()
+            });
+        }
+        let prepared = prepare_scene(&scene, &[]);
+        let p = Vec3::ZERO;
+        let (near, far) = (prepared.light_select(p, 0), prepared.light_select(p, 1));
+        assert!(near > 0.9, "the near light dominates: {near}");
+        assert!(far < 0.02, "the far light is rare: {far}");
+        assert!((near + far - 1.0).abs() < 1e-5, "the two are a distribution");
+        // From up near the second light the roles flip: the pick follows the
+        // shading point, not the scene.
+        let q = Vec3::new(0.0, 0.0, 9.0);
+        assert!(prepared.light_select(q, 1) > 0.9);
+        assert!(prepared.light_select(q, 0) < 0.02);
+    }
+
+    #[test]
+    fn a_spot_outside_its_cone_is_never_selected() {
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.world.strength = 0.0;
+        scene.lights.push(Light {
+            kind: LightKind::Spot,
+            at: Vec3::new(0.0, 0.0, 2.0),
+            dir: Vec3::NEG_Z,
+            power: 100.0,
+            angle: 30.0,
+            blend: 0.2,
+            ..Light::default()
+        });
+        let prepared = prepare_scene(&scene, &[]);
+        // Under the light the cone holds the point; off to the side it does not.
+        assert!((prepared.light_select(Vec3::ZERO, 0) - 1.0).abs() < 1e-5);
+        assert_eq!(prepared.light_select(Vec3::new(3.0, 0.0, 0.0), 0), 0.0);
+    }
+
+    /// Contribution-aware selection against plain power selection on a near
+    /// and a far light: the variance proxy `Σ E[g_i²] / s_i` of the NEE
+    /// estimator, with each light's second moment sampled on its own.
+    ///
+    /// `cargo test --lib contribution_aware_selection_measures -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement: samples each light's second moment to compare the selection schemes"]
+    fn contribution_aware_selection_measures_less_noise_than_power_selection() {
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.world.strength = 0.0;
+        for z in [1.0, 10.0] {
+            scene.lights.push(Light {
+                kind: LightKind::Point,
+                at: Vec3::new(0.0, 0.0, z),
+                power: 100.0,
+                radius: 0.05,
+                ..Light::default()
+            });
+        }
+        let p = Vec3::ZERO;
+        let (n, v) = (Vec3::Z, Vec3::Z);
+        let material = Material::prepare(&Surface::default(), &[]);
+        let count = 100_000;
+        let mut second = [0.0f64; 2];
+        for (i, moment) in second.iter_mut().enumerate() {
+            let mut one = scene.clone();
+            one.lights = vec![scene.lights[i].clone()];
+            let prepared = prepare_scene(&one, &[]);
+            let mut rng = Rng::new(i as u64 + 1);
+            for _ in 0..count {
+                let g = luma(prepared.direct(p, n, v, &material, 1e-4, &mut rng)) as f64;
+                *moment += g * g;
+            }
+            *moment /= count as f64;
+        }
+        let prepared = prepare_scene(&scene, &[]);
+        let aware = [prepared.light_select(p, 0), prepared.light_select(p, 1)];
+        let power = [
+            prepared.lights[0].weight / (prepared.lights[0].weight + prepared.lights[1].weight),
+            prepared.lights[1].weight / (prepared.lights[0].weight + prepared.lights[1].weight),
+        ];
+        let proxy = |s: [f32; 2]| second[0] / s[0] as f64 + second[1] / s[1] as f64;
+        println!(
+            "second moments {second:?}; aware {aware:?} proxy {:.5}; power {power:?} proxy {:.5}",
+            proxy(aware),
+            proxy(power)
+        );
+        assert!(proxy(aware) < proxy(power));
+    }
+
+    #[test]
+    fn view_presets_aim_the_auto_camera() {
+        let (lo, hi) = (Vec3::splat(-1.0), Vec3::splat(1.0));
+        let camera = |view| prepare_camera(&Camera::default(), lo, hi, 1.5, view);
+        // iso is the default three-quarter view.
+        assert!(camera(0).fwd.dot(Vec3::new(-1.0, 1.35, -0.95).normalize()) > 0.99);
+        // front looks along +Y (from -Y), back the other way, left along +X,
+        // right along -X, top down.
+        assert!(camera(1).pos.y < -1.0 && camera(1).fwd.dot(Vec3::Y) > 0.99);
+        assert!(camera(2).pos.y > 1.0 && camera(2).fwd.dot(-Vec3::Y) > 0.99);
+        assert!(camera(3).pos.x < -1.0 && camera(3).fwd.dot(Vec3::X) > 0.99);
+        assert!(camera(4).pos.x > 1.0 && camera(4).fwd.dot(-Vec3::X) > 0.99);
+        assert!(camera(5).pos.z > 1.0 && camera(5).fwd.z < -0.99);
+        // A camera() call wins over the preset.
+        let set = Camera { eye: Vec3::X, look: Vec3::ZERO, set: true, ..Camera::default() };
+        assert_eq!(prepare_camera(&set, lo, hi, 1.5, 3).pos, Vec3::X);
+    }
+
+    #[test]
+    fn the_studio_rig_lights_an_unlit_scene() {
+        let cube = geom::box_mesh(1.0, 1.0, 1.0, None);
+        let meshes = [MeshSource { geometry: &cube, surface: Surface::default() }];
+        // Nothing lights it: the automatic rig (three area lights) does, and
+        // the default sky dims to let it shape the part.
+        let mut scene = Scene::default();
+        let prepared = prepare_scene(&scene, &meshes);
+        assert_eq!(prepared.lights.len(), 3);
+        assert!((prepared.sky.strength - 0.3).abs() < 1e-6);
+        // studio=true adds it even when a light is already there.
+        scene.lights.push(Light::default());
+        scene.settings.studio = true;
+        let prepared = prepare_scene(&scene, &meshes);
+        assert_eq!(prepared.lights.len(), 4);
+        assert!((prepared.sky.strength - 0.3).abs() < 1e-6);
+        // A world() call stops the automatic rig and the dimming.
+        scene.settings.studio = false;
+        scene.world.set = true;
+        let prepared = prepare_scene(&scene, &meshes);
+        assert_eq!(prepared.lights.len(), 1);
+        assert!((prepared.sky.strength - 1.0).abs() < 1e-6);
+        // The rig really lights a render.
+        let mut scene = Scene::default();
+        scene.settings.width = 16;
+        scene.settings.height = 12;
+        scene.settings.spp = 2;
+        let image = render_scene(&scene, &meshes);
+        let (_, max, _) = image.luma_stats();
+        assert!(max > 0.01, "the studio rig renders a lit part: {max}");
+    }
+
+    #[test]
+    fn rounded_edges_soften_the_shading_normal() {
+        let cube = geom::box_mesh(1.0, 1.0, 1.0, None);
+        let surface = Surface { round: 0.15, ..Surface::default() };
+        let meshes = [MeshSource { geometry: &cube, surface }];
+        let mut scene = Scene::default();
+        scene.settings.width = 32;
+        scene.settings.height = 24;
+        scene.settings.spp = 4;
+        scene.settings.denoise = true; // capture the normals
+        let image = render_scene(&scene, &meshes);
+        let aovs = image.aovs.as_ref().expect("normals were captured");
+        // Rounding blends two face normals near an edge: some normal has two
+        // significant components. Without it every normal is axis aligned.
+        let blended = |normal: Vec3| {
+            let a = normal.abs();
+            a.max_element() > 0.0 && a.min_element() > 0.15
+        };
+        assert!(aovs.normal.iter().any(|n| blended(*n)), "no rounded normal");
+
+        let mut sharp = scene.clone();
+        sharp.settings.denoise = false;
+        let sharp = render_scene(&sharp, &[MeshSource { geometry: &cube, surface: Surface::default() }]);
+        let mut soft = scene.clone();
+        soft.settings.denoise = false;
+        let soft = render_scene(&soft, &meshes);
+        assert!(
+            sharp.pixels.iter().zip(&soft.pixels).any(|(a, b)| (*a - *b).abs().max_element() > 1e-3),
+            "rounding should change the image"
+        );
+    }
+
+    #[test]
+    fn round_edges_are_recorded_only_for_rounded_materials() {
+        let cube = geom::box_mesh(1.0, 1.0, 1.0, None);
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        let prepared = prepare_scene(
+            &scene,
+            &[MeshSource { geometry: &cube, surface: Surface { round: 0.1, ..Surface::default() } }],
+        );
+        // 12 triangles x 3 corners, every edge shared on a closed cube.
+        assert_eq!(prepared.edge_normals.len(), 12 * 3);
+        assert!(prepared.edge_normals.iter().all(|n| n.length_squared() > 0.0));
+        assert!(prepared.bvh.triangles().iter().all(|t| t.edge != u32::MAX));
+        // No rounding: no records at all.
+        let prepared = prepare_scene(
+            &scene,
+            &[MeshSource { geometry: &cube, surface: Surface::default() }],
+        );
+        assert!(prepared.edge_normals.is_empty());
+        assert!(prepared.bvh.triangles().iter().all(|t| t.edge == u32::MAX));
+        // render(round=) is the default for a material without its own.
+        scene.settings.round = 0.2;
+        let prepared = prepare_scene(&scene, &[MeshSource { geometry: &cube, surface: Surface::default() }]);
+        assert_eq!(prepared.materials[0].round, 0.2);
+        let prepared = prepare_scene(
+            &scene,
+            &[MeshSource { geometry: &cube, surface: Surface { round: 0.05, ..Surface::default() } }],
+        );
+        assert_eq!(prepared.materials[0].round, 0.05, "the material's own radius wins");
+    }
+
+    /// The automatic studio rig: 64 spp against a 512-spp reference, so the
+    /// three-light default is shown to converge (and the sky dim is measured
+    /// in the same image).
+    ///
+    /// `cargo test --lib studio_rig_measurement -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement: renders a 512-spp reference; run with --ignored --nocapture"]
+    fn studio_rig_measurement() {
+        let mut scene = Scene::default();
+        scene.settings.width = 128;
+        scene.settings.height = 96;
+        scene.settings.spp = 64;
+        scene.settings.bounces = 4;
+        scene.settings.denoise = false;
+        // Nothing lights it: the automatic rig does.
+        let sphere = geom::sphere_mesh_rings(0.5, 32, 24);
+        let plane = geom::box_mesh(6.0, 6.0, 0.05, Some(-0.05));
+        let meshes = [
+            MeshSource {
+                geometry: &sphere,
+                surface: Surface { color: [0.9, 0.2, 0.2], roughness: 0.4, ..Surface::default() },
+            },
+            MeshSource {
+                geometry: &plane,
+                surface: Surface { color: [0.7, 0.7, 0.72], roughness: 0.8, ..Surface::default() },
+            },
+        ];
+        let (width, height) = (scene.settings.width, scene.settings.height);
+        let mut reference_scene = scene.clone();
+        reference_scene.settings.spp = 512;
+        reference_scene.settings.seed = 999;
+        let reference = displayed(&render_scene(&reference_scene, &meshes), 0.0, Tonemap::Aces);
+        let test = displayed(&render_scene(&scene, &meshes), 0.0, Tonemap::Aces);
+        let (db, rms) = (psnr(&test, &reference), flat_rms(&test, &reference, width, height));
+        println!("studio rig 64 spp: {db:.2} dB, flat RMS {rms:.4}");
+        assert!(db > 20.0, "the studio rig should converge, got {db:.2} dB");
     }
 
     #[test]
@@ -1924,6 +3223,15 @@ mod tests {
         scene.settings.bounces = 1;
         scene.settings.ground = false;
         scene.world.strength = 0.0;
+        // As world(strength=0) would: no automatic studio rig, so light the
+        // bar explicitly (the test is about the lens, not the default rig).
+        scene.world.set = true;
+        scene.lights.push(Light {
+            kind: LightKind::Point,
+            at: Vec3::new(2.0, -2.0, 3.0),
+            power: 30.0,
+            ..Light::default()
+        });
         scene.camera = Camera {
             eye: Vec3::new(0.0, -3.0, 0.0),
             look: Vec3::ZERO,
@@ -2031,6 +3339,8 @@ mod tests {
         scene.settings.spp = 1;
         scene.settings.ground = false;
         scene.world.hdri = Some(path.to_string_lossy().into_owned());
+        // As world(hdri=...) would: no automatic studio rig or sky dimming.
+        scene.world.set = true;
         let image = render_scene(&scene, &[]);
         std::fs::remove_file(&path).ok();
         for pixel in &image.pixels {
@@ -2040,12 +3350,12 @@ mod tests {
 
     #[test]
     fn auto_camera_frames_the_parts() {
-        let camera = prepare_camera(&Camera::default(), Vec3::splat(-1.0), Vec3::splat(1.0), 0.5);
+        let camera = prepare_camera(&Camera::default(), Vec3::splat(-1.0), Vec3::splat(1.0), 0.5, 0);
         assert!(camera.pos.length() > 1.0);
         assert!(camera.fwd.dot((Vec3::ZERO - camera.pos).normalize()) > 0.99);
         // A portrait frame fits the width: the same parts get further away
         // than in a landscape one, so everything still fits horizontally.
-        let landscape = prepare_camera(&Camera::default(), Vec3::splat(-1.0), Vec3::splat(1.0), 2.0);
+        let landscape = prepare_camera(&Camera::default(), Vec3::splat(-1.0), Vec3::splat(1.0), 2.0, 0);
         assert!(camera.pos.length() > landscape.pos.length());
     }
 
@@ -2083,7 +3393,8 @@ mod tests {
                 let py = 1.0 - ((y as f32 + jy) / self.height as f32) * 2.0;
                 let ray = self.camera.ray(px, py, 0.0, 0.0);
                 let mut aov = AovSample::default();
-                sum += self.trace(ray, &mut rng, &mut aov);
+                let (radiance, _) = self.trace(ray, &mut rng, &mut aov);
+                sum += radiance;
             }
             sum / spp as f32
         }
@@ -2095,7 +3406,7 @@ mod tests {
                     pixels.push(self.pixel_pcg(x, y));
                 }
             }
-            Image { width: self.width, height: self.height, pixels, aovs: None }
+            Image { width: self.width, height: self.height, pixels, alpha: None, aovs: None }
         }
     }
 
@@ -2317,6 +3628,7 @@ mod tests {
             width: big_w,
             height: big_h,
             pixels: scale(&raw.pixels, width, height),
+            alpha: None,
             aovs: raw.aovs.as_ref().map(|aovs| DenoiseAovs {
                 albedo: scale(&aovs.albedo, width, height),
                 normal: scale(&aovs.normal, width, height),
@@ -2333,6 +3645,46 @@ mod tests {
             let started = std::time::Instant::now();
             denoise::denoise_on(&mut image, oidn::Quality::High, kind).expect("warm denoise");
             println!("{label} at 720x1280 (warm): {:?}", started.elapsed());
+        }
+    }
+
+    /// A physical-sky measurement: the haze model at 64 spp against a
+    /// 1024-spp reference, so the scattering sky is shown to converge.
+    ///
+    /// `cargo test --release --lib physical_sky_measurement -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement: renders a 1024-spp reference; run in release with --ignored --nocapture"]
+    fn physical_sky_measurement() {
+        // The same scene with the gradient and the physical sky, each at
+        // 64 spp against its own 512-spp reference: the physical model must
+        // not add noise of its own.
+        for physical in [0.0f32, 3.0] {
+            let mut scene = measurement_scene();
+            scene.settings.denoise = false;
+            scene.world.physical = physical;
+            scene.world.sun_dir = Vec3::new(0.4, -0.5, 0.35).normalize();
+            scene.world.sun_strength = 3.0;
+            let sphere = geom::sphere_mesh_rings(0.5, 32, 24);
+            let plane = geom::box_mesh(6.0, 6.0, 0.05, Some(-0.05));
+            let meshes = [
+                MeshSource {
+                    geometry: &sphere,
+                    surface: Surface { color: [0.9, 0.2, 0.2], roughness: 0.4, ..Surface::default() },
+                },
+                MeshSource {
+                    geometry: &plane,
+                    surface: Surface { color: [0.7, 0.7, 0.72], roughness: 0.8, ..Surface::default() },
+                },
+            ];
+            let (width, height) = (scene.settings.width, scene.settings.height);
+            let mut reference_scene = scene.clone();
+            reference_scene.settings.spp = 512;
+            reference_scene.settings.seed = 999;
+            let reference = displayed(&render_scene(&reference_scene, &meshes), 0.0, Tonemap::Aces);
+            let test = displayed(&render_scene(&scene, &meshes), 0.0, Tonemap::Aces);
+            let (db, rms) = (psnr(&test, &reference), flat_rms(&test, &reference, width, height));
+            println!("sky physical={physical}: 64 spp {db:.2} dB, flat RMS {rms:.4}");
+            assert!(db > 22.0, "the sky should converge, got {db:.2} dB");
         }
     }
 
@@ -2366,6 +3718,12 @@ mod tests {
         };
         let area = edge_u.cross(edge_v).length();
         let emission = light.color * (light.power / (PI * area));
+        // The density the light strategy has: the hybrid's choice, as direct().
+        let solid = sample_by_solid_angle(p, light.at, edge_u, edge_v, normal);
+        let cone_pdf = {
+            let (_, cos_max) = rectangle_cone(p, light.at, edge_u, edge_v).unwrap();
+            1.0 / (TAU * (1.0 - cos_max))
+        };
 
         for (label, surface, v) in [
             (
@@ -2399,7 +3757,7 @@ mod tests {
                 Vec3::new(0.5, 0.5, 0.707).normalize(),
             ),
         ] {
-            let material = Material::prepare(&surface);
+            let material = Material::prepare(&surface, &[]);
             // Brute force: quadrature over the rectangle, Le cos_l / d^2 dA,
             // split by each strategy's MIS weight at the same direction.
             let steps = 160;
@@ -2418,7 +3776,7 @@ mod tests {
                         as f64
                         * (area / (steps * steps) as f32) as f64;
                     truth += f;
-                    let p_light = d2 / (area * cos_l);
+                    let p_light = if solid { cone_pdf } else { d2 / (area * cos_l.max(1e-9)) };
                     let p_bsdf = material.bsdf_pdf(n, v, wi);
                     truth_nee += f * power_heuristic(p_light, p_bsdf) as f64;
                     truth_bsdf += f * power_heuristic(p_bsdf, p_light) as f64;
@@ -2445,7 +3803,7 @@ mod tests {
                             {
                                 let w = power_heuristic(
                                     pdf,
-                                    light.weight / prepared.light_total * light_pdf,
+                                    prepared.light_select(p, 0) * light_pdf,
                                 );
                                 b = luma(weight * radiance * w) as f64;
                             }
@@ -2514,13 +3872,13 @@ mod tests {
         assert_eq!(prepared.emitters.len(), 1);
         assert_eq!(prepared.emitters[0].triangle, 0);
         assert_eq!(prepared.lights.len(), 1);
-        assert_eq!(prepared.light_total, 0.0);
+        assert_eq!(prepared.light_total_at(Vec3::ZERO), 0.0);
         let emitter = prepared.emitters[0];
         let tri = &prepared.bvh.triangles()[emitter.triangle as usize];
         let (a, b, c) = (Vec3::from(tri.v[0]), Vec3::from(tri.v[1]), Vec3::from(tri.v[2]));
         let normal = (b - a).cross(c - a).normalize();
         let emission = prepared.materials[tri.material as usize].emission;
-        let select = emitter.weight / prepared.select_total;
+        let select = emitter.weight / prepared.select_total_at(Vec3::ZERO);
         assert!((select - 1.0).abs() < 1e-6, "the only emitter is always picked: {select}");
 
         let p = Vec3::ZERO;
@@ -2552,7 +3910,7 @@ mod tests {
                 Vec3::new(0.5, 0.5, 0.707).normalize(),
             ),
         ] {
-            let material = Material::prepare(&surface);
+            let material = Material::prepare(&surface, &[]);
             // Brute force: quadrature over the triangle (fold the square into
             // it, which preserves the average), split by MIS weight.
             let steps = 160;
@@ -2684,6 +4042,13 @@ mod tests {
     /// MIS share). Catches a wrong table density or a missing weight.
     #[test]
     fn sky_mis_strategies_agree_with_a_brute_force_sky() {
+        // Both the gradient and Bob's physical sky keep NEE and BSDF MIS consistent.
+        for physical in [0.0f32, 2.0] {
+            check_sky_mis(physical);
+        }
+    }
+
+    fn check_sky_mis(physical: f32) {
         let mut scene = Scene::default();
         scene.settings.ground = false;
         scene.settings.clamp = 0.0;
@@ -2691,10 +4056,19 @@ mod tests {
         scene.world.horizon = [0.8, 0.82, 0.86];
         scene.world.bottom = [0.2, 0.18, 0.16];
         scene.world.strength = 0.9;
+        scene.world.physical = physical;
+        if physical > 0.0 {
+            // A physical sky needs its sun up, which is what lights it.
+            scene.world.sun_dir = Vec3::new(0.4, -0.5, 0.75).normalize();
+            scene.world.sun_strength = 3.0;
+        }
         // A zero-power light keeps the default sun out of the scene.
         scene.lights.push(Light { kind: LightKind::Point, power: 0.0, ..Light::default() });
-        let prepared = prepare_scene(&scene, &[]);
-        let select = prepared.sky_weight / prepared.select_total;
+        let mut prepared = prepare_scene(&scene, &[]);
+        // The sun light is a separate MIS pair; drop it so the sky is the only
+        // NEE strategy under test (the sky keeps its sun).
+        prepared.lights.clear();
+        let select = prepared.sky_weight / prepared.select_total_at(Vec3::ZERO);
         assert!((select - 1.0).abs() < 1e-6, "the sky is the only light: {select}");
 
         let p = Vec3::ZERO;
@@ -2728,7 +4102,7 @@ mod tests {
                 Vec3::new(0.5, 0.5, 0.707).normalize(),
             ),
         ] {
-            let material = Material::prepare(&surface);
+            let material = Material::prepare(&surface, &[]);
             // Brute force: quadrature over the hemisphere, split by MIS weight.
             let steps = 160;
             let (mut truth, mut truth_nee, mut truth_bsdf) = (0.0f64, 0.0f64, 0.0f64);
@@ -2820,11 +4194,10 @@ mod tests {
         let p = Vec3::ZERO;
         let n = Vec3::Z;
         let v = Vec3::Z;
-        let material = Material::prepare(&Surface {
-            color: [0.6, 0.5, 0.4],
-            roughness: 0.35,
-            ..Surface::default()
-        });
+        let material = Material::prepare(
+            &Surface { color: [0.6, 0.5, 0.4], roughness: 0.35, ..Surface::default() },
+            &[],
+        );
         // The same disk the sampler uses: through the centre, facing p.
         let to_center = light.at - p;
         let center_distance = to_center.length();
@@ -3018,7 +4391,7 @@ mod tests {
             Surface { color: [0.8, 0.8, 0.8], roughness: 0.8, ..Surface::default() },
             Surface { color: [0.9, 0.9, 0.9], metallic: 0.5, roughness: 0.15, ..Surface::default() },
         ] {
-            let material = Material::prepare(&surface);
+            let material = Material::prepare(&surface, &[]);
             let mut rng = Rng::new(3);
             let count = 200_000;
             let (mut sum, mut sum2) = (0.0f64, 0.0f64);
@@ -3081,6 +4454,9 @@ mod tests {
             ior: material.ior,
             clearcoat: material.clearcoat,
             sheen: material.sheen,
+            texture: material.texture.clone(),
+            tscale: material.tscale,
+            round: material.round,
         }
     }
 
@@ -3135,7 +4511,7 @@ mod tests {
 
     /// Which pixels' camera rays hit one of the metal balls (a sphere test).
     fn metal_mask(scene: &Scene, width: usize, height: usize) -> Vec<bool> {
-        let camera = prepare_camera(&scene.camera, Vec3::splat(-1.0), Vec3::ONE, width as f32 / height as f32);
+        let camera = prepare_camera(&scene.camera, Vec3::splat(-1.0), Vec3::ONE, width as f32 / height as f32, 0);
         let mut mask = Vec::with_capacity(width * height);
         for y in 0..height {
             for x in 0..width {
@@ -3280,7 +4656,7 @@ mod tests {
                 continue;
             }
             let (width, height, pixels) = load_raw(&path);
-            let preview = Image { width, height, pixels: pixels.clone(), aovs: None };
+            let preview = Image { width, height, pixels: pixels.clone(), alpha: None, aovs: None };
             preview
                 .save_png(probe_dir().join(format!("{phase}.png")), 0.0, Tonemap::Aces)
                 .unwrap();

@@ -50,6 +50,12 @@ pub struct Material {
     /// The sheen lobe's roughness and tint (sRGB), for a true sheen BRDF.
     pub sheen_roughness: f32,
     pub sheen_color: [f32; 3],
+    /// An image texture (PNG path) modulating the colour, and how many metres
+    /// one tile covers (larger tiles = smaller pattern).
+    pub texture: Option<String>,
+    pub tscale: f32,
+    /// Rounded-edge shading radius (0 = sharp edges).
+    pub round: f32,
 }
 
 impl Default for Material {
@@ -71,6 +77,9 @@ impl Default for Material {
             sheen: 0.0,
             sheen_roughness: 0.5,
             sheen_color: [1.0, 1.0, 1.0],
+            round: 0.0,
+            texture: None,
+            tscale: 1.0,
         }
     }
 }
@@ -1505,7 +1514,8 @@ impl Evaluator {
                 let kind = match kind_name.as_str() {
                     "sun" | "directional" => render::LightKind::Sun,
                     "area" => render::LightKind::Area,
-                    // spot and anything else fall back to a point light.
+                    "spot" => render::LightKind::Spot,
+                    // anything else is a point light.
                     _ => render::LightKind::Point,
                 };
                 let color = args.color(99, "color", span)?.unwrap_or([1.0, 1.0, 1.0]);
@@ -1537,6 +1547,10 @@ impl Evaluator {
                     .opt_num(99, "radius", span)?
                     .unwrap_or(if kind == render::LightKind::Sun { 0.5 } else { 0.1 })
                     as f32;
+                // A spot's cone: the full angle in degrees and the soft share
+                // of its edge, Bob's defaults.
+                let angle = args.opt_num(99, "angle", span)?.unwrap_or(45.0) as f32;
+                let blend = args.opt_num(99, "blend", span)?.unwrap_or(0.15) as f32;
                 let ats = match args.get(99, "at") {
                     Some(value) => placements_of(value).ok_or_else(|| {
                         EvalError::new(
@@ -1574,6 +1588,8 @@ impl Evaluator {
                         power,
                         size,
                         radius,
+                        angle,
+                        blend,
                     });
                 }
                 Ok(Value::None)
@@ -1600,6 +1616,8 @@ impl Evaluator {
                     power: strength.max(0.0) as f32,
                     size: (0.0, 0.0),
                     radius,
+                    angle: 0.0,
+                    blend: 0.0,
                 });
                 Ok(Value::None)
             }
@@ -1647,6 +1665,15 @@ impl Evaluator {
                     if let Some(strength) = args.opt_num(99, "strength", span)? {
                         world.strength = strength.max(0.0) as f32;
                     }
+                    // physical= first, as in Bob: it can turn the sun on, and
+                    // an explicit sun_strength= afterwards still wins.
+                    // fog= and glow= are accepted with no renderer yet.
+                    if let Some(physical) = args.opt_num(99, "physical", span)? {
+                        world.physical = physical.max(0.0) as f32;
+                    }
+                    if world.physical > 0.0 && world.sun_strength == 0.0 {
+                        world.sun_strength = 3.0;
+                    }
                     if let Some(sun) = args.point(99, "sun") {
                         world.sun_dir = sun.normalize_or(Vec3::Z);
                         if world.sun_strength <= 0.0 {
@@ -1681,8 +1708,6 @@ impl Evaluator {
                         }
                         None => {}
                     }
-                    // physical=, fog= and glow= are accepted but not
-                    // implemented.
                 }
                 // Extensions: world(sky=colour|false) and world(ground=...).
                 match args.get(99, "sky") {
@@ -1708,6 +1733,8 @@ impl Evaluator {
                     }
                     None => {}
                 }
+                // world() called: no automatic studio rig or sky dimming.
+                self.scene.world.set = true;
                 Ok(Value::None)
             }
             "ground" | "floor" => {
@@ -1794,14 +1821,39 @@ impl Evaluator {
                 if let Some(lens) = args.opt_num(99, "lens", span)? {
                     settings.lens = lens.max(0.0) as f32;
                 }
+                if let Some(transparent) = args.flag(99, "transparent") {
+                    settings.transparent = transparent;
+                }
+                if let Some(view) = args.word(99, "view") {
+                    settings.view = match view.to_ascii_lowercase().as_str() {
+                        "iso" => 0,
+                        "front" => 1,
+                        "back" => 2,
+                        "left" => 3,
+                        "right" => 4,
+                        "top" => 5,
+                        other => {
+                            return Err(EvalError::new(
+                                format!(
+                                    "view= must be iso, front, back, left, right or top, found `{other}`"
+                                ),
+                                span,
+                            ));
+                        }
+                    };
+                }
+                if let Some(studio) = args.flag(99, "studio") {
+                    settings.studio = studio;
+                }
                 if let Some(tonemap) = args.word(99, "tonemap") {
                     settings.tonemap = match tonemap.to_ascii_lowercase().as_str() {
                         "none" | "linear" => render::Tonemap::None,
                         _ => render::Tonemap::Aces,
                     };
                 }
-                // view=, transparent=, studio= and round= are accepted but not
-                // implemented.
+                if let Some(round) = args.opt_num(99, "round", span)? {
+                    settings.round = round.max(0.0) as f32;
+                }
                 Ok(Value::None)
             }
             "add" | "union"
@@ -2143,6 +2195,8 @@ impl Evaluator {
                         "name", "color", "alpha", "metallic", "roughness", // stored
                         "emission", "emissive", "transmission", "ior", "clearcoat", "sheen",
                         "clearcoat_roughness", "sheen_roughness", "sheen_color",
+                        "texture", "tscale", // stored: the colour map and its tile size
+                        "round", // stored: rounded-edge shading radius
                         "scale", "depth", "shader", "color2", "bump", "faces", // checked, not stored
                     ],
                 )?;
@@ -2227,6 +2281,33 @@ impl Evaluator {
                 }
                 if let Some(alpha) = self.num_optional(&map, "alpha")? {
                     mesh.material.alpha = alpha.clamp(0.0, 1.0) as f32;
+                }
+                // A colour map: an image path (PNG), sampled through the mesh's
+                // texture coordinates; one tile spans `tscale` metres.
+                if let Some((expr, span)) = map.get("texture") {
+                    let value = self.eval_expr(expr)?;
+                    match &value {
+                        Value::Str(path) | Value::Sym(path) => {
+                            mesh.material.texture = Some(path.clone());
+                        }
+                        Value::Bool(false) | Value::None => mesh.material.texture = None,
+                        Value::Num(n) if *n == 0.0 => mesh.material.texture = None,
+                        other => {
+                            return Err(EvalError::new(
+                                format!(
+                                    "texture= must be an image file name, found {}",
+                                    other.type_name()
+                                ),
+                                *span,
+                            ));
+                        }
+                    }
+                }
+                if let Some(tscale) = self.num_optional(&map, "tscale")? {
+                    mesh.material.tscale = tscale.max(1e-3) as f32;
+                }
+                if let Some(round) = self.num_optional(&map, "round")? {
+                    mesh.material.round = round.max(0.0) as f32;
                 }
                 // Bob warns when a material name resolved to nothing and no
                 // keyword argument gave the material anything: it will look plain.
@@ -3572,7 +3653,7 @@ impl Evaluator {
 const SELECTOR_WORDS: &[&str] = &[
     "x", "y", "z", "X", "Y", "Z", "min", "center", "max", "left", "right", "front", "back",
     "top", "bottom", "up", "down", "vertical", "horizontal", "top_rim", "bottom_rim",
-    "outer_rim", "rim", "rims", "sharp", "convex", "concave", "all",
+    "outer_rim", "rim", "rims", "sharp", "convex", "concave", "all", "iso",
     "bend", "twist", "taper", "lattice", "curve",
 ];
 
@@ -5161,12 +5242,92 @@ mod tests {
     }
 
     #[test]
+    fn mat_carries_the_colour_map() {
+        let out = eval_src("box(1, 1, 1) | mat(texture=\"brick.png\", tscale=2)").unwrap();
+        let material = &out.parts[0].material;
+        assert_eq!(material.texture.as_deref(), Some("brick.png"));
+        assert_eq!(material.tscale, 2.0);
+        // A bare material has no map, and mat(0) clears one.
+        let out = eval_src("box(1, 1, 1) | mat(color=(1, 0, 0))").unwrap();
+        assert_eq!(out.parts[0].material.texture, None);
+        let out = eval_src("box(1, 1, 1) | mat(texture=\"a.png\") | mat(texture=0)").unwrap();
+        assert_eq!(out.parts[0].material.texture, None);
+        // A non-string is an error that names the field.
+        let err = eval_src("box(1, 1, 1) | mat(texture=(1, 2))").unwrap_err();
+        assert!(err.to_string().contains("texture="), "{err}");
+    }
+
+    #[test]
     fn selector_words_resolve_as_words() {
         let out = eval_src("m = cyl(0.5, 1, axis=x)").unwrap();
         assert!(out.parts[0].geometry.stats().watertight());
         // A word outside the selector list is still an undefined variable.
         let err = eval_src("m = cyl(0.5, 1, axis=q)").unwrap_err();
         assert!(err.to_string().contains("undefined variable `q`"), "{err}");
+    }
+
+    #[test]
+    fn a_spot_light_keeps_its_cone() {
+        let out = eval_src(
+            "light(\"spot\", at=(0, 0, 3), look=(0, 0, 0), angle=30, blend=0.2, power=10)",
+        )
+        .unwrap();
+        let light = &out.scene.lights[0];
+        assert_eq!(light.kind, render::LightKind::Spot);
+        assert_eq!(light.angle, 30.0);
+        assert_eq!(light.blend, 0.2);
+        // It points from the light at what it looks at.
+        assert!((light.dir - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-5, "{:?}", light.dir);
+        // The defaults are Bob's 45 degree cone with a 15% blend.
+        let out = eval_src("light(\"spot\", at=(0, 0, 3), look=(0, 0, 0))").unwrap();
+        assert_eq!(out.scene.lights[0].angle, 45.0);
+        assert_eq!(out.scene.lights[0].blend, 0.15);
+    }
+
+    #[test]
+    fn mat_and_render_carry_the_rounding_radius() {
+        let out = eval_src("box(1, 1, 1) | mat(round=0.05)").unwrap();
+        assert_eq!(out.parts[0].material.round, 0.05);
+        let out = eval_src("render(round=0.1)").unwrap();
+        assert_eq!(out.scene.settings.round, 0.1);
+        // Negative values are clamped away.
+        let out = eval_src("box(1, 1, 1) | mat(round=-1)").unwrap();
+        assert_eq!(out.parts[0].material.round, 0.0);
+    }
+
+    #[test]
+    fn render_view_and_studio_options_are_kept() {
+        let out = eval_src("render(view=front, studio=true)").unwrap();
+        assert_eq!(out.scene.settings.view, 1);
+        assert!(out.scene.settings.studio);
+        let out = eval_src("render(view=top)").unwrap();
+        assert_eq!(out.scene.settings.view, 5);
+        let out = eval_src("render(view=iso)").unwrap();
+        assert_eq!(out.scene.settings.view, 0);
+        // The default is the iso view and no forced rig.
+        let out = eval_src("render(spp=1)").unwrap();
+        assert_eq!(out.scene.settings.view, 0);
+        assert!(!out.scene.settings.studio);
+        // An unknown view is a word like any other: undefined.
+        let err = eval_src("render(view=sideways)").unwrap_err();
+        assert!(err.to_string().contains("sideways"), "{err}");
+    }
+
+    #[test]
+    fn physical_sky_sets_the_haze_and_turns_the_sun_on() {
+        let out = eval_src("world(physical=4)").unwrap();
+        assert_eq!(out.scene.world.physical, 4.0);
+        // As in Bob: a physical sky with no sun strength gets sun 3.
+        assert_eq!(out.scene.world.sun_strength, 3.0);
+        // An explicit sun strength wins, even zero.
+        let out = eval_src("world(physical=4, sun_strength=1)").unwrap();
+        assert_eq!(out.scene.world.sun_strength, 1.0);
+        let out = eval_src("world(physical=4, sun_strength=0)").unwrap();
+        assert_eq!(out.scene.world.sun_strength, 0.0);
+        // Without physical= (or 0) nothing changes.
+        let out = eval_src("world(strength=2)").unwrap();
+        assert_eq!(out.scene.world.physical, 0.0);
+        assert_eq!(out.scene.world.sun_strength, 0.0);
     }
 
     #[test]
