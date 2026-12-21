@@ -166,7 +166,7 @@ operations  move(x, y, z)
             units("m"|"cm"|"mm"|"um"|"in"|"ft")   the scene's unit name (geometry stays metres)
             del("name")                   drop a part and its variable
 
-scene       light("point"|"area"|"sun", at=, look=|dir=, color=, power=, size=, radius=)
+scene       light("point"|"spot"|"area"|"sun", at=, look=|dir=, color=, power=, size=, radius=, angle=, blend=)
             sun(dir, strength=3, color=, angle=)   camera(at, look, fov=40,
                   aperture=, focus=)
             world(top=, horizon=, bottom=, color=, strength=, sun=, sun_strength=,
@@ -175,7 +175,7 @@ scene       light("point"|"area"|"sun", at=, look=|dir=, color=, power=, size=, 
             ground(color=, roughness=, metallic=)
             render(size=(w,h), spp=64, bounces=4, clamp=10, exposure=, seed=,
                    tonemap=aces|none, ground=true, threads=, frames=, fps=, denoise=false,
-                   bloom=, lens=)
+                   bloom=, lens=, transparent=)
 
 time        t  frame  frames  fps      live during render(frames=N); a still is frame 0 of 1 at 30 fps
 
@@ -924,16 +924,18 @@ The project itself is MIT licensed.
   (`world(hdri="sky.hdr")`, an equirectangular Radiance `.hdr` replacing the
   gradient sky and importance-sampled by luminance) and bloom/lens effects
   (`render(bloom=, lens=)`), and material colour maps (PNG, through
-  box-projected UVs),
-  no transparent RGBA output, and no spot lights (a spot is a point light). Direct
+  box-projected UVs). Direct
   light comes from next-event estimation, MIS-weighted against BSDF sampling for analytic
   lights and emissive triangles (the sun stays a delta, NEE-only); the sky is a three-band
   gradient, or Bob's physical clear-sky model with `world(physical=haze)` (the haze is the Mie
   turbidity, and as in Bob it turns the sun on at strength 3; `fog=` and `glow=` are accepted
   and ignored); `view=` and
   `studio=` are accepted and ignored. Point lights
-  are sampled as spheres of their `radius=`, area lights as rectangles. ACES and none are the
-  tone curves: agx/filmic/standard fall back to ACES. Renders are deterministic per seed
+  are sampled as spheres of their `radius=`, area lights as rectangles, and a spot is a point
+  masked by its `angle=` cone (softened by `blend=`). ACES and none are the
+  tone curves: agx/filmic/standard fall back to ACES. `render(transparent=true)` writes RGBA
+  (alpha is camera-ray coverage, no ground or backdrop, the sky still lights the scene).
+  Renders are deterministic per seed
   (denoising is a separate OIDN step, outside that guarantee).
 - Boolean normals ride through the kernel as interpolated vertex properties. Flat and curved
   shading survive, but a heavily cut curved surface can show slightly smeared normals; only
@@ -1004,7 +1006,7 @@ The project itself is MIT licensed.
 1. **Materials**: true coat/sheen BRDFs, roughness and bump maps,
    per-part material warnings on `add`, and sRGB tuple/hex parity everywhere.
 2. **Renderer depth**: solid-angle light sampling, contribution-aware light selection,
-   spot lights, transparent RGBA output, and `view=`/`studio=`/`round=`.
+   and `view=`/`studio=`/`round=`.
 3. **Animation, deeper**: IK, physics, smooth skin weights, and an MCP server so agents can
    drive Studio directly.
 4. **CLI parity, remaining**: `inspect`, strict outline validation, and the JSON fields the

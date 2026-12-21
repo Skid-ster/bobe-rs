@@ -99,8 +99,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bobe-rs-y4m-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("test.y4m");
-        let white = Image { width: 4, height: 2, pixels: vec![Vec3::ONE; 8], aovs: None };
-        let black = Image { width: 4, height: 2, pixels: vec![Vec3::ZERO; 8], aovs: None };
+        let white = Image { width: 4, height: 2, pixels: vec![Vec3::ONE; 8], alpha: None, aovs: None };
+        let black = Image { width: 4, height: 2, pixels: vec![Vec3::ZERO; 8], alpha: None, aovs: None };
         write_y4m(path.to_str().unwrap(), &[white, black], 12.0, 0.0, Tonemap::None).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let header_end = bytes.iter().position(|b| *b == b'\n').unwrap();

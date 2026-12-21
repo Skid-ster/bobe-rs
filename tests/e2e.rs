@@ -559,6 +559,35 @@ fn cli_renders_a_textured_part() {
 }
 
 #[test]
+fn cli_renders_transparent_rgba() {
+    let dir = std::env::temp_dir().join(format!("bobe-rs-e2e-alpha-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("scene.pipe");
+    std::fs::write(
+        &script,
+        "b = box(1, 1, 1, z0=0) | mat(color=(0.8, 0.4, 0.2))\n\
+         light(\"point\", at=(2, -2, 3), power=30)\n\
+         camera((3, -4, 2.5), (0, 0, 0.5))\n\
+         render(size=(32, 24), spp=2, transparent=true)\n",
+    )
+    .unwrap();
+    let image = dir.join("alpha.png");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_bobers"))
+        .arg("eval")
+        .arg(&script)
+        .arg("--render")
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let bytes = std::fs::read(&image).unwrap();
+    assert_eq!(&bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    // IHDR colour type: 6 is RGBA.
+    assert_eq!(bytes[25], 6, "transparent output is RGBA");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
 fn cli_renders_a_png_preview() {
     let dir = std::env::temp_dir().join(format!("bobe-rs-e2e-render-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

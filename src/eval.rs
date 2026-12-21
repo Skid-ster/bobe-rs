@@ -1297,7 +1297,8 @@ impl Evaluator {
                 let kind = match kind_name.as_str() {
                     "sun" | "directional" => render::LightKind::Sun,
                     "area" => render::LightKind::Area,
-                    // spot and anything else fall back to a point light.
+                    "spot" => render::LightKind::Spot,
+                    // anything else is a point light.
                     _ => render::LightKind::Point,
                 };
                 let color = args.color(99, "color", span)?.unwrap_or([1.0, 1.0, 1.0]);
@@ -1329,6 +1330,10 @@ impl Evaluator {
                     .opt_num(99, "radius", span)?
                     .unwrap_or(if kind == render::LightKind::Sun { 0.5 } else { 0.1 })
                     as f32;
+                // A spot's cone: the full angle in degrees and the soft share
+                // of its edge, Bob's defaults.
+                let angle = args.opt_num(99, "angle", span)?.unwrap_or(45.0) as f32;
+                let blend = args.opt_num(99, "blend", span)?.unwrap_or(0.15) as f32;
                 let ats = match args.get(99, "at") {
                     Some(value) => placements_of(value).ok_or_else(|| {
                         EvalError::new(
@@ -1366,6 +1371,8 @@ impl Evaluator {
                         power,
                         size,
                         radius,
+                        angle,
+                        blend,
                     });
                 }
                 Ok(Value::None)
@@ -1392,6 +1399,8 @@ impl Evaluator {
                     power: strength.max(0.0) as f32,
                     size: (0.0, 0.0),
                     radius,
+                    angle: 0.0,
+                    blend: 0.0,
                 });
                 Ok(Value::None)
             }
@@ -1593,14 +1602,16 @@ impl Evaluator {
                 if let Some(lens) = args.opt_num(99, "lens", span)? {
                     settings.lens = lens.max(0.0) as f32;
                 }
+                if let Some(transparent) = args.flag(99, "transparent") {
+                    settings.transparent = transparent;
+                }
                 if let Some(tonemap) = args.word(99, "tonemap") {
                     settings.tonemap = match tonemap.to_ascii_lowercase().as_str() {
                         "none" | "linear" => render::Tonemap::None,
                         _ => render::Tonemap::Aces,
                     };
                 }
-                // view=, transparent=, studio= and round= are accepted but not
-                // implemented.
+                // view=, studio= and round= are accepted but not implemented.
                 Ok(Value::None)
             }
             "add" | "union"
@@ -4500,6 +4511,24 @@ mod tests {
         // A word outside the selector list is still an undefined variable.
         let err = eval_src("m = cyl(0.5, 1, axis=q)").unwrap_err();
         assert!(err.to_string().contains("undefined variable `q`"), "{err}");
+    }
+
+    #[test]
+    fn a_spot_light_keeps_its_cone() {
+        let out = eval_src(
+            "light(\"spot\", at=(0, 0, 3), look=(0, 0, 0), angle=30, blend=0.2, power=10)",
+        )
+        .unwrap();
+        let light = &out.scene.lights[0];
+        assert_eq!(light.kind, render::LightKind::Spot);
+        assert_eq!(light.angle, 30.0);
+        assert_eq!(light.blend, 0.2);
+        // It points from the light at what it looks at.
+        assert!((light.dir - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-5, "{:?}", light.dir);
+        // The defaults are Bob's 45 degree cone with a 15% blend.
+        let out = eval_src("light(\"spot\", at=(0, 0, 3), look=(0, 0, 0))").unwrap();
+        assert_eq!(out.scene.lights[0].angle, 45.0);
+        assert_eq!(out.scene.lights[0].blend, 0.15);
     }
 
     #[test]

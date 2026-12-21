@@ -100,6 +100,7 @@ impl Default for Camera {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LightKind {
     Point,
+    Spot,
     Area,
     Sun,
 }
@@ -121,6 +122,10 @@ pub struct Light {
     pub size: (f32, f32),
     /// A sun's angular radius in degrees, or a light's soft radius.
     pub radius: f32,
+    /// A spot's cone angle in degrees and the soft share of its edge (Bob's
+    /// `angle=`/`blend=`).
+    pub angle: f32,
+    pub blend: f32,
 }
 
 impl Default for Light {
@@ -133,6 +138,8 @@ impl Default for Light {
             power: 800.0,
             size: (1.0, 0.0),
             radius: 0.1,
+            angle: 45.0,
+            blend: 0.15,
         }
     }
 }
@@ -208,6 +215,9 @@ pub struct RenderSettings {
     pub bloom: f32,
     /// Lens strength (vignette + chromatic split) on the linear frame (0 = off).
     pub lens: f32,
+    /// RGBA output: alpha is camera-ray coverage, no ground, the sky still
+    /// lights the scene.
+    pub transparent: bool,
 }
 
 impl Default for RenderSettings {
@@ -228,6 +238,7 @@ impl Default for RenderSettings {
             denoise: false,
             bloom: 0.0,
             lens: 0.0,
+            transparent: false,
         }
     }
 }
@@ -264,6 +275,9 @@ pub struct Image {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<Vec3>,
+    /// Per-pixel coverage in `[0, 1]` for `render(transparent=true)`
+    /// (camera rays that hit anything); `None` for an opaque frame.
+    pub alpha: Option<Vec<f32>>,
     /// First-hit albedo and shading normal, when the render captured them
     /// for the denoiser (`render(denoise=true)`).
     pub aovs: Option<DenoiseAovs>,
@@ -299,7 +313,8 @@ impl Image {
         out
     }
 
-    /// Write the frame as an 8-bit RGB PNG.
+    /// Write the frame as an 8-bit PNG: RGB, or RGBA when the frame has an
+    /// alpha channel (`render(transparent=true)`).
     pub fn save_png(
         &self,
         path: impl AsRef<Path>,
@@ -312,11 +327,21 @@ impl Image {
         }
         let file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut encoder = png::Encoder::new(BufWriter::new(file), self.width as u32, self.height as u32);
-        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_color(if self.alpha.is_some() { png::ColorType::Rgba } else { png::ColorType::Rgb });
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut bytes = self.rgb8(exposure, tonemap);
+        if let Some(alpha) = &self.alpha {
+            // Straight alpha: the colour is the mean of the covered rays.
+            let mut rgba = Vec::with_capacity(self.pixels.len() * 4);
+            for (pixel, a) in bytes.chunks_exact(3).zip(alpha) {
+                rgba.extend_from_slice(pixel);
+                rgba.push((a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+            }
+            bytes = rgba;
+        }
         writer
-            .write_image_data(&self.rgb8(exposure, tonemap))
+            .write_image_data(&bytes)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         writer.finish().map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(())
@@ -659,6 +684,18 @@ fn power_heuristic(a: f32, b: f32) -> f32 {
     if a2 + b2 <= 0.0 { 0.0 } else { a2 / (a2 + b2) }
 }
 
+/// A spot light's cone mask for the direction `toward` (from the light to the
+/// shading point) against the light's `dir`: 1 in the core, a smooth falloff
+/// over the blended edge, 0 outside.
+fn cone_factor(cos_out: f32, cos_in: f32, toward: Vec3, dir: Vec3) -> f32 {
+    let ca = toward.dot(dir);
+    if ca <= cos_out {
+        return 0.0;
+    }
+    let s = ((ca - cos_out) / (cos_in - cos_out).max(1e-6)).clamp(0.0, 1.0);
+    smoothstep(s)
+}
+
 /// The perceptual luminance of a linear colour: the weight light selection and
 /// the clamp are measured in.
 fn luminance(c: Vec3) -> f32 {
@@ -686,6 +723,8 @@ struct Emitter {
 enum PreparedLightKind {
     /// A sphere: its radius softens the highlight and the shadow.
     Point { radius: f32 },
+    /// A point inside a cone: cosines of the outer and inner half angles.
+    Spot { radius: f32, cos_out: f32, cos_in: f32 },
     /// A rectangle: the two edge vectors and its emission normal.
     Area { edge_u: Vec3, edge_v: Vec3, normal: Vec3 },
     /// `dir` points toward the sun.
@@ -707,6 +746,17 @@ fn prepare_light(light: &Light) -> PreparedLight {
     let color = sampling::srgb_to_linear(light.color);
     let kind = match light.kind {
         LightKind::Point => PreparedLightKind::Point { radius: light.radius.max(0.0) },
+        LightKind::Spot => {
+            // Blender's convention (as in Bob): a spot has the intensity of a
+            // point light of the same power, masked by the cone.
+            let half = (light.angle.clamp(0.0, 180.0) * 0.5).to_radians();
+            let blend = light.blend.clamp(0.0, 1.0);
+            PreparedLightKind::Spot {
+                radius: light.radius.max(0.0),
+                cos_out: half.cos(),
+                cos_in: (half * (1.0 - blend)).cos(),
+            }
+        }
         LightKind::Sun => PreparedLightKind::Sun,
         LightKind::Area => {
             let normal = light.dir.normalize_or(-Vec3::Z);
@@ -947,6 +997,8 @@ struct Prepared {
     /// Post-process strengths on the linear frame (0 = off).
     bloom: f32,
     lens: f32,
+    /// RGBA output: colour is the mean of the rays that hit, alpha their share.
+    transparent: bool,
 }
 
 /// The three-band sky radiance along `dir`: horizon to top above the horizon,
@@ -1099,7 +1151,7 @@ impl Prepared {
         let mut best: Option<LightHit> = None;
         for (index, light) in self.lights.iter().enumerate() {
             let t = match &light.kind {
-                PreparedLightKind::Point { radius } => {
+                PreparedLightKind::Point { radius } | PreparedLightKind::Spot { radius, .. } => {
                     // The same disk the NEE samples: through `at`, facing the
                     // shading point, of the effective radius.
                     let to_center = light.at - origin;
@@ -1163,7 +1215,18 @@ impl Prepared {
         let d = d2.sqrt();
         let wi = to / d;
         match &light.kind {
-            PreparedLightKind::Point { radius } => {
+            PreparedLightKind::Point { radius } | PreparedLightKind::Spot { radius, .. } => {
+                // A spot's cone masks the emission (its sampling density is
+                // still the disk's, so the mask is part of the integrand).
+                let cone = match &light.kind {
+                    PreparedLightKind::Spot { cos_out, cos_in, .. } => {
+                        cone_factor(*cos_out, *cos_in, -wi, light.dir)
+                    }
+                    _ => 1.0,
+                };
+                if cone <= 0.0 {
+                    return None;
+                }
                 let to_center = light.at - origin;
                 let center_distance = to_center.length().max(1e-4);
                 let axis = to_center / center_distance;
@@ -1174,7 +1237,7 @@ impl Prepared {
                 let cos_light = wi.dot(axis).max(1e-4);
                 // A uniform disk: p_A = 1 / (pi r^2), converted to solid angle.
                 let pdf = d2 / (PI * r * r * cos_light);
-                let emission = light.color * (light.power / (4.0 * PI * PI * r * r));
+                let emission = light.color * (light.power / (4.0 * PI * PI * r * r)) * cone;
                 Some((emission, pdf))
             }
             PreparedLightKind::Area { edge_u, edge_v, normal } => {
@@ -1191,8 +1254,11 @@ impl Prepared {
         }
     }
 
-    fn trace<S: SampleSource>(&self, mut ray: Ray, sampler: &mut S, aov: &mut AovSample) -> Vec3 {
+    /// Trace one camera ray. Returns the radiance and whether the camera ray
+    /// hit anything at all (the alpha coverage of a transparent frame).
+    fn trace<S: SampleSource>(&self, mut ray: Ray, sampler: &mut S, aov: &mut AovSample) -> (Vec3, bool) {
         let mut radiance = Vec3::ZERO;
+        let mut covered = false;
         let mut throughput = Vec3::ONE;
         let bounces = self.bounces.max(1);
         *aov = AovSample::default();
@@ -1244,6 +1310,9 @@ impl Prepared {
                 break;
             };
             let triangle = &self.bvh.triangles()[hit.triangle as usize];
+            if depth == 0 {
+                covered = true;
+            }
             let base = &self.materials[triangle.material as usize];
             let uv = hit.uv(triangle);
             let material = base.shaded(&self.textures, uv);
@@ -1348,7 +1417,7 @@ impl Prepared {
                 throughput /= q;
             }
         }
-        radiance
+        (radiance, covered)
     }
 
     /// Next-event estimation: one light, chosen by power, sampled directly.
@@ -1384,7 +1453,7 @@ impl Prepared {
                 .unwrap_or_else(|| self.lights.last().unwrap());
             let select = light.weight.max(1e-6) / self.select_total;
             let (wi, li, distance, light_pdf) = match &light.kind {
-                PreparedLightKind::Point { radius } => {
+                PreparedLightKind::Point { radius } | PreparedLightKind::Spot { radius, .. } => {
                     // A sphere light: sample its disk as seen from p, so the
                     // highlight has a real size instead of a delta spike.
                     let to_center = light.at - p;
@@ -1489,7 +1558,7 @@ impl Prepared {
         // the image does not depend on the tiling.
         const TILE_ROWS: usize = 4;
         let tile = self.width * TILE_ROWS.min(self.height);
-        let mut frame = vec![(Vec3::ZERO, AovSample::default()); self.width * self.height];
+        let mut frame = vec![(Vec3::ZERO, AovSample::default(), 0.0); self.width * self.height];
         frame
             .par_chunks_mut(tile)
             .enumerate()
@@ -1500,35 +1569,40 @@ impl Prepared {
                 }
             });
         let mut pixels = Vec::with_capacity(frame.len());
+        let mut coverage = Vec::with_capacity(frame.len());
         let mut albedo = Vec::with_capacity(frame.len());
         let mut normal = Vec::with_capacity(frame.len());
-        for (radiance, aov) in frame {
+        for (radiance, aov, alpha) in frame {
             pixels.push(radiance);
+            coverage.push(alpha);
             if self.capture_aovs {
                 albedo.push(aov.albedo);
                 normal.push(aov.normal);
             }
         }
         // Bloom first, then the lens: the vignette darkens the glow's edges
-        // as a real lens would.
-        if self.bloom > 0.0 {
+        // as a real lens would. Transparent frames skip both, which would
+        // spread colour over pixels with alpha 0.
+        if self.bloom > 0.0 && !self.transparent {
             apply_bloom(&mut pixels, self.width, self.height, self.bloom);
         }
-        if self.lens > 0.0 {
+        if self.lens > 0.0 && !self.transparent {
             apply_lens(&mut pixels, self.width, self.height, self.lens);
         }
         Image {
             width: self.width,
             height: self.height,
             pixels,
+            alpha: self.transparent.then_some(coverage),
             aovs: self.capture_aovs.then(|| DenoiseAovs { albedo, normal }),
         }
     }
-    fn pixel(&self, x: usize, y: usize) -> (Vec3, AovSample) {
+    fn pixel(&self, x: usize, y: usize) -> (Vec3, AovSample, f32) {
         let spp = self.spp;
         let mut sum = Vec3::ZERO;
         let mut albedo = Vec3::ZERO;
         let mut normal = Vec3::ZERO;
+        let mut hits = 0usize;
         for sample in 0..spp {
             // Sobol points are scrambled in blocks of 64: each block is a full
             // net of its own, so the sequence index stays below the crate's
@@ -1553,12 +1627,31 @@ impl Prepared {
             };
             let ray = self.camera.ray(px, py, lens_x, lens_y);
             let mut aov = AovSample::default();
-            sum += self.trace(ray, &mut sampler, &mut aov);
-            albedo += aov.albedo;
-            normal += aov.normal;
+            let (radiance, covered) = self.trace(ray, &mut sampler, &mut aov);
+            if !self.transparent {
+                sum += radiance;
+                albedo += aov.albedo;
+                normal += aov.normal;
+            } else if covered {
+                // Transparent: the colour is the mean over the rays that hit,
+                // the alpha their share.
+                sum += radiance;
+                albedo += aov.albedo;
+                normal += aov.normal;
+                hits += 1;
+            }
         }
         let scale = 1.0 / spp as f32;
-        (sum * scale, AovSample { albedo: albedo * scale, normal: normal * scale })
+        if self.transparent {
+            let norm = 1.0 / hits.max(1) as f32;
+            (
+                sum * norm,
+                AovSample { albedo: albedo * norm, normal: normal * norm },
+                hits as f32 * scale,
+            )
+        } else {
+            (sum * scale, AovSample { albedo: albedo * scale, normal: normal * scale }, 1.0)
+        }
     }
 }
 
@@ -1657,7 +1750,9 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
     }
 
     // The ground: a big plane under the lowest part (or z = 0 with no parts).
-    let ground_enabled = scene.ground.enabled && scene.settings.ground;
+    // A transparent frame has no ground or backdrop: alpha is camera coverage.
+    let ground_enabled =
+        scene.ground.enabled && scene.settings.ground && !scene.settings.transparent;
     if ground_enabled {
         let z = if has_bounds { lo.z - 1e-4 } else { -1e-4 };
         let extent = if has_bounds {
@@ -1838,6 +1933,7 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         capture_aovs: scene.settings.denoise,
         bloom: scene.settings.bloom.max(0.0),
         lens: scene.settings.lens.max(0.0),
+        transparent: scene.settings.transparent,
     };
     prepared
 }
@@ -2121,6 +2217,160 @@ mod tests {
     }
 
     #[test]
+    fn a_spot_light_lights_only_its_cone() {
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.world.strength = 0.0;
+        scene.lights.push(Light {
+            kind: LightKind::Spot,
+            at: Vec3::new(0.0, 0.0, 2.0),
+            dir: Vec3::NEG_Z,
+            power: 100.0,
+            angle: 30.0,
+            blend: 0.2,
+            ..Light::default()
+        });
+        let prepared = prepare_scene(&scene, &[]);
+        let material = Material::prepare(&Surface::default(), &[]);
+        let (n, v) = (Vec3::Z, Vec3::Z);
+        let mut rng = Rng::new(7);
+        let mut inside = 0.0;
+        let mut outside = 0.0;
+        for _ in 0..200 {
+            inside += luma(prepared.direct(Vec3::ZERO, n, v, &material, 1e-4, &mut rng));
+            outside += luma(prepared.direct(
+                Vec3::new(1.5, 0.0, 0.0),
+                n,
+                v,
+                &material,
+                1e-4,
+                &mut rng,
+            ));
+        }
+        assert!(inside > 0.0, "the cone's axis is lit");
+        assert_eq!(outside, 0.0, "beyond the cone there is no light");
+    }
+
+    #[test]
+    fn a_wide_spot_is_a_point_light() {
+        // angle 180 with blend 0 masks nothing in the upper hemisphere, and the
+        // disk sampling is the same, so the two estimates agree exactly.
+        let light = |kind| Light {
+            kind,
+            at: Vec3::new(0.2, -0.3, 2.0),
+            power: 50.0,
+            angle: 180.0,
+            blend: 0.0,
+            ..Light::default()
+        };
+        let estimate = |kind| {
+            let mut scene = Scene::default();
+            scene.settings.ground = false;
+            scene.world.strength = 0.0;
+            scene.lights.push(light(kind));
+            let prepared = prepare_scene(&scene, &[]);
+            let material = Material::prepare(&Surface::default(), &[]);
+            let mut rng = Rng::new(11);
+            let mut sum = 0.0;
+            for _ in 0..100 {
+                sum += luma(prepared.direct(Vec3::ZERO, Vec3::Z, Vec3::Z, &material, 1e-4, &mut rng));
+            }
+            sum
+        };
+        let spot = estimate(LightKind::Spot);
+        let point = estimate(LightKind::Point);
+        assert!(point > 0.0);
+        assert!((spot - point).abs() < 1e-6 * point.max(1.0), "{spot} vs {point}");
+    }
+
+    #[test]
+    fn transparent_output_has_coverage_alpha() {
+        let mut scene = Scene::default();
+        scene.settings.width = 16;
+        scene.settings.height = 12;
+        scene.settings.spp = 4;
+        scene.settings.ground = false;
+        scene.settings.transparent = true;
+        let cube = geom::box_mesh(1.0, 1.0, 1.0, None);
+        let meshes = [MeshSource { geometry: &cube, surface: Surface::default() }];
+        let image = render_scene(&scene, &meshes);
+        let alpha = image.alpha.as_ref().expect("transparent frames carry alpha");
+        assert_eq!(alpha.len(), 16 * 12);
+        // The centre is covered, a corner is not.
+        assert_eq!(alpha[6 * 16 + 8], 1.0);
+        assert_eq!(alpha[0], 0.0);
+        assert!(image.pixels[6 * 16 + 8].max_element() > 0.0, "the part is shaded");
+        assert_eq!(image.pixels[0], Vec3::ZERO, "an uncovered pixel is clear");
+
+        // The PNG is RGBA.
+        let path = std::env::temp_dir().join(format!("bobe-alpha-{}.png", std::process::id()));
+        image.save_png(&path, 0.0, Tonemap::None).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(bytes[25], 6, "colour type 6 is RGBA");
+
+        // Without transparent= the frame is opaque RGB.
+        let mut opaque_scene = scene.clone();
+        opaque_scene.settings.transparent = false;
+        let opaque = render_scene(&opaque_scene, &meshes);
+        assert!(opaque.alpha.is_none());
+        // A fully covered pixel is the same estimator as the opaque render
+        // (same samples, all of them counted), so it matches exactly.
+        let centre = 6 * 16 + 8;
+        assert_eq!(opaque.pixels[centre], image.pixels[centre]);
+    }
+
+    #[test]
+    #[ignore = "measurement: renders two 512-spp references; run with --ignored --nocapture"]
+    fn spot_light_measurement() {
+        // A spot is a point light masked by a cone: its noise must measure
+        // like the point light's, against each one's own 512-spp reference.
+        let sphere = geom::sphere_mesh_rings(0.5, 32, 24);
+        let plane = geom::box_mesh(6.0, 6.0, 0.05, Some(-0.05));
+        let meshes = [
+            MeshSource {
+                geometry: &sphere,
+                surface: Surface { color: [0.9, 0.2, 0.2], roughness: 0.4, ..Surface::default() },
+            },
+            MeshSource {
+                geometry: &plane,
+                surface: Surface { color: [0.7, 0.7, 0.72], roughness: 0.8, ..Surface::default() },
+            },
+        ];
+        let mut measured = Vec::new();
+        for (label, kind) in [("point", LightKind::Point), ("spot", LightKind::Spot)] {
+            let mut scene = measurement_scene();
+            scene.settings.denoise = false;
+            scene.lights.clear();
+            scene.lights.push(Light {
+                kind,
+                at: Vec3::new(-1.5, -2.0, 3.0),
+                dir: Vec3::new(0.4, 0.5, -0.7).normalize(),
+                power: 120.0,
+                radius: 0.5,
+                angle: 50.0,
+                blend: 0.25,
+                ..Light::default()
+            });
+            let (width, height) = (scene.settings.width, scene.settings.height);
+            let mut reference_scene = scene.clone();
+            reference_scene.settings.spp = 512;
+            reference_scene.settings.seed = 999;
+            let reference =
+                displayed(&render_scene(&reference_scene, &meshes), 0.0, Tonemap::Aces);
+            let test = displayed(&render_scene(&scene, &meshes), 0.0, Tonemap::Aces);
+            let (db, rms) = (psnr(&test, &reference), flat_rms(&test, &reference, width, height));
+            println!("{label} 64 spp: {db:.2} dB, flat RMS {rms:.4}");
+            measured.push(db);
+        }
+        let (point, spot) = (measured[0], measured[1]);
+        assert!(
+            (spot - point).abs() < 1.5,
+            "the spot should measure like the point light: {spot:.2} vs {point:.2} dB"
+        );
+    }
+
+    #[test]
     fn a_partial_qmc_block_is_dropped() {
         // 96 spp is 64 + half a block, which measures worse than 64; the
         // guard renders exactly the 64-spp image (and warns).
@@ -2399,7 +2649,8 @@ mod tests {
                 let py = 1.0 - ((y as f32 + jy) / self.height as f32) * 2.0;
                 let ray = self.camera.ray(px, py, 0.0, 0.0);
                 let mut aov = AovSample::default();
-                sum += self.trace(ray, &mut rng, &mut aov);
+                let (radiance, _) = self.trace(ray, &mut rng, &mut aov);
+                sum += radiance;
             }
             sum / spp as f32
         }
@@ -2411,7 +2662,7 @@ mod tests {
                     pixels.push(self.pixel_pcg(x, y));
                 }
             }
-            Image { width: self.width, height: self.height, pixels, aovs: None }
+            Image { width: self.width, height: self.height, pixels, alpha: None, aovs: None }
         }
     }
 
@@ -2633,6 +2884,7 @@ mod tests {
             width: big_w,
             height: big_h,
             pixels: scale(&raw.pixels, width, height),
+            alpha: None,
             aovs: raw.aovs.as_ref().map(|aovs| DenoiseAovs {
                 albedo: scale(&aovs.albedo, width, height),
                 normal: scale(&aovs.normal, width, height),
@@ -3655,7 +3907,7 @@ mod tests {
                 continue;
             }
             let (width, height, pixels) = load_raw(&path);
-            let preview = Image { width, height, pixels: pixels.clone(), aovs: None };
+            let preview = Image { width, height, pixels: pixels.clone(), alpha: None, aovs: None };
             preview
                 .save_png(probe_dir().join(format!("{phase}.png")), 0.0, Tonemap::Aces)
                 .unwrap();

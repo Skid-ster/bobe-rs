@@ -149,6 +149,7 @@ mod tests {
             width: 4,
             height: 4,
             pixels: vec![Vec3::ONE; 16],
+            alpha: None,
             aovs: None,
         };
         let error = denoise_on(&mut image, Quality::High, DenoiseDevice::Cpu).unwrap_err();
