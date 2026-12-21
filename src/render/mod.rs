@@ -165,6 +165,16 @@ pub struct World {
     /// Haze (Mie turbidity) of Bob's physical sky: > 0 switches the sky from
     /// the three-band gradient to the clear-sky scattering model.
     pub physical: f32,
+    /// Distance fog: density per metre, its colour, and the height over which
+    /// it thins (`exp(-z / fog_height)`; 0 = uniform), as Bob's `world(fog=,
+    /// fog_color=, fog_height=)`.
+    pub fog: f32,
+    pub fog_color: [f32; 3],
+    pub fog_height: f32,
+    /// Light-pollution glow near the horizon and the height it fades over
+    /// (a sine of elevation), Bob's `world(glow=, glow_height=)`.
+    pub glow: [f32; 3],
+    pub glow_height: f32,
     /// Whether `world()`/`sky()` was called: until it is, an unlit scene gets
     /// the studio rig and a dimmed sky, as in Bob.
     pub set: bool,
@@ -183,6 +193,11 @@ impl Default for World {
             sun_size: 2.0,
             hdri: None,
             physical: 0.0,
+            fog: 0.0,
+            fog_color: [0.8, 0.85, 0.9],
+            fog_height: 0.0,
+            glow: [0.0, 0.0, 0.0],
+            glow_height: 0.12,
             set: false,
         }
     }
@@ -1097,6 +1112,8 @@ struct Prepared {
     emitter_total: f32,
     /// The sky the scene sees (gradient or physical) with its sampling table.
     sky: SkyModel,
+    /// Distance fog along each ray segment (density 0 = off).
+    fog: Fog,
     /// Per triangle edge, the neighbour's face normal across a hard edge
     /// (three per triangle, indexed by `Triangle::edge`); empty unless a
     /// material rounds its edges.
@@ -1170,11 +1187,21 @@ struct SkyModel {
     physical: f32,
     sun_dir: Vec3,
     sun_strength: f32,
+    /// Light-pollution glow at the horizon and the elevation over which it fades.
+    glow: Vec3,
+    glow_height: f32,
 }
 
 impl SkyModel {
+    /// Bob's glow: strongest at and below the horizon, fading as
+    /// `exp(-sin(elevation) / glow_height)` above it.
+    fn glow_at(&self, z: f32) -> Vec3 {
+        self.glow * (-z.max(0.0) / self.glow_height.max(1e-3)).exp()
+    }
+
     fn gradient(&self, dir: Vec3) -> Vec3 {
         sky_color(self.top, self.horizon, self.bottom, dir) * self.strength
+            + self.glow_at(dir.normalize_or_zero().z)
     }
 
     /// The sky along `dir`: the gradient, or single scattering (Rayleigh plus
@@ -1208,7 +1235,35 @@ impl SkyModel {
             * (Vec3::ONE - view)
             * sun_air
             * (4.0 * self.sun_strength * self.strength * smooth_range(-0.12, 0.0, sun.z));
-        lit.lerp(self.bottom * luminance(lit), (-d.z).max(0.0).sqrt())
+        lit.lerp(self.bottom * luminance(lit), (-d.z).max(0.0).sqrt()) + self.glow_at(d.z)
+    }
+}
+
+/// Distance fog, Bob's `world(fog=, fog_color=, fog_height=)`: an
+/// exponential attenuator along each ray segment, with an optional height
+/// falloff.
+#[derive(Clone, Copy)]
+struct Fog {
+    /// Extinction per metre at z = 0.
+    density: f32,
+    /// The in-scattered colour (`fog_color * strength`; a physical sky
+    /// replaces it with the sky along the ray).
+    color: Vec3,
+    /// The height over which the density falls by e; 0 = uniform.
+    height: f32,
+}
+
+impl Fog {
+    /// The optical depth along `origin + dir * t` for `t` in `[0, tmax]`: the
+    /// closed-form integral of `density * exp(-z / height)`, as in Bob.
+    fn optical_depth(&self, origin: Vec3, dir: Vec3, tmax: f32) -> f32 {
+        let mut od = self.density * tmax;
+        if self.height > 0.0 {
+            let a = (dir.z * tmax / self.height).max(-700.0);
+            od *= (-origin.z / self.height).exp()
+                * if a.abs() < 1e-6 { 1.0 } else { (1.0 - (-a).exp()) / a };
+        }
+        od.max(0.0)
     }
 }
 
@@ -1478,6 +1533,27 @@ impl Prepared {
         };
         for depth in 0..bounces {
             let geometry = self.bvh.intersect(ray.origin, ray.dir, 1e30);
+            // Distance fog: attenuate the segment and add the in-scattered
+            // colour (Bob's homogeneous or height fog). It is applied before
+            // the intersection is shaded, so everything behind it dims.
+            if self.fog.density > 0.0 {
+                let tmax = geometry.as_ref().map_or(1e30, |hit| hit.t);
+                let od = self.fog.optical_depth(ray.origin, ray.dir, tmax);
+                let transmittance = (-od).exp();
+                let color = if self.sky.physical > 0.0 {
+                    // The sky along the ray, clamped above the horizon as in
+                    // Bob, so fog never turns into the dark ground band.
+                    let d = ray.dir;
+                    self.sky.radiance(Vec3::new(d.x, d.y, d.z.max(0.03)).normalize_or_zero())
+                } else {
+                    self.fog.color
+                };
+                radiance += throughput * color * (1.0 - transmittance);
+                throughput *= transmittance;
+                if transmittance < 1e-4 {
+                    break;
+                }
+            }
             // A BSDF-sampled ray can hit an analytic light (the lights are not
             // in the BVH): weight it against the light-sampling strategy. The
             // camera's own ray is not part of any MIS pair.
@@ -2085,6 +2161,15 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         physical: scene.world.physical.max(0.0),
         sun_dir: scene.world.sun_dir.normalize_or(Vec3::Z),
         sun_strength: scene.world.sun_strength.max(0.0),
+        glow: sampling::srgb_to_linear(scene.world.glow),
+        glow_height: scene.world.glow_height.max(0.0),
+    };
+    // Fog scatters the world's colour in (a physical sky's own at the ray's
+    // direction, as in Bob) and attenuates everything behind it.
+    let fog = Fog {
+        density: scene.world.fog.max(0.0),
+        color: sampling::srgb_to_linear(scene.world.fog_color) * scene.world.strength.max(0.0),
+        height: scene.world.fog_height.max(0.0),
     };
 
     // Lights: the script's, plus the world sun when it is on. A scene with
@@ -2204,6 +2289,7 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         emitter_total,
         edge_normals,
         sky,
+        fog,
         sky_weight,
         sky_l,
         sky_l_total,
@@ -2481,6 +2567,89 @@ mod tests {
     }
 
     #[test]
+    fn fog_optical_depth_is_the_closed_form_integral() {
+        let uniform = Fog { density: 0.1, color: Vec3::ZERO, height: 0.0 };
+        assert!((uniform.optical_depth(Vec3::new(0.0, 0.0, 5.0), Vec3::X, 10.0) - 1.0).abs() < 1e-6);
+        let height = Fog { density: 1.0, color: Vec3::ZERO, height: 1.0 };
+        // Horizontal at z = 0: the density is 1 all along.
+        assert!((height.optical_depth(Vec3::ZERO, Vec3::X, 2.0) - 2.0).abs() < 1e-5);
+        // Horizontal at z = 1: the density is e^-1 all along.
+        assert!(
+            (height.optical_depth(Vec3::new(0.0, 0.0, 1.0), Vec3::X, 2.0)
+                - 2.0 * (-1.0f32).exp())
+            .abs()
+                < 1e-5
+        );
+        // Straight up from z = 0 over two metres: the integral of e^-z.
+        assert!(
+            (height.optical_depth(Vec3::ZERO, Vec3::Z, 2.0) - (1.0 - (-2.0f32).exp())).abs()
+                < 1e-5
+        );
+    }
+
+    #[test]
+    fn glow_sits_at_the_horizon() {
+        let sky = SkyModel {
+            top: Vec3::ZERO,
+            horizon: Vec3::ZERO,
+            bottom: Vec3::ZERO,
+            strength: 0.0,
+            physical: 0.0,
+            sun_dir: Vec3::Z,
+            sun_strength: 0.0,
+            glow: Vec3::new(0.5, 0.25, 0.0),
+            glow_height: 0.2,
+        };
+        let at_horizon = sky.radiance(Vec3::X);
+        let up = sky.radiance(Vec3::Z);
+        let down = sky.radiance(Vec3::NEG_Z);
+        assert!((at_horizon.x - 0.5).abs() < 1e-6);
+        assert!((down.x - 0.5).abs() < 1e-6, "below the horizon the glow is full");
+        assert!(up.x < at_horizon.x && up.x > 0.0, "it fades upward: {up:?}");
+    }
+
+    #[test]
+    fn fog_fills_an_empty_view_with_its_colour() {
+        let mut scene = Scene::default();
+        scene.settings.width = 8;
+        scene.settings.height = 6;
+        scene.settings.spp = 1;
+        scene.settings.ground = false;
+        scene.world.top = [0.0, 0.0, 0.0];
+        scene.world.horizon = [0.0, 0.0, 0.0];
+        scene.world.bottom = [0.0, 0.0, 0.0];
+        scene.world.fog = 0.5;
+        scene.world.fog_color = [1.0, 0.0, 0.0];
+        let image = render_scene(&scene, &[]);
+        for pixel in &image.pixels {
+            assert!(
+                (pixel.x - 1.0).abs() < 1e-4 && pixel.y < 1e-4 && pixel.z < 1e-4,
+                "no hit: the fog is fully opaque at infinity: {pixel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fog_pulls_a_render_toward_its_colour() {
+        let scene = simple_scene();
+        let sphere = geom::sphere_mesh_rings(0.5, 16, 12);
+        let mesh = [MeshSource { geometry: &sphere, surface: Surface::default() }];
+        let clear = render_scene(&scene, &mesh);
+        let mut fogged_scene = scene.clone();
+        fogged_scene.world.fog = 0.05;
+        fogged_scene.world.fog_color = [0.0, 0.0, 1.0];
+        let fogged = render_scene(&fogged_scene, &mesh);
+        let mean = |image: &Image, k: usize| {
+            image.pixels.iter().map(|p| p[k]).sum::<f32>() / image.pixels.len() as f32
+        };
+        assert!(mean(&fogged, 2) > mean(&clear, 2), "blue fog adds blue");
+        assert!(mean(&fogged, 0) < mean(&clear, 0), "and absorbs red");
+        assert!(
+            clear.pixels.iter().zip(&fogged.pixels).any(|(a, b)| (*a - *b).abs().max_element() > 1e-3)
+        );
+    }
+
+    #[test]
     fn the_physical_sky_scatters_blue_and_reddens_at_sunset() {
         let day = SkyModel {
             top: Vec3::ZERO,
@@ -2490,6 +2659,8 @@ mod tests {
             physical: 2.0,
             sun_dir: Vec3::new(0.4, -0.5, 0.75).normalize(),
             sun_strength: 3.0,
+            glow: Vec3::ZERO,
+            glow_height: 0.12,
         };
         // A clear midday zenith is blue, not red.
         let zenith = day.radiance(Vec3::Z);

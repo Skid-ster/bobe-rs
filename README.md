@@ -1026,8 +1026,12 @@ The project itself is MIT licensed.
   light comes from next-event estimation, MIS-weighted against BSDF sampling for analytic
   lights and emissive triangles (the sun stays a delta, NEE-only); the sky is a three-band
   gradient, or Bob's physical clear-sky model with `world(physical=haze)` (the haze is the Mie
-  turbidity, and as in Bob it turns the sun on at strength 3; `fog=` and `glow=` are accepted
-  and ignored). Point lights
+  turbidity, and as in Bob it turns the sun on at strength 3). `world(fog=, fog_color=,
+  fog_height=)` is Bob's distance fog: each ray segment is attenuated by the closed-form height
+  integral (uniform when `fog_height` is 0) and gains the in-scattered colour - the sky along
+  the ray when the sky is physical, else `fog_color * strength`. `world(glow=, glow_height=)`
+  adds his light-pollution glow at the horizon, fading with elevation and not scaled by
+  `strength`. Point lights
   are sampled as spheres of their `radius=`, spots as the same sphere masked by their
   `angle=` cone (softened by `blend=`), and area lights by area - or by solid angle (uniform in
   the bounding cone) when the light's geometric term spans more than 10x from the shading point,
@@ -1120,7 +1124,7 @@ The project itself is MIT licensed.
 ## Next steps
 
 1. **Materials**: true coat/sheen BRDFs, and roughness/bump maps.
-2. **Renderer depth**: `fog=`/`glow=` (accepted and ignored), and richer spot/area light shapes.
+2. **Renderer depth**: richer spot/area light shapes (Bob's source has only the rectangle).
 3. **Animation, deeper**: the Studio-side bridge (a Studio plugin) that lets `bobers-mcp`
    drive Studio directly - the server itself ships now. IK and physics have no Bob
    counterpart to port (his animation is the `@anim` frame sweep), so they are not planned

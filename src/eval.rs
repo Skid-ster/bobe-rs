@@ -1667,12 +1667,26 @@ impl Evaluator {
                     }
                     // physical= first, as in Bob: it can turn the sun on, and
                     // an explicit sun_strength= afterwards still wins.
-                    // fog= and glow= are accepted with no renderer yet.
                     if let Some(physical) = args.opt_num(99, "physical", span)? {
                         world.physical = physical.max(0.0) as f32;
                     }
                     if world.physical > 0.0 && world.sun_strength == 0.0 {
                         world.sun_strength = 3.0;
+                    }
+                    if let Some(fog) = args.opt_num(99, "fog", span)? {
+                        world.fog = fog.max(0.0) as f32;
+                    }
+                    if let Some(color) = args.color(99, "fog_color", span)? {
+                        world.fog_color = color;
+                    }
+                    if let Some(height) = args.opt_num(99, "fog_height", span)? {
+                        world.fog_height = height.max(0.0) as f32;
+                    }
+                    if let Some(color) = args.color(99, "glow", span)? {
+                        world.glow = color;
+                    }
+                    if let Some(height) = args.opt_num(99, "glow_height", span)? {
+                        world.glow_height = height.max(0.0) as f32;
                     }
                     if let Some(sun) = args.point(99, "sun") {
                         world.sun_dir = sun.normalize_or(Vec3::Z);
@@ -5348,6 +5362,25 @@ mod tests {
         assert!((scene.lights[1].power - 2.0).abs() < 1e-5);
         assert_eq!((scene.settings.width, scene.settings.height), (64, 64));
         assert_eq!(scene.settings.spp, 1);
+    }
+
+    #[test]
+    fn world_carries_fog_and_glow() {
+        let out = eval_src(
+            "world(fog=0.1, fog_color=(1, 0.5, 0.25), fog_height=2, glow=(0, 1, 0), glow_height=0.3)",
+        )
+        .unwrap();
+        let world = &out.scene.world;
+        assert_eq!(world.fog, 0.1);
+        assert_eq!(world.fog_color, [1.0, 0.5, 0.25]);
+        assert_eq!(world.fog_height, 2.0);
+        assert_eq!(world.glow, [0.0, 1.0, 0.0]);
+        assert_eq!(world.glow_height, 0.3);
+        // Defaults: no fog, no glow, Bob's glow falloff.
+        let out = eval_src("world(strength=1)").unwrap();
+        assert_eq!(out.scene.world.fog, 0.0);
+        assert_eq!(out.scene.world.glow, [0.0, 0.0, 0.0]);
+        assert_eq!(out.scene.world.glow_height, 0.12);
     }
 
     #[test]

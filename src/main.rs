@@ -130,7 +130,7 @@ scene       light("point"|"spot"|"area"|"sun", at=, look=|dir=, color=, power=, 
             sun(dir, strength=3, color=, angle=)   camera(at, look, fov=40,
                   aperture=, focus=)
             world(top=, horizon=, bottom=, color=, strength=, sun=, sun_strength=,
-                  hdri=, physical=,
+                  hdri=, physical=, fog=, fog_color=, fog_height=, glow=, glow_height=,
                   sun_color=, sky=, ground=)
             ground(color=, roughness=, metallic=)   the plane under the parts
             render(size=(w,h), spp=64, bounces=4, clamp=10, exposure=, seed=,
