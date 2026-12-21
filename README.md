@@ -169,8 +169,15 @@ animation   rig("r6") rig("r15")     a blocky character rig; joints(r) lists the
             R15 joints: Root Waist Neck LeftShoulder LeftElbow LeftWrist
                         RightShoulder RightElbow RightWrist LeftHip LeftKnee
                         LeftAnkle RightHip RightKnee RightAnkle
-            pose(t, "LeftShoulder", (rx, ry, rz), style=, dir=)
-                                          key a joint euler (degrees) at t seconds
+            pose(t, "LeftShoulder", (rx, ry, rz), pos=, style=, dir=)
+                                          key a joint euler (degrees) at t seconds,
+                                          with an optional position (studs)
+            marker(t, "name", value=)      a marker event at t seconds
+            curve(t, "LeftShoulder", (qx, qy, qz, qw), type=rotation|position)
+                                          a CurveAnimation key: a quaternion
+                                          curve, or (rx, ry, rz) as an euler;
+                                          type="position" keys a translation
+            face(t, "JawDrop", value)      a face-control track key
             clip(length=2, fps=30, loop=false, name=, priority=, part_scale=)
             easing: Linear Sine Back Quad Quart Quint Bounce Elastic Cubic Expo Circ
                     with dir=In|Out|InOut, or easing="QuadInOut"
@@ -294,9 +301,9 @@ child of its group node.
 ## Test output
 
 ```
-running 203 tests
+running 221 tests
 ...
-test result: ok. 203 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 221 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out
 
 Running tests\corpus.rs
 running 2 tests
@@ -732,7 +739,7 @@ bobe-rs/
   examples/r6_rig.pipe   the R6 rig alone (GLB joint hierarchy)
   proof/render_proof.py  Blender import/render proof
   proof/ops_proof.py     Blender import/render proof with hierarchy checks
-  proof/r6_rig_proof.py   Blender proof of the rig's joint hierarchy and pivots
+  proof/r6_rig_proof.py   Blender proof of the rig GLB's skinned armature (bones, pivots, skin)
   proof/r6_anim_proof.py  Blender proof of the exported clip through the R6 bridge
   tests/corpus.rs     upstream corpus parse/eval tests
   tests/corpus/       real Bob .pipe files (MANIFEST.md has URLs + sha256)

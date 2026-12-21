@@ -2245,7 +2245,7 @@ impl Evaluator {
             EvalError::new("pose: needs an euler angle (rx, ry, rz) in degrees", span)
         })?;
         let easing = easing_args(&args, span)?;
-        let part = self.pose_part(&joint, span)?;
+        let part = self.pose_part(&joint, span, "pose")?;
         // A new keyframe is a snapshot of the pose around it (the nearest
         // earlier key, else the nearest later one, else the rig's rest tree):
         // keying one joint must not silently reset the others to identity.
@@ -2277,13 +2277,13 @@ impl Evaluator {
 
     /// The body part a joint name means in the active rig (or the name itself
     /// with no rig), for `pose(...)` and `curve(...)`.
-    fn pose_part(&self, joint: &str, span: Span) -> Result<String, EvalError> {
+    fn pose_part(&self, joint: &str, span: Span, what: &str) -> Result<String, EvalError> {
         match &self.rig {
             Some(rig) => {
                 let index = rig.resolve_joint(joint).ok_or_else(|| {
                     EvalError::new(
                         format!(
-                            "pose: the {} rig has no joint `{joint}` (joints: {})",
+                            "{what}: the {} rig has no joint `{joint}` (joints: {})",
                             rig.name,
                             rig.joint_names().join(", ")
                         ),
@@ -2328,7 +2328,7 @@ impl Evaluator {
                 span,
             )
         })?;
-        let part = self.pose_part(&joint, span)?;
+        let part = self.pose_part(&joint, span, "curve")?;
         let numbers = args.numbers(2, "value").ok_or_else(|| {
             EvalError::new(
                 "curve: needs a value: (qx, qy, qz, qw), an euler, or a position",
