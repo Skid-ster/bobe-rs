@@ -59,8 +59,8 @@ There is no C++ toolchain or cmake involved. The project itself is MIT licensed.
 
 ## How it is checked
 
-- Unit and property tests plus end-to-end tests: 237 total at the time of writing
-  (221 lib, 2 corpus, 14 e2e), run by `cargo test`.
+- Unit and property tests plus end-to-end tests: 273 total (241 lib, 5 main, 11 cli,
+  2 corpus, 14 e2e), run by `cargo test`.
 - Corpus tests over real Bob scripts: eight upstream `.pipe` files checked in under
   `tests/corpus/` with their upstream paths, URLs and sha256 sums in `MANIFEST.md`. Two of
   them are recorded expected failures (a parser depth guard and an eval depth guard), so a
@@ -90,12 +90,12 @@ steps" sections are the full list; the biggest items are:
   the Blender bridge ignores bobeRS easing when it bakes frames. There is no MCP server:
   driving Studio needs a Studio-side bridge plus an MCP service, which this crate does not
   ship.
-- Bevel only handles convex solids; Bob's boolean-cutter path for non-convex meshes is not
-  implemented, so such parts are refused with an error.
+- Bevel handles non-convex solids through Bob's boolean-cutter path (see the README); an
+  open mesh is still refused, and a bad batch of cutters is skipped rather than forced.
 - One material per part: booleans and `add` keep the left side's material, and `mat` presets
   only cover colour/metallic/roughness/emission.
-- No deform, offset, sweep, loft, sheet, gear, thread or text3d; `extrude2d` takes a simple
-  outline (no holes).
+- Sweep, loft, sheet, gear, thread, text3d and `extrude2d` holes are implemented from
+  Sculta's sources, but shaded at an angle rather than Bob's exact per-face normals.
 - `group()` only shows in GLB; OBJ has no node tree.
 - `solidify` thickening an open sheet is a bobeRS extension; Bob's solidify is a shell.
 - `subsurf` follows Bob's Catmull-Clark rules, but its shading is angle-based rather than

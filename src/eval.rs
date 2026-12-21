@@ -942,24 +942,54 @@ impl Evaluator {
             "extrude2d" | "prism" => {
                 let map =
                     bind(call, &["pts", "z0", "z1"], &["pts", "z0", "z1", "holes", "at", "rot"])?;
-                if map.contains_key("holes") {
-                    return Err(EvalError::new(
-                        "extrude2d: holes= is not supported yet (a simple outline only)",
-                        call.span,
-                    ));
-                }
                 let outline = self.points_arg(&map, "pts", call.span)?;
                 let profile: Vec<(f64, f64)> =
                     outline.iter().map(|p| (p.x as f64, p.y as f64)).collect();
                 // z0/z1 are the extrusion range, so placement takes only rot= and at=.
                 let z0 = self.num_optional(&map, "z0")?.unwrap_or(0.0);
                 let z1 = self.num_optional(&map, "z1")?.unwrap_or(1.0);
+                if z0 == z1 {
+                    return Err(EvalError::new("extrude2d: z0 and z1 must differ", call.span));
+                }
                 let mut geometry = geom::prism_mesh(&profile, z0, z1);
                 if geometry.triangle_count() == 0 {
                     return Err(EvalError::new(
                         "extrude2d: needs an outline of at least 3 distinct (x, y) points",
                         call.span,
                     ));
+                }
+                if let Some((expr, span)) = map.get("holes") {
+                    let value = self.eval_expr(expr)?;
+                    let Value::List(holes) = value else {
+                        return Err(EvalError::new("extrude2d: holes= must be a list of outlines", *span));
+                    };
+                    for hole in &holes {
+                        let Some(points) = to_pts3(hole) else {
+                            return Err(EvalError::new("extrude2d: bad hole", *span));
+                        };
+                        let hole_profile: Vec<(f64, f64)> =
+                            points.iter().map(|p| (p.x as f64, p.y as f64)).collect();
+                        if hole_profile.len() < 3 {
+                            return Err(EvalError::new(
+                                "extrude2d: a hole needs at least 3 points",
+                                *span,
+                            ));
+                        }
+                        let d = (z1 - z0).abs();
+                        let cutter = geom::prism_mesh(
+                            &hole_profile,
+                            z0.min(z1) - d,
+                            z0.max(z1) + d,
+                        );
+                        geometry = boolean::boolean(&geometry, &cutter, BoolOp::Cut).map_err(
+                            |error| {
+                                EvalError::new(
+                                    format!("extrude2d: a hole could not be cut: {error}"),
+                                    *span,
+                                )
+                            },
+                        )?;
+                    }
                 }
                 if let Some(rot) = self.vec3_optional(&map, "rot")? {
                     geometry.transform(euler_matrix(rot));
@@ -975,6 +1005,191 @@ impl Evaluator {
                 positive(sy, "sy", call.span)?;
                 positive(t, "t", call.span)?;
                 self.placed(geom::box_mesh(sx, sy, t, None), &map, call.span)
+            }
+            "sweep" => {
+                let map = bind(
+                    call,
+                    &["profile", "path"],
+                    &["profile", "path", "scale", "scale_end", "taper", "twist", "closed", "up"],
+                )?;
+                let profile = match map.get("profile") {
+                    Some((expr, span)) => match self.eval_expr(expr)? {
+                        Value::List(items) | Value::Tuple(items) => {
+                            let mut profile = Vec::with_capacity(items.len());
+                            for item in &items {
+                                let Some(p) = point_of(item) else {
+                                    return Err(EvalError::new("sweep: profile must be [(x, y), ...]", *span));
+                                };
+                                profile.push((p.x as f64, p.y as f64));
+                            }
+                            profile
+                        }
+                        _ => return Err(EvalError::new("sweep: profile must be [(x, y), ...]", *span)),
+                    },
+                    None => return Err(EvalError::new("sweep: profile must be [(x, y), ...]", call.span)),
+                };
+                let path = self.points_arg(&map, "path", call.span)?;
+                let scale_end = match self.num_optional(&map, "scale_end")? {
+                    Some(end) => Some(end),
+                    None => self.num_optional(&map, "taper")?,
+                };
+                let scales: Vec<f64> = if let Some(end) = scale_end {
+                    vec![1.0, end.clamp(0.05, 10.0)]
+                } else if let Some((expr, span)) = map.get("scale") {
+                    match self.eval_expr(expr)? {
+                        Value::Num(n) => vec![n],
+                        Value::List(xs) | Value::Tuple(xs) if !xs.is_empty() => xs
+                            .iter()
+                            .map(|x| {
+                                as_num(x).ok_or_else(|| {
+                                    EvalError::new("sweep: scale must be a number or a list", *span)
+                                })
+                            })
+                            .collect::<Result<_, _>>()?,
+                        _ => return Err(EvalError::new("sweep: scale must be a number or a list", *span)),
+                    }
+                } else {
+                    vec![1.0]
+                };
+                let twist = self.num_optional(&map, "twist")?.unwrap_or(0.0);
+                let closed = self.bool_optional(&map, "closed")?.unwrap_or(false);
+                let up = self.bool_optional(&map, "up")?.unwrap_or(true);
+                if path.len() < 2 || profile.len() < 3 {
+                    return Err(EvalError::new(
+                        "sweep: needs a profile of 3 or more points and a path of 2 or more distinct points",
+                        call.span,
+                    ));
+                }
+                self.placed(
+                    geom::sweep_mesh(&path, &profile, &scales, twist, closed, up),
+                    &map,
+                    call.span,
+                )
+            }
+            "loft" => self.loft(call),
+            "sheet" => {
+                let map = bind(call, &["rows", "t", "wrap_u"], &["rows", "t", "wrap_u", "at", "rot"])?;
+                let mut grid: Vec<Vec<Vec3>> = Vec::new();
+                if let Some((expr, _)) = map.get("rows") {
+                    if let Value::List(rows) = self.eval_expr(expr)? {
+                        for row in rows {
+                            grid.push(to_pts3(&row).unwrap_or_default());
+                        }
+                    }
+                }
+                let t = self.num_optional(&map, "t")?.unwrap_or(0.02);
+                let wrap = self.bool_optional(&map, "wrap_u")?.unwrap_or(false);
+                let geometry = ops::thicken_grid(&grid, (t * 0.5) as f32, (t * 0.5) as f32, wrap);
+                if geometry.triangle_count() == 0 || t <= 1e-6 {
+                    return Err(EvalError::new(
+                        "sheet: needs 2 or more rows of the same number (2 or more, 3 with wrap_u) of (x,y,z) points and t > 0",
+                        call.span,
+                    ));
+                }
+                self.place_at(geometry, &map, call.span)
+            }
+            "text3d" | "text" => {
+                let map = bind(
+                    call,
+                    &["text", "size", "depth"],
+                    &["text", "size", "depth", "h", "d", "t", "z0", "at", "rot"],
+                )?;
+                let text = match map.get("text") {
+                    Some((expr, span)) => match self.eval_expr(expr)? {
+                        Value::Str(s) | Value::Sym(s) => s,
+                        other => {
+                            return Err(EvalError::new(
+                                format!("text3d: text must be a word or string, found {}", other.type_name()),
+                                *span,
+                            ))
+                        }
+                    },
+                    None => String::new(),
+                };
+                let size = match self.num_optional(&map, "size")? {
+                    Some(size) => size,
+                    None => self.num_optional(&map, "h")?.unwrap_or(0.5),
+                };
+                let depth = match self.num_optional(&map, "depth")? {
+                    Some(depth) => depth,
+                    None => match self.num_optional(&map, "d")? {
+                        Some(depth) => depth,
+                        None => self.num_optional(&map, "t")?.unwrap_or(0.1),
+                    },
+                };
+                if text.is_empty()
+                    || text.len() > 64
+                    || !(size > 1e-5 && depth > 1e-5)
+                    || text.bytes().any(|c| c != b' ' && geom::glyph(c) == 99)
+                {
+                    return Err(EvalError::new(
+                        "text3d: needs 1 to 64 characters of A-Z, 0-9, space and - . _ : and size and depth above 0",
+                        call.span,
+                    ));
+                }
+                self.placed(geom::text3d_mesh(&text, size, depth), &map, call.span)
+            }
+            "gear" => {
+                let map = bind(
+                    call,
+                    &["teeth", "module", "h", "pressure_angle", "bore"],
+                    &["teeth", "module", "h", "pressure_angle", "bore", "z0", "at", "rot"],
+                )?;
+                let teeth = self
+                    .num_optional(&map, "teeth")?
+                    .ok_or_else(|| EvalError::new("gear: needs teeth", call.span))?;
+                let module = self.num_optional(&map, "module")?.unwrap_or(1.0);
+                let h = self.num_optional(&map, "h")?.unwrap_or(1.0);
+                let pressure = self.num_optional(&map, "pressure_angle")?.unwrap_or(20.0);
+                let bore = self.num_optional(&map, "bore")?.unwrap_or(0.0);
+                let geometry = ops::gear(teeth, module, h, pressure, bore)
+                    .map_err(|error| EvalError::new(error, call.span))?;
+                self.placed(geometry, &map, call.span)
+            }
+            "thread" | "helix" => {
+                let map = bind(
+                    call,
+                    &["r_minor", "r_major", "pitch", "turns", "segs"],
+                    &["r_minor", "r_major", "pitch", "turns", "segs", "z0", "at", "rot"],
+                )?;
+                let r0 = self
+                    .num_optional(&map, "r_minor")?
+                    .ok_or_else(|| EvalError::new("thread: needs r_minor", call.span))?;
+                let r1 = self.num_optional(&map, "r_major")?.unwrap_or(r0 * 1.15);
+                let pitch = self.num_optional(&map, "pitch")?.unwrap_or(r0 * 0.3);
+                let turns = self.num_optional(&map, "turns")?.unwrap_or(4.0);
+                let segs = self.num_optional(&map, "segs")?.unwrap_or(28.0);
+                if !(segs >= 0.0) || segs != segs.floor() {
+                    return Err(EvalError::new(
+                        format!("thread: segs must be a whole number >= 0, not {segs}"),
+                        call.span,
+                    ));
+                }
+                if !(r0 > 1e-5 && r1 > r0 + 1e-5 && r1.is_finite()) {
+                    return Err(EvalError::new(
+                        "thread: needs finite 0 < r_minor < r_major",
+                        call.span,
+                    ));
+                }
+                if !(pitch > 1e-5 && pitch.is_finite() && turns > 0.25 && turns.is_finite()) {
+                    return Err(EvalError::new(
+                        "thread: needs finite pitch > 0 and turns > 0.25",
+                        call.span,
+                    ));
+                }
+                if !(pitch * turns <= 1e9 && r1 <= 1e9) {
+                    return Err(EvalError::new(
+                        "thread: too big (length and r_major must be at most 1e9)",
+                        call.span,
+                    ));
+                }
+                let rings = (turns * 8.0).ceil().clamp(8.0, 2048.0) as usize;
+                let segs = segs.clamp(12.0, 96.0) as usize;
+                self.placed(
+                    geom::thread_mesh(r0, r1, pitch, pitch * turns, segs, rings),
+                    &map,
+                    call.span,
+                )
             }
             "smooth" => self.smooth_or_flat(call, true),
             "flat" => self.smooth_or_flat(call, false),
@@ -1334,21 +1549,18 @@ impl Evaluator {
             "add" | "union"
                 if call.args.len() == 1 && matches!(call.args.first(), Some(Arg::Positional(_))) =>
             {
-                // Bob's add with one argument and no at= just returns the mesh
-                // (lists of meshes are merged).
+                // Bob's add with one argument and no at= just returns the mesh;
+                // a list of meshes is merged into one part by union.
                 let args = self.eval_args(call)?;
-                let mut gathered: Option<MeshValue> = None;
-                for value in &args.pos {
-                    gather_meshes(value, &mut gathered);
-                }
-                gathered.map(Value::Mesh).ok_or_else(|| {
-                    EvalError::new(format!("{}: needs a mesh", call.name), call.span)
-                })
+                let Some(value) = args.pos.first() else {
+                    return Err(EvalError::new("add: needs a mesh", call.span));
+                };
+                self.mesh_value_union(value.clone(), call.span).map(Value::Mesh)
             }
             "move" | "translate" | "rot" | "rotate" | "scale" | "add" | "cut" | "subtract"
             | "difference" | "intersect" | "union" | "mat" | "material" | "bevel" | "fillet"
             | "chamfer" | "mirror" | "array" | "radial" | "shell" | "solidify" | "hollow"
-            | "subsurf" | "subdivide" | "align" | "align_z0" | "on" => {
+            | "subsurf" | "subdivide" | "align" | "align_z0" | "on" | "offset" | "deform" => {
                 Err(EvalError::new(
                     format!("`{}` is an operation: put it after a mesh with `|`", call.name),
                     call.span,
@@ -1359,6 +1571,22 @@ impl Evaluator {
     }
 
     fn apply_op(&mut self, call: &Call, value: Value) -> Result<Value, EvalError> {
+        // A list of meshes assigned to a name becomes one part: concatenated
+        // for join, unioned for everything else (Bob's `a.mesh` / `gather`).
+        let value = match value {
+            list @ (Value::List(_) | Value::Tuple(_)) if call.name == "join" => {
+                let mut joined: Option<MeshValue> = None;
+                gather_meshes(&list, &mut joined);
+                match joined {
+                    Some(mesh) => Value::Mesh(mesh),
+                    None => list,
+                }
+            }
+            list @ (Value::List(_) | Value::Tuple(_)) => {
+                Value::Mesh(self.mesh_value_union(list, call.span)?)
+            }
+            other => other,
+        };
         let Value::Mesh(mut mesh) = value else {
             return Err(EvalError::new(
                 format!("`{}` needs a mesh before it (use `shape(...) | {}(...)`)", call.name, call.name),
@@ -1527,6 +1755,22 @@ impl Evaluator {
                     mesh.shade(angle);
                 }
             }
+            "offset" => {
+                let map = bind(call, &["t"], &["t"])?;
+                let t = self.num_optional(&map, "t")?.unwrap_or(0.1);
+                if !t.is_finite() {
+                    return Err(EvalError::new(
+                        "offset: the distance must be a finite number",
+                        call.span,
+                    ));
+                }
+                // Bob's offset(t) is offset_inward(-t): positive moves the surface out.
+                mesh.geometry = ops::offset_inward(&mesh.geometry, -t)
+                    .map_err(|error| EvalError::new(error, call.span))?;
+            }
+            "deform" => {
+                mesh.geometry = self.deform_op(call, &mesh.geometry)?;
+            }
             "align" => {
                 let map = bind(call, &["axis", "mode", "val"], &["axis", "mode", "val"])?;
                 let axis = self.axis_arg(&map, "axis", 2, call.span)?;
@@ -1564,11 +1808,15 @@ impl Evaluator {
                 ops::align(&mut mesh.geometry, 2, "min", top as f64);
             }
             "add" => {
-                // Bob's add is a boolean union; bobeRS keeps its documented
-                // concatenation, so at= copies are simply appended.
-                let map = bind(call, &["mesh"], &["mesh", "at"])?;
-                for copy in self.placed_copies(&map, call.span)? {
-                    mesh.geometry.append(&copy.geometry);
+                // Bob's add is a boolean union; at= copies are unioned first.
+                // With no tool it just gives the part back (already merged).
+                if !call.args.is_empty() {
+                    let map = bind(call, &["mesh"], &["mesh", "at"])?;
+                    let tool = self.tool_at(&map, call.span)?;
+                    mesh.geometry =
+                        boolean::boolean(&mesh.geometry, &tool.geometry, BoolOp::Union).map_err(
+                            |error| EvalError::new(format!("`add` failed: {error}"), call.span),
+                        )?;
                 }
             }
             "cut" | "intersect" | "union" | "subtract" | "difference" => {
@@ -1584,9 +1832,11 @@ impl Evaluator {
                 )?;
             }
             "join" => {
-                let map = bind(call, &["mesh"], &["mesh"])?;
-                let other = self.mesh_arg(&map, "mesh", call.span)?;
-                mesh.geometry.append(&other.geometry);
+                if !call.args.is_empty() {
+                    let map = bind(call, &["mesh"], &["mesh"])?;
+                    let other = self.mesh_arg_concat(&map, "mesh", call.span)?;
+                    mesh.geometry.append(&other.geometry);
+                }
             }
             "smooth" => {
                 let map = bind(call, &["angle"], &["angle"])?;
@@ -1707,13 +1957,49 @@ impl Evaluator {
         let Some((expr, arg_span)) = map.get(name) else {
             return Err(EvalError::new(format!("missing argument `{name}`"), span));
         };
-        match self.eval_expr(expr)? {
-            Value::Mesh(mesh) => Ok(mesh),
-            other => Err(EvalError::new(
-                format!("`{name}` must be a mesh, found {}", other.type_name()),
+        let value = self.eval_expr(expr)?;
+        if !matches!(value, Value::Mesh(_) | Value::List(_) | Value::Tuple(_)) {
+            return Err(EvalError::new(
+                format!("`{name}` must be a mesh, found {}", value.type_name()),
                 *arg_span,
-            )),
+            ));
         }
+        self.mesh_value_union(value, *arg_span)
+    }
+
+    /// The mesh argument, concatenating a list of meshes instead of unioning
+    /// (Bob's `gather`, used by `join`).
+    fn mesh_arg_concat(
+        &mut self,
+        map: &HashMap<String, (&Expr, Span)>,
+        name: &str,
+        span: Span,
+    ) -> Result<MeshValue, EvalError> {
+        let Some((expr, arg_span)) = map.get(name) else {
+            return Err(EvalError::new(format!("missing argument `{name}`"), span));
+        };
+        let value = self.eval_expr(expr)?;
+        let mut joined: Option<MeshValue> = None;
+        gather_meshes(&value, &mut joined);
+        joined.ok_or_else(|| EvalError::new(format!("`{name}` must be a mesh"), *arg_span))
+    }
+
+    /// One part from a value: a mesh is itself, a list of meshes is merged by
+    /// boolean union (Bob's `to_mesh`).
+    fn mesh_value_union(&mut self, value: Value, span: Span) -> Result<MeshValue, EvalError> {
+        let mut parts: Vec<MeshValue> = Vec::new();
+        collect_meshes(&value, &mut parts);
+        let Some((first, rest)) = parts.split_first() else {
+            return Err(EvalError::new("expected a mesh", span));
+        };
+        let mut out = first.clone();
+        for part in rest {
+            out.geometry = boolean::boolean(&out.geometry, &part.geometry, BoolOp::Union)
+                .map_err(|error| {
+                    EvalError::new(format!("could not union the meshes: {error}"), span)
+                })?;
+        }
+        Ok(out)
     }
 
     fn profile_arg(
@@ -1927,6 +2213,168 @@ impl Evaluator {
                 .collect(),
             other => Err(bad(other.type_name())),
         }
+    }
+
+    /// `deform(mode, ...)`: Sculta's deform. The positional arguments depend on
+    /// the mode, as in Bob: bend/twist/taper take axis then angle or factor,
+    /// lattice takes its 8 corners, curve takes a path then the axis.
+    fn deform_op(&mut self, call: &Call, geometry: &Geometry) -> Result<Geometry, EvalError> {
+        let mut positional: Vec<Value> = Vec::new();
+        let mut named: HashMap<String, Value> = HashMap::new();
+        for arg in &call.args {
+            match arg {
+                Arg::Positional(expr) => positional.push(self.eval_expr(expr)?),
+                Arg::Named { name, value, .. } => {
+                    named.insert(name.clone(), self.eval_expr(value)?);
+                }
+            }
+        }
+        let bad = |message: String| EvalError::new(message, call.span);
+        let mode_value = positional.first().or_else(|| named.get("mode"));
+        let mode = match mode_value {
+            Some(Value::Sym(word)) | Some(Value::Str(word)) => match word.as_str() {
+                "bend" => 0,
+                "twist" => 1,
+                "taper" => 2,
+                "lattice" => 4,
+                "curve" => 5,
+                _ => {
+                    return Err(bad(format!(
+                        "deform: mode must be bend, twist, taper, lattice or curve, found `{word}`"
+                    )))
+                }
+            },
+            _ => return Err(bad("deform: mode must be bend, twist, taper, lattice or curve".into())),
+        };
+        let argument = |index: usize, name: &str| -> Option<&Value> {
+            positional.get(index).or_else(|| named.get(name))
+        };
+        let axis_value = |value: &Value| -> Option<usize> {
+            match value {
+                Value::Sym(word) | Value::Str(word)
+                    if word.len() == 1 && "xyzXYZ".contains(word) =>
+                {
+                    Some(axis_index(word))
+                }
+                Value::Num(n) => Some((*n as i64).rem_euclid(3) as usize),
+                _ => None,
+            }
+        };
+        let subdivs = named.get("subdivs").and_then(as_num).unwrap_or(0.0);
+        if !subdivs.is_finite() || subdivs < 0.0 {
+            return Err(bad("deform: subdivs must be zero or more".into()));
+        }
+        let subdivs = subdivs.min(24.0) as usize;
+        if mode == 5 {
+            let path = match argument(1, "path") {
+                Some(value) => to_pts3(value).ok_or_else(|| {
+                    bad("deform('curve') path must be [(x, y, z), ...]".into())
+                })?,
+                None => return Err(bad("deform('curve') needs a path".into())),
+            };
+            let axis = match argument(2, "axis") {
+                Some(value) => axis_value(value)
+                    .ok_or_else(|| bad("deform: axis must be x, y or z".into()))?,
+                None => 2,
+            };
+            return ops::deform_curve(geometry, &path, axis, subdivs)
+                .map_err(|error| EvalError::new(error, call.span));
+        }
+        let axis = if mode == 4 {
+            2
+        } else {
+            match argument(1, "axis") {
+                Some(value) => axis_value(value)
+                    .ok_or_else(|| bad("deform: axis must be x, y or z".into()))?,
+                None => 2,
+            }
+        };
+        let angle = argument(2, "angle").and_then(as_num).unwrap_or(45.0);
+        let factor = argument(2, "factor").and_then(as_num).unwrap_or(0.5);
+        let corners = if mode == 4 {
+            match argument(1, "corners") {
+                Some(value) => to_pts3(value).unwrap_or_default(),
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        ops::deform(geometry, mode, axis, angle, factor, subdivs, &corners)
+            .map_err(|error| EvalError::new(error, call.span))
+    }
+
+    /// `loft(sections, ...)`: Sculta's z-sections `[(z, [(x, y), ...]), ...]`,
+    /// or ring sections of 3D points (a section of one point is a tip).
+    fn loft(&mut self, call: &Call) -> Result<Value, EvalError> {
+        let map = bind(
+            call,
+            &["sections", "segs", "t"],
+            &["sections", "segs", "t", "align", "closed", "exact", "at", "rot"],
+        )?;
+        let sections = match map.get("sections") {
+            Some((expr, _)) => self.eval_expr(expr)?,
+            None => return Err(EvalError::new("loft: needs sections", call.span)),
+        };
+        let xs: Vec<Value> = match sections {
+            Value::List(xs) => xs,
+            _ => Vec::new(),
+        };
+        // Sculta's (z, [(x, y), ...]) sections, sorted by z; a repeated z leaves
+        // a section with no points, which the loft refuses.
+        let mut zs: Vec<(f64, Vec<(f64, f64)>)> = Vec::new();
+        for x in &xs {
+            if let Value::List(p) | Value::Tuple(p) = x {
+                if p.len() == 2 {
+                    if let (Value::Num(z), Some(q)) = (&p[0], to_pts2(&p[1])) {
+                        zs.push((*z, q));
+                        let mut i = zs.len() - 1;
+                        while i > 0 && zs[i - 1].0 >= *z {
+                            if zs[i - 1].0 == *z {
+                                zs[i].1.clear();
+                            }
+                            zs.swap(i - 1, i);
+                            i -= 1;
+                        }
+                    }
+                }
+            }
+        }
+        let exact = self.bool_optional(&map, "exact")?.unwrap_or(false);
+        let geometry = if !zs.is_empty() && zs.len() == xs.len() {
+            let k = zs.iter().map(|z| z.1.len()).max().unwrap_or(0);
+            let same = zs.iter().all(|z| z.1.len() == k);
+            if exact && !same {
+                return Err(EvalError::new(
+                    "loft: exact=true needs sections of one point count",
+                    call.span,
+                ));
+            }
+            let n = if same {
+                k
+            } else {
+                match self.num_optional(&map, "segs")? {
+                    Some(value) => segment_count(value, call.span)?.max(k),
+                    None => 24.max(k),
+                }
+            };
+            let t = self.num_optional(&map, "t")?.unwrap_or(0.0);
+            let align = self.bool_optional(&map, "align")?.unwrap_or(true);
+            ops::loft_z(&zs, n, t, align)
+        } else {
+            let mut sections: Vec<Vec<Vec3>> = Vec::new();
+            for x in &xs {
+                sections.push(to_pts3(x).unwrap_or_default());
+            }
+            let closed = self.bool_optional(&map, "closed")?.unwrap_or(false);
+            ops::loft_sections(&sections, closed)
+        };
+        if geometry.triangle_count() == 0 {
+            return Err(EvalError::new(
+                "loft: needs 2 or more sections: [(x,y,z), ...] of one point count (3 or more; one point is a tip), or Sculta's (z, [(x, y), ...]) at different z",
+                call.span,
+            ));
+        }
+        self.place_at(geometry, &map, call.span)
     }
 
     fn smooth_or_flat(&mut self, call: &Call, smooth: bool) -> Result<Value, EvalError> {
@@ -2695,6 +3143,7 @@ const SELECTOR_WORDS: &[&str] = &[
     "x", "y", "z", "X", "Y", "Z", "min", "center", "max", "left", "right", "front", "back",
     "top", "bottom", "up", "down", "vertical", "horizontal", "top_rim", "bottom_rim",
     "outer_rim", "rim", "rims", "sharp", "convex", "concave", "all",
+    "bend", "twist", "taper", "lattice", "curve",
 ];
 
 /// Unit names `units(...)` accepts, in any case (Bob's `UNITS` list).
@@ -2770,6 +3219,24 @@ fn to_pts3(value: &Value) -> Option<Vec<Vec3>> {
     }
 }
 
+/// A list or tuple of (x, y) pairs.
+fn to_pts2(value: &Value) -> Option<Vec<(f64, f64)>> {
+    let items = match value {
+        Value::List(items) | Value::Tuple(items) => items,
+        _ => return None,
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            Value::List(pair) | Value::Tuple(pair) if pair.len() >= 2 => match (&pair[0], &pair[1]) {
+                (Value::Num(x), Value::Num(y)) => Some((*x, *y)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
 fn point_value(point: Vec3) -> Value {
     Value::Tuple(vec![
         Value::Num(point.x as f64),
@@ -2788,6 +3255,19 @@ fn gather_meshes(value: &Value, out: &mut Option<MeshValue>) {
         Value::List(items) | Value::Tuple(items) => {
             for item in items {
                 gather_meshes(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collect every mesh in `value` (lists included) as its own part.
+fn collect_meshes(value: &Value, out: &mut Vec<MeshValue>) {
+    match value {
+        Value::Mesh(mesh) => out.push(mesh.clone()),
+        Value::List(items) | Value::Tuple(items) => {
+            for item in items {
+                collect_meshes(item, out);
             }
         }
         _ => {}
@@ -3328,9 +3808,26 @@ mod tests {
     }
 
     #[test]
-    fn add_concatenates_meshes() {
+    fn add_unions_meshes() {
+        // Overlapping boxes fuse into one solid, as Bob's add does.
+        let out = eval_src("box(1,1,1) | add(box(1,1,1) | move(0,0,0.5))").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.shells, 1);
+        assert!((s.volume - 1.5).abs() < 1e-4, "volume {}", s.volume);
+        // Disjoint pieces stay separate shells.
         let out = eval_src("box(1,1,1) | add(box(1,1,1) | move(0,0,2))").unwrap();
-        assert_eq!(out.parts[0].geometry.triangle_count(), 24);
+        let s = out.parts[0].geometry.stats();
+        assert_eq!(s.shells, 2);
+        assert!((s.volume - 2.0).abs() < 1e-4, "volume {}", s.volume);
+        // A list of meshes assigned to a name merges into one part.
+        let out = eval_src("xs = [box(1,1,1), box(1,1,1) | move(0,0,0.5)]\nm = xs | add()").unwrap();
+        assert_eq!(out.parts.len(), 1);
+        let s = out.parts[0].geometry.stats();
+        assert_eq!(s.shells, 1);
+        assert!((s.volume - 1.5).abs() < 1e-4, "volume {}", s.volume);
+        // join still concatenates the same list.
+        let out = eval_src("xs = [box(1,1,1), box(1,1,1) | move(0,0,0.5)]\nm = xs | join()").unwrap();
         assert_eq!(out.parts[0].geometry.stats().shells, 2);
     }
 
@@ -3718,7 +4215,7 @@ mod tests {
         let out = eval_src("m = box(1, 1, 1, at=(5, 0, 0))").unwrap();
         let (min, _) = out.parts[0].geometry.bounds().unwrap();
         assert!((min.x - 4.5).abs() < 1e-5, "min {min:?}");
-        // add(at=) appends one copy per point.
+        // add(at=) unions one copy per point (the copies are disjoint here).
         let out = eval_src(
             "m = box(0.2, 0.2, 0.2) | add(box(0.2, 0.2, 0.2), at=[(1, 0, 0), (0, 1, 0)])",
         )
@@ -3958,11 +4455,108 @@ mod tests {
         let out = eval_src("m = sphere(0.5) | bevel(all, 0.1)").unwrap();
         assert!(out.parts[0].geometry.stats().watertight());
 
-        // Non-convex solids are refused rather than silently left alone.
-        let err = eval_src("m = box(1, 1, 1) | add(box(1, 1, 1) | move(0.5, 0, 0)) | bevel(all, 0.1)")
+        // Non-convex solids take Bob's general path instead of being refused.
+        let out = eval_src("m = torus(1, 0.25, segs=8, rings=4) | bevel(all, 0.05)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.genus, Some(1));
+
+        // An open mesh is still refused, with a reason.
+        let err = eval_src("m = revolve([(0.5, 0), (1, 0), (1, 1)], 16) | bevel(all, 0.05)")
             .unwrap_err();
-        assert!(err.to_string().contains("only convex solids"), "{err}");
+        assert!(err.to_string().contains("watertight"), "{err}");
     }
+
+    #[test]
+    fn deform_and_offset_run_through_the_language() {
+        // bend: a tall box curves out sideways.
+        let out = eval_src("m = box(0.2, 0.2, 2) | deform(bend, z, 90)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert!(s.bbox_max.x > 0.4, "{s:?}");
+
+        // taper with a factor keeps the solid closed.
+        let out = eval_src("m = box(1, 1, 2, z0=0) | deform(taper, z, factor=-0.5)").unwrap();
+        assert!(out.parts[0].geometry.stats().watertight());
+
+        // lattice from 8 corners in (x, y, z) bit order.
+        let out = eval_src(
+            "m = box(1, 1, 1) | deform(lattice, corners=[(0,0,0),(1,0,0),(0,1,0),(1,1,0),(0,0,1),(1,0,1),(0,1,1),(1,1,2)])",
+        )
+        .unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert!(s.bbox_max.z > 1.5, "{s:?}");
+
+        // curve along a 3D path.
+        let out = eval_src(
+            "m = box(0.2, 0.2, 1, z0=0) | deform(curve, [(0, 0, 0), (0, 0, 1), (1, 0, 1)], z)",
+        )
+        .unwrap();
+        assert!(out.parts[0].geometry.stats().watertight());
+
+        // errors
+        let err = eval_src("m = box(1, 1, 1) | deform(\"wobble\")").unwrap_err();
+        assert!(err.to_string().contains("bend, twist, taper, lattice or curve"), "{err}");
+        let err = eval_src("m = box(1, 1, 1) | deform(lattice)").unwrap_err();
+        assert!(err.to_string().contains("8 points"), "{err}");
+
+        // offset grows for positive t and shrinks for negative.
+        let out = eval_src("m = box(1, 1, 1) | offset(0.1)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert!((s.volume - 1.728).abs() < 1e-3, "volume {}", s.volume);
+        let out = eval_src("m = box(1, 1, 1) | offset(-0.1)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!((s.volume - 0.512).abs() < 1e-3, "volume {}", s.volume);
+    }
+
+
+    #[test]
+    fn modelling_primitives_run_through_the_language() {
+        let out = eval_src(
+            "m = sweep([(-0.1,-0.1),(0.1,-0.1),(0.1,0.1),(-0.1,0.1)], [(0,0,0),(0,0,1),(1,0,1)])",
+        )
+        .unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert!((s.volume - 0.08).abs() < 1e-3, "volume {}", s.volume);
+
+        let out = eval_src(
+            "m = loft([(0, [(0,0),(1,0),(1,1),(0,1)]), (1, [(0,0),(0.5,0),(0.5,0.5),(0,0.5)])], segs=16)",
+        )
+        .unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert!((s.volume - 0.5833).abs() < 1e-3, "volume {}", s.volume);
+
+        // Ring sections, with a tip.
+        let out = eval_src("m = loft([[(0,0,0),(1,0,0),(0,1,0)], [(0.3,0.3,1)]])").unwrap();
+        assert!(out.parts[0].geometry.stats().watertight());
+
+        let out = eval_src("m = sheet([[(0,0,0),(1,0,0)],[(0,1,0),(1,1,0)]], t=0.1)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert!((s.volume - 0.1).abs() < 1e-3, "volume {}", s.volume);
+
+        let out = eval_src("m = text3d(\"AB\", size=1, depth=0.2)").unwrap();
+        assert!(out.parts[0].geometry.stats().watertight());
+
+        let out = eval_src("m = gear(12, module=0.1, h=0.2, bore=0.2)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.genus, Some(1));
+
+        let out = eval_src("m = thread(0.3, turns=3)").unwrap();
+        assert!(out.parts[0].geometry.stats().watertight());
+
+        // errors
+        let err = eval_src("m = text3d(\"!\", size=1)").unwrap_err();
+        assert!(err.to_string().contains("A-Z"), "{err}");
+        let err = eval_src("m = gear(2)").unwrap_err();
+        assert!(err.to_string().contains("4 to 200"), "{err}");
+    }
+
 
     #[test]
     fn time_names_are_a_still_frame() {
@@ -4023,8 +4617,17 @@ mod tests {
         assert!((s.volume - 1.0).abs() < 1e-4, "volume {}", s.volume);
         let out = eval_src("m = plane(2, 3)").unwrap();
         assert!(out.parts[0].geometry.stats().watertight());
+        // extrude2d holes= cuts each hole outline through the prism.
+        let out = eval_src(
+            "m = prism([(0,0),(2,0),(2,2),(0,2)], 0, 1, holes=[[(0.5,0.5),(1.5,0.5),(1.5,1.5),(0.5,1.5)]])",
+        )
+        .unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.genus, Some(1), "{s:?}");
+        assert!((s.volume - 3.0).abs() < 1e-3, "volume {}", s.volume);
         let err = eval_src("m = prism([(0,0),(1,0),(1,1)], holes=[[(0.2,0.2)]])").unwrap_err();
-        assert!(err.to_string().contains("holes"), "{err}");
+        assert!(err.to_string().contains("hole"), "{err}");
 
         // Operation aliases: chamfer, translate, rotate, material, subtract, instance.
         let out = eval_src("m = box(1, 1, 1) | chamfer(all, 0.05)").unwrap();

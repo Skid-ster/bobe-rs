@@ -49,14 +49,24 @@ shapes      box(w, d=w, h=d, z0=, at=, rot=)   centred in X/Y; z0= sets the bott
             revolve(profile, segs=)       profile = [(r, z), ...] counter-clockwise; also lathe
             pipe(ro=0.5, ri=0.4, h=1, segs=, axis=)   hollow cylinder, also tube_cyl
             polygon(n=6, r=0.5, h=1)       regular prism, also spelled ngon
-            extrude2d(pts, z0=0, z1=1)     extrude a 2D outline, also spelled prism
+            extrude2d(pts, z0=0, z1=1, holes=)  extrude a 2D outline, also spelled prism
+            sweep(profile, path, scale=, twist=, closed=)
+                                          sweep a 2D profile [(x,y),...] along a path
+            loft(sections, segs=, t=, align=, closed=, exact=)
+                                          (z, [(x, y), ...]) sections, or 3D rings
+            sheet(rows, t=0.02, wrap_u=false)  a thickened grid of (x,y,z) rows
+            text3d(text, size=0.5, depth=0.1)  block letters, also spelled text
+            gear(teeth, module=1, h=1, pressure_angle=20, bore=0)
+                                          involute spur gear
+            thread(r_minor, r_major=1.15*r_minor, pitch=0.3*r_minor, turns=4, segs=28)
+                                          screw thread, also spelled helix
             plane(sx=1, sy=sx, t=0.001)    thin slab
             every shape takes z0=, at=(x,y,z)|[points] and rot=(rx,ry,rz)
 
 operations  move(x, y, z)                  translate
             rot(x, y, z, deg=true)         rotate about X, then Y, then Z
             scale(s) | scale(x, y, z)      uniform or per-axis
-            add(mesh)                     concatenate (not a boolean union)
+            add(mesh)                     boolean union (at= copies unioned first)
             union(mesh)                   boolean union
             cut(mesh)                     boolean difference: this shape minus mesh
             intersect(mesh)               boolean intersection with mesh
@@ -71,6 +81,11 @@ operations  move(x, y, z)                  translate
             radial(n=6, r=0, axis=z)       n copies turned around the axis, unioned
             shell(t=0.1, open_top=true)    hollow a solid, walls t thick, open top
             solidify(t=0.1, open_top=false)  hollow a solid closed, or thicken a sheet
+            offset(t=0.1)                 move the surface out by t (negative moves in)
+            deform(mode, axis=z, angle=45, factor=0.5, corners=, subdivs=)
+                                          bend twist taper (angle/factor), lattice
+                                          (corners= 8 points in x,y,z bit order),
+                                          curve (path=[(x,y,z),...], axis)
             subsurf(levels=1, crease=0)    Catmull-Clark; crease= keeps edges sharper
             align(axis, min|center|max, val)   move that side of the part to val
             on(base) / align_z0(z)         stack on another part / set the bottom

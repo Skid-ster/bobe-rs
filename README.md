@@ -22,14 +22,16 @@ y4m), with the geometry checks Bob-style tools report.
   with positional and named arguments, and `|` pipe chains.
 - Shapes: `box`, `cylinder` (alias `cyl`), `cone`, `sphere`, `icosphere`, `torus`, `tube`,
   `revolve`, `pipe` (hollow cylinder), `polygon` (regular prism), `extrude2d` (an outline
-  extruded between two z values) and `plane`, with Bob's defaults, `axis=x|y|z`, `z0=`,
+  extruded between two z values, with optional `holes=`), `sweep`, `loft`, `sheet`,
+  `text3d`, `gear`, `thread` and `plane`, with Bob's defaults, `axis=x|y|z`, `z0=`,
   `at=` and `rot=`. Sculta's shape names work too: `cube`, `uvsphere`, `lathe`, `ngon`,
-  `tube_cyl`, `prism`.
-- Operations: `move`, `rot`, `scale`, `add` (mesh concatenation), `union`, `cut`,
+  `tube_cyl`, `prism`, `text`, `helix`.
+- Operations: `move`, `rot`, `scale`, `add` (boolean union), `union`, `cut`,
   `intersect` (true booleans, all taking `at=`), `join` (plain merge), `bevel` (and `fillet`,
-  the same cut with a rounded default), `shell`/`solidify`, `subsurf`, `mirror`, `array`,
-  `radial`, `align`/`on`/`align_z0`, `smooth`/`flat` shading, `mat` with Bob's named
-  presets, `inst` copies and `group` (a GLB node hierarchy).
+  the same cut with a rounded default), `shell`/`solidify`, `offset`, `deform` (bend, twist,
+  taper, lattice, curve), `subsurf`, `mirror`, `array`, `radial`, `align`/`on`/`align_z0`,
+  `smooth`/`flat` shading, `mat` with Bob's named presets, `inst` copies and `group` (a GLB
+  node hierarchy).
 - Runtime names: `units("mm")` records the scene's unit (geometry stays metres, as in Bob),
   `del("name")` drops a part and its variable, and `t`, `frame`, `frames`, `fps` are the
   animation time (a still is frame 0 of 1 at 30 fps; during `render(frames=N)` they are live).
@@ -121,14 +123,24 @@ shapes      box(w, d=w, h=d, z0=, at=, rot=)   centred in X/Y; z0= sets the bott
             revolve(profile, segs=)       profile = [(r, z), ...] counter-clockwise; also lathe
             pipe(ro=0.5, ri=0.4, h=1, segs=, axis=)   hollow cylinder, also tube_cyl
             polygon(n=6, r=0.5, h=1)       regular prism, also spelled ngon
-            extrude2d(pts, z0=0, z1=1)     extrude a 2D outline, also spelled prism
+            extrude2d(pts, z0=0, z1=1, holes=)  extrude a 2D outline, also spelled prism
+            sweep(profile, path, scale=, twist=, closed=)
+                                          sweep a 2D profile [(x,y),...] along a path
+            loft(sections, segs=, t=, align=, closed=, exact=)
+                                          (z, [(x, y), ...]) sections, or 3D rings
+            sheet(rows, t=0.02, wrap_u=false)  a thickened grid of (x,y,z) rows
+            text3d(text, size=0.5, depth=0.1)  block letters, also spelled text
+            gear(teeth, module=1, h=1, pressure_angle=20, bore=0)
+                                          involute spur gear
+            thread(r_minor, r_major=1.15*r_minor, pitch=0.3*r_minor, turns=4, segs=28)
+                                          screw thread, also spelled helix
             plane(sx=1, sy=sx, t=0.001)    thin slab
             every shape takes z0=, at=(x,y,z)|[points] and rot=(rx,ry,rz)
 
 operations  move(x, y, z)
             rot(x, y, z, deg=true)         rotate about X, then Y, then Z
             scale(s) | scale(x, y, z)
-            add(mesh)                     concatenate (not a boolean union)
+            add(mesh)                     boolean union (at= copies unioned first)
             union(mesh)                   boolean union
             cut(mesh)                     boolean difference: this shape minus mesh
             intersect(mesh)               boolean intersection with mesh
@@ -192,8 +204,8 @@ outward-facing surfaces. Profile corners sharper than ~60 degrees get split norm
 crisp while curved walls are smooth.
 
 Booleans need closed, oriented solids (every primitive here is one). They are computed by the
-`manifold-rust` kernel and the result is always watertight and manifold; `add` remains a plain
-concatenation for when you want overlapping shells.
+`manifold-rust` kernel and the result is always watertight and manifold; `join` remains a
+plain concatenation for when you want overlapping shells.
 
 `shell(t, open_top=true)` erodes the solid inward by `t` along the intersection of each
 vertex's face planes, then cuts the inner solid away - Bob's own approach (`ops.rt`). With the
@@ -276,11 +288,12 @@ scene renders something.
 
 ```
 saucer: V=130 F=256 WT=ok B=0 NM=0 s=1 bbox=[-0.550,-0.550,-0.030]..[0.550,0.550,0.000] vol=0.0285 g=0
-mug: V=538 F=1060 WT=ok B=0 NM=0 s=4 bbox=[-0.420,-0.420,0.004]..[0.560,0.420,0.624] vol=0.0568
+mug: V=560 F=1120 WT=ok B=0 NM=0 s=1 bbox=[-0.420,-0.420,0.004]..[0.560,0.420,0.624] vol=0.0562 g=1
 ```
 
-(`WT` watertight, `B` boundary edges, `NM` non-manifold edges, `s` shells, `g` genus. The mug has
-4 shells because `add` concatenates; use `union` for a real boolean union.)
+(`WT` watertight, `B` boundary edges, `NM` non-manifold edges, `s` shells, `g` genus. The mug is
+one shell of genus 1: `add` unions the handle onto the cup, so the handle's loop is a
+through-hole.)
 
 `examples/boolean.pipe` is the boolean milestone - a mug whose handle is attached with `union`
 and a block with a drilled hole made by `cut`:
@@ -322,9 +335,9 @@ child of its group node.
 ## Test output
 
 ```
-running 221 tests
+running 241 tests
 ...
-test result: ok. 221 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out
+test result: ok. 241 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out
 
 Running unittests src\main.rs
 running 5 tests
@@ -381,16 +394,29 @@ the added primitives have their own tests: `cube`/`uvsphere`/`lathe`/`ngon`/`tub
 `plane`, `chamfer`/`translate`/`rotate`/`material`/`subtract`/`instance`, and keyword aliases
 (`radius=`, `segments=`, `count=`), with `pipe`, `polygon` and `prism` also checked directly in
 `geom` (watertight, genus, volume; `prism` includes a concave L outline through ear clipping).
+The modelling primitives have their own tests: `sweep` (a mitred L path keeping its volume,
+a taper, a closed ring of genus 1), `thread` (watertight between its minor and major
+cylinders), `text3d` (glyph lookup and per-glyph extents), `sheet` thickening a grid (and a
+wrapped one into a tube), `loft` between z sections and 3D rings (a cone from a tip),
+`gear` (between its root and tip cylinders, a bore making it genus 1, Sculta's validation)
+and `extrude2d` holes through the evaluator.
 Bevel has its own
 tests: chamfered and rounded boxes (watertight, genus 0, volume shrinks), a top-rim-only cut
 that leaves the bottom footprint, per-selector differences, a chamfered cylinder rim, a width
-clamped instead of emptying the solid, unchanged output when no edge is sharp, a refusal on a
-non-convex solid and the argument errors. The mesh operators have their own tests: a welded box
+clamped instead of emptying the solid, unchanged output when no edge is sharp, an L prism
+rebuilt through the z-prism path (vertical rounding and a rim), a prism with a drilled hole
+whose rim bevel keeps its through-hole, a torus through the boolean-cutter path (genus kept,
+convex cuts shrink it while concave fills grow it), a concave fill that adds material, a
+refusal on an open mesh and the argument errors. The mesh operators have their own tests: a welded box
 topology, open and closed shells (watertight, exact hand volumes, the cavity as a second
 surface, a thickness that does not fit refused), a sheet thickened to its exact volume and a
 solid hollowed, Catmull-Clark counts (six triangles per triangle per level), watertightness,
 volume convergence and creases, mirror doubling a solid off the plane but merging one that
-straddles it, array/radial copy counts and summed volumes, and align min/center/max. The
+straddles it, array/radial copy counts and summed volumes, align min/center/max, offset moving
+a box's surface to the exact grown and shrunk volumes and a cylinder's to its widened prism,
+and every deform mode (bend keeps the arc length, twist turns the ends, taper scales along
+the axis, lattice maps a box onto its 8 corners exactly, curve follows a 3D path and refuses
+a degenerate one). The
 evaluator adds `shell`/`solidify`/`subsurf`, `mirror`/`array`/`radial`/`align`/`on`, `group`
 (part tagging by name and inst copies, pivots recorded, no match is an error) and `inst`'s
 shared mesh ids. The GLB exporter tests group node names, parents, translations and
@@ -748,7 +774,8 @@ bobe-rs/
   src/geom.rs         mesh type, primitives, transforms, mesh checks
   src/ops.rs          shell/solidify, Catmull-Clark subsurf, mirror/array/radial, align
   src/boolean.rs      union/cut/intersect via manifold-rust (MeshGL conversion)
-  src/bevel.rs        edge selection and the convex chamfer/round cut
+  src/bevel.rs        edge selection, the convex chamfer/round cut and the general
+                      boolean-cutter path
   src/eval.rs         evaluator, argument binding, materials, scene commands
   src/export/obj.rs   OBJ writer
   src/export/glb.rs   GLB (binary glTF 2.0) writer
@@ -788,9 +815,6 @@ The project itself is MIT licensed.
 
 ## Known limits (honest)
 
-- `add` is still concatenation, not a boolean union (Bob's `add` is a boolean): overlapping
-  shells stay separate, and the reported volume sums shells (so overlaps count twice). Use
-  `union` for a real union. `join` is a plain merge, as Bob's is.
 - One material per part: `add` and the booleans keep the left side's material, and the right
   side's is dropped (a cut's new inner surface is not given the cutter's material).
 - `mat` presets map onto colour/metallic/roughness/emission: transmission, ior, clearcoat,
@@ -810,10 +834,13 @@ The project itself is MIT licensed.
   normals that interpolate to zero are rebuilt from the adjacent faces.
 - The fallback for dirty input is Manifold's robust engine, which is correct but can be slow on
   large self-intersecting meshes.
-- Bevel is the documented subset: watertight **convex** solids. The edge selection, profile
-  (chamfer for `segs=1`, circular arc otherwise) and width limits follow Bob, but his
-  boolean-cutter path for non-convex meshes, z-prism rebuilds and concave fills are not
-  implemented, so a non-convex part is refused with an error rather than left un-beveled.
+- Bevel follows Bob's whole path: a convex solid is clipped by the profile planes; any other
+  watertight solid goes through his boolean cutters (edges swept as cutters along chained
+  runs, fills for concave edges), with straight z prisms rebuilt from their outline
+  (rounded verticals, inset rims, or both) and prisms with holes getting their rims
+  rebuilt and the holes cut back through. A batch of cutters is only kept when the
+  boolean keeps the input's shell count and genus (down to single cutters, which are
+  skipped), so the output keeps the input's topology. An open mesh is still refused.
 - `units(...)` only records the scene's unit name, as in Bob: the geometry stays in metres.
   `t`, `frame`, `frames`, `fps` are live during a frame sweep (`render(frames=N)`) and the
   still-frame values otherwise.
@@ -836,8 +863,12 @@ The project itself is MIT licensed.
   call, and a later part that reuses the name is not tagged.
 - `inst` copies share one GLB mesh through a node matrix; each copy is still a separate part
   in the checks and in OBJ (one object each).
-- No deform, offset, sweep, loft, sheet, gear, thread or text3d. `extrude2d`/`prism` takes a
-  simple outline without holes.
+- `deform` follows Sculta's five modes, but its shading is angle-based (35 degrees) rather
+  than Bob's per-face normals, and `offset` welds through the plane solve without Bob's
+  separate report of folded faces.
+- `sweep`, `loft`, `sheet`, `text3d`, `gear` and `thread` follow Sculta's parameters and
+  checks, but they are shaded at an angle (35 degrees) rather than Bob's exact per-face
+  normals, and `thread` caps its ends flat instead of Sculta's exact cap faces.
 - `smooth()`/`flat()` are applied to vertex normals: `flat()` splits vertices per face (so
   counts grow), and `smooth(angle)` averages normals at shared positions within the angle.
 - Error positions use Bob's 1-based line and byte column, but render as `line:column:` rather
@@ -846,9 +877,9 @@ The project itself is MIT licensed.
   as Bob reads both. Strings may span lines.
 - Booleans and tuples are bobeRS values; Bob has only numbers and lists. Comparisons and
   `not` return booleans here (Bob returns 1/0), and truthiness treats them the same.
-- A comprehension's iterable, `and`/`or` operands, and `def` bodies follow Bob, but bobeRS
-  does not yet merge a list of meshes assigned to a name into one part (Bob does); use
-  `join(...)` or `add(...)` for that.
+- A comprehension's iterable, `and`/`or` operands, and `def` bodies follow Bob; a list of
+  meshes assigned to a name merges into one part when used as a mesh (unioned, or
+  concatenated by `join`), as Bob's `to_mesh` does.
 - GLB uses unsigned-int indices and one primitive per part; no texture coordinates. Group
   nodes and inst sharing are GLB-only (OBJ writes flat objects).
 - CLI parity is partial. `inspect` is missing (there is no OBJ/STL mesh loader in the base),
@@ -861,15 +892,11 @@ The project itself is MIT licensed.
 
 ## Next steps
 
-1. **Bevel, generalised**: the boolean-cutter path for non-convex solids (edges swept as
-   cutters, fills for concave edges), z-prism rebuilds, and chained edge runs.
-2. **Deform / offset**: Bob's bend, twist, taper, lattice and curve deform, and `offset(t)`.
-3. **Materials**: full PBR options (transmission, ior, clearcoat, sheen, textures),
+1. **Materials**: full PBR options (transmission, ior, clearcoat, sheen, textures),
    per-part material warnings on `add`, and sRGB tuple/hex parity everywhere.
-4. **More modelling**: sweep, loft, sheet, gear, thread, text3d, and `extrude2d` holes.
-5. **Renderer depth**: MIS and emissive-mesh light sampling, textures and HDRI,
+2. **Renderer depth**: MIS and emissive-mesh light sampling, textures and HDRI,
    depth of field, glass, bloom and lens effects, and Bob's physical sky.
-6. **Animation, deeper**: IK, physics, smooth skin weights, and an MCP server so agents can
+3. **Animation, deeper**: IK, physics, smooth skin weights, and an MCP server so agents can
    drive Studio directly.
-7. **CLI parity, remaining**: `inspect`, strict outline validation, and the JSON fields the
+4. **CLI parity, remaining**: `inspect`, strict outline validation, and the JSON fields the
    base has no data for (`warnings`, `log`, `open_at`, `surface_area`, material names).

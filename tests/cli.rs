@@ -196,8 +196,10 @@ fn json_has_bobs_part_fields() {
     assert!(saucer.get("genus").is_none(), "{saucer:?}");
     assert!(saucer.get("verts").is_none(), "{saucer:?}");
     assert!(saucer.get("boundary_edges").is_none(), "{saucer:?}");
-    // The mug is four shells, so that field is kept.
-    assert_eq!(parts["mug"]["components"], 4);
+    // `add` is a boolean union, so the mug is one genus-1 shell: compact JSON
+    // leaves out components (one) and keeps genus.
+    assert!(parts["mug"].get("components").is_none(), "{:?}", parts["mug"]);
+    assert_eq!(parts["mug"]["genus"], 1);
     // bobeRS's own fields: a material object and the scene unit.
     assert!(saucer["material"]["color"].is_array());
     assert_eq!(value["units"], "m");
