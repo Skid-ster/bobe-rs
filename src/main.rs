@@ -257,6 +257,7 @@ fn print_help() {
     println!("  --fps F               override render(fps=)");
     println!("  --set name=value      replace the script's first top-level `name = ...`");
     println!("  --variant \"a=1;b=2\"   one more run per variant");
+    println!("  --strict/--no-strict  reject (default) or build with a warning a self-crossing outline");
 }
 
 /// Everything `eval` and `render` take, parsed once.

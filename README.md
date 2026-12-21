@@ -359,14 +359,14 @@ child of its group node.
 ## Test output
 
 ```
-running 261 tests
+running 282 tests
 ...
-test result: ok. 261 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out
+test result: ok. 282 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out
 
 Running unittests src\main.rs
-running 5 tests
+running 8 tests
 .....
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
 Running tests\cli.rs
 running 11 tests
@@ -423,7 +423,18 @@ a taper, a closed ring of genus 1), `thread` (watertight between its minor and m
 cylinders), `text3d` (glyph lookup and per-glyph extents), `sheet` thickening a grid (and a
 wrapped one into a tube), `loft` between z sections and 3D rings (a cone from a tip),
 `gear` (between its root and tip cylinders, a bore making it genus 1, Sculta's validation)
-and `extrude2d` holes through the evaluator.
+and `extrude2d` holes through the evaluator. Import has its own tests: an OBJ box with
+quads, negative indices and `v/vt/vn` tokens, our own OBJ export round-tripped, a concave
+ngon ear-clipped, ASCII and binary STL, the weld tolerance scaling with the model, and the
+errors (a missing file, an unknown extension, a face past the vertex list, a non-finite
+coordinate); the evaluator checks `load`/`import` with `yup=` and `z0=`. The strict outline
+check is tested on a bowtie outline (an error, or built with a warning under `--no-strict`),
+a crossing hole, a crossing revolve profile joined to the axis, and clean rings, with the
+CLI flag itself driven end to end. The geometry queries are checked too: `volume`/`bbox`,
+`section` of a box and of a pipe (two loops), `clearance` between boxes, `print` and the
+log order, `color` leaving the rest of the material alone, `bezier` through its control
+points, `arc_tube`'s arc, and `terrain` (watertight, spanning its footprint, deterministic,
+with a basin dipping below the ground).
 Bevel has its own
 tests: chamfered and rounded boxes (watertight, genus 0, volume shrinks), a top-rim-only cut
 that leaves the bottom footprint, per-selector differences, a chamfered cylinder rim, a width
