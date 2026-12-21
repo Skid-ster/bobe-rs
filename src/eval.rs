@@ -1350,14 +1350,20 @@ impl Evaluator {
                 if let Some(denoise) = args.flag(99, "denoise") {
                     settings.denoise = denoise;
                 }
+                if let Some(bloom) = args.opt_num(99, "bloom", span)? {
+                    settings.bloom = bloom.max(0.0) as f32;
+                }
+                if let Some(lens) = args.opt_num(99, "lens", span)? {
+                    settings.lens = lens.max(0.0) as f32;
+                }
                 if let Some(tonemap) = args.word(99, "tonemap") {
                     settings.tonemap = match tonemap.to_ascii_lowercase().as_str() {
                         "none" | "linear" => render::Tonemap::None,
                         _ => render::Tonemap::Aces,
                     };
                 }
-                // view=, transparent=, studio=, bloom=, lens= and round= are
-                // accepted but not implemented.
+                // view=, transparent=, studio= and round= are accepted but not
+                // implemented.
                 Ok(Value::None)
             }
             "add" | "union"
@@ -3836,8 +3842,8 @@ mod tests {
     fn scene_commands_take_bobs_shapes() {
         let out = eval_src(
             "light(\"area\", at=[(1, 2, 3), (-1, 0, 2)], look=(0, 0, 1), power=50, size=(2, 1), color=\"#ffaa00\")\n\
-             world(sun=(0, -1, 0.5), sky=(0.1, 0.2, 0.3), ground=\"#334455\")\n\
-             render(size=120, spp=4, bounces=2, clamp=0, tonemap=\"none\", ground=false)",
+             world(sun=(0, -1, 0.5), sky=(0.1, 0.2, 0.3), ground=\"#334455\", hdri=\"sky.hdr\")\n\
+             render(size=120, spp=4, bounces=2, clamp=0, tonemap=\"none\", ground=false, bloom=0.4, lens=0.2)",
         )
         .unwrap();
         let scene = &out.scene;
@@ -3851,6 +3857,7 @@ mod tests {
         // sky= is an extension: a colour sets every gradient band.
         assert_eq!(scene.world.top, [0.1, 0.2, 0.3]);
         assert_eq!(scene.world.horizon, [0.1, 0.2, 0.3]);
+        assert_eq!(scene.world.hdri.as_deref(), Some("sky.hdr"));
         assert!(scene.ground.enabled);
         assert_eq!(scene.ground.color, [0x33 as f32 / 255.0, 0x44 as f32 / 255.0, 0x55 as f32 / 255.0]);
         // render(size=120) is square; ground=false turns the plane off.
@@ -3860,6 +3867,8 @@ mod tests {
         assert_eq!(scene.settings.clamp, 0.0);
         assert_eq!(scene.settings.tonemap, render::Tonemap::None);
         assert!(!scene.settings.ground);
+        assert_eq!(scene.settings.bloom, 0.4);
+        assert_eq!(scene.settings.lens, 0.2);
     }
 
     #[test]

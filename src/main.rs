@@ -105,7 +105,8 @@ scene       light("point"|"area"|"sun", at=, look=|dir=, color=, power=, size=, 
                   sun_color=, sky=, ground=)
             ground(color=, roughness=, metallic=)   the plane under the parts
             render(size=(w,h), spp=64, bounces=4, clamp=10, exposure=, seed=,
-                   tonemap=aces|none, ground=true, threads=, frames=, fps=, denoise=false)
+                   tonemap=aces|none, ground=true, threads=, frames=, fps=, denoise=false,
+                   bloom=, lens=)
 
 math        sqrt sin cos tan asin acos atan atan2 abs floor ceil round radians degrees
             exp log pow int float min max len sum range linspace clamp lerp ease

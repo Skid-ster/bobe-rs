@@ -160,7 +160,8 @@ scene       light("point"|"area"|"sun", at=, look=|dir=, color=, power=, size=, 
                   sun_color=, sky=, ground=)
             ground(color=, roughness=, metallic=)
             render(size=(w,h), spp=64, bounces=4, clamp=10, exposure=, seed=,
-                   tonemap=aces|none, ground=true, threads=, frames=, fps=, denoise=false)
+                   tonemap=aces|none, ground=true, threads=, frames=, fps=, denoise=false,
+                   bloom=, lens=)
 
 time        t  frame  frames  fps      live during render(frames=N); a still is frame 0 of 1 at 30 fps
 
@@ -742,6 +743,12 @@ quadrature of one triangle's emission, for three material/view pairs) and
   the gradient. `env_distribution_is_a_pdf_and_the_sampler_matches_it` checks the pdf
   integrates to one and reproduces the map's radiance integral, and
   `an_hdri_world_replaces_the_gradient_sky` renders a flat red map end to end.
+- **Bloom and lens**: `render(bloom=, lens=)` post-processes the linear frame
+  before the tone curve: bloom blurs everything above 1.0 with a separable
+  Gaussian (sigma 4 px) and adds it back at the given strength, and the lens
+  applies a vignette plus a slight radial chromatic split. Zero is the exact
+  identity (no work is done), pinned by
+  `bloom_spreads_highlights_and_the_lens_vignettes`.
 
 `proof/character_render.png`: an explorer stands on a grassy hill - blue shirt, navy trousers,
 black boots with a soft sheen, a skin-toned head with a brown hair cap, two black eyes and a
@@ -839,9 +846,9 @@ The project itself is MIT licensed.
   textures are still dropped.
 - The path tracer is a subset of Bob's renderer. It has HDRI environments
   (`world(hdri="sky.hdr")`, an equirectangular Radiance `.hdr` replacing the
-  gradient sky and importance-sampled by luminance) but no material textures,
-  no bloom,
-  lens effects or transparent RGBA output, and no spot lights (a spot is a point light). Direct
+  gradient sky and importance-sampled by luminance) and bloom/lens effects
+  (`render(bloom=, lens=)`), but no material textures,
+  no transparent RGBA output, and no spot lights (a spot is a point light). Direct
   light comes from next-event estimation, MIS-weighted against BSDF sampling for analytic
   lights and emissive triangles (the sun stays a delta, NEE-only); the sky is a three-band
   gradient, not Bob's physical sky model (`physical=` is accepted and ignored); `view=` and

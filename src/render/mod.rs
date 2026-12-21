@@ -192,6 +192,10 @@ pub struct RenderSettings {
     pub fps: f64,
     /// Capture the albedo/normal guides and denoise the frame after rendering.
     pub denoise: bool,
+    /// Bloom strength on the linear frame (0 = off).
+    pub bloom: f32,
+    /// Lens strength (vignette + chromatic split) on the linear frame (0 = off).
+    pub lens: f32,
 }
 
 impl Default for RenderSettings {
@@ -210,6 +214,8 @@ impl Default for RenderSettings {
             frames: 1,
             fps: 30.0,
             denoise: false,
+            bloom: 0.0,
+            lens: 0.0,
         }
     }
 }
@@ -318,6 +324,82 @@ impl Image {
         }
         let mean = sum / self.pixels.len().max(1) as f64;
         (min, max, mean as f32)
+    }
+}
+
+/// Bloom: everything brighter than a threshold is blurred with a separable
+/// Gaussian and added back at `strength` - the glow around highlights.
+fn apply_bloom(pixels: &mut [Vec3], width: usize, height: usize, strength: f32) {
+    const THRESHOLD: f32 = 1.0;
+    let mut bright: Vec<Vec3> = pixels
+        .iter()
+        .map(|&p| {
+            let l = luminance(p);
+            if l > THRESHOLD { p * ((l - THRESHOLD) / l) } else { Vec3::ZERO }
+        })
+        .collect();
+    // Separable Gaussian, sigma 4 px.
+    const RADIUS: isize = 12;
+    let sigma = 4.0f32;
+    let kernel: Vec<f32> = (-RADIUS..=RADIUS)
+        .map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp())
+        .collect();
+    let norm: f32 = kernel.iter().sum();
+    let kernel: Vec<f32> = kernel.iter().map(|k| k / norm).collect();
+
+    let mut temp = vec![Vec3::ZERO; bright.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let mut sum = Vec3::ZERO;
+            for (k, offset) in (-RADIUS..=RADIUS).enumerate() {
+                let xx = (x as isize + offset).clamp(0, width as isize - 1) as usize;
+                sum += bright[y * width + xx] * kernel[k];
+            }
+            temp[y * width + x] = sum;
+        }
+    }
+    for y in 0..height {
+        for x in 0..width {
+            let mut sum = Vec3::ZERO;
+            for (k, offset) in (-RADIUS..=RADIUS).enumerate() {
+                let yy = (y as isize + offset).clamp(0, height as isize - 1) as usize;
+                sum += temp[yy * width + x] * kernel[k];
+            }
+            bright[y * width + x] = sum;
+        }
+    }
+    for (pixel, glow) in pixels.iter_mut().zip(&bright) {
+        *pixel += *glow * strength;
+    }
+}
+
+/// Lens effects: a vignette and a slight radial chromatic split, both scaled
+/// by `strength`.
+fn apply_lens(pixels: &mut [Vec3], width: usize, height: usize, strength: f32) {
+    let source = pixels.to_vec();
+    let (cx, cy) = (width as f32 * 0.5, height as f32 * 0.5);
+    let half = (cx * cx + cy * cy).sqrt().max(1.0);
+    let tap = |x: f32, y: f32, channel: usize| -> f32 {
+        let x = x.clamp(0.0, width as f32 - 1.0);
+        let y = y.clamp(0.0, height as f32 - 1.0);
+        let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(width - 1), (y0 + 1).min(height - 1));
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let at = |x: usize, y: usize| source[y * width + x][channel];
+        (at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx) * (1.0 - fy)
+            + (at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx) * fy
+    };
+    let shift = strength * 0.02;
+    for y in 0..height {
+        for x in 0..width {
+            let (dx, dy) = (x as f32 - cx, y as f32 - cy);
+            let r = (dx * dx + dy * dy).sqrt() / half;
+            let vignette = (1.0 - strength * r * r).max(0.0);
+            let red = tap(cx + dx * (1.0 + shift), cy + dy * (1.0 + shift), 0);
+            let green = source[y * width + x].y;
+            let blue = tap(cx + dx * (1.0 - shift), cy + dy * (1.0 - shift), 2);
+            pixels[y * width + x] = Vec3::new(red, green, blue) * vignette;
+        }
     }
 }
 
@@ -828,6 +910,9 @@ struct Prepared {
     threads: usize,
     /// Keep the first-hit albedo/normal buffers for the denoiser.
     capture_aovs: bool,
+    /// Post-process strengths on the linear frame (0 = off).
+    bloom: f32,
+    lens: f32,
 }
 
 /// The three-band sky radiance along `dir`: horizon to top above the horizon,
@@ -1314,6 +1399,14 @@ impl Prepared {
                 normal.push(aov.normal);
             }
         }
+        // Bloom first, then the lens: the vignette darkens the glow's edges
+        // as a real lens would.
+        if self.bloom > 0.0 {
+            apply_bloom(&mut pixels, self.width, self.height, self.bloom);
+        }
+        if self.lens > 0.0 {
+            apply_lens(&mut pixels, self.width, self.height, self.lens);
+        }
         Image {
             width: self.width,
             height: self.height,
@@ -1576,6 +1669,8 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         seed: scene.settings.seed,
         threads: scene.settings.threads,
         capture_aovs: scene.settings.denoise,
+        bloom: scene.settings.bloom.max(0.0),
+        lens: scene.settings.lens.max(0.0),
     };
     prepared
 }
@@ -1772,6 +1867,50 @@ mod tests {
                 / image.pixels.len() as f32;
             assert!((mean - 1.0).abs() < tolerance, "{label}: furnace mean {mean}");
         }
+    }
+
+    /// Bloom spreads a bright pixel into its neighbours (and adds energy),
+    /// stays off at zero, and the lens vignette darkens the corners while
+    /// leaving the centre alone.
+    #[test]
+    fn bloom_spreads_highlights_and_the_lens_vignettes() {
+        let (width, height) = (32, 24);
+        let mut pixels = vec![Vec3::ZERO; width * height];
+        pixels[12 * width + 16] = Vec3::splat(20.0);
+        let original = pixels.clone();
+
+        // Zero strength is the identity.
+        apply_bloom(&mut pixels, width, height, 0.0);
+        assert_eq!(pixels, original);
+
+        apply_bloom(&mut pixels, width, height, 0.5);
+        // The centre keeps most of its value and neighbours pick up a halo.
+        assert!(pixels[12 * width + 16].x > 15.0);
+        assert!(pixels[12 * width + 15].x > 0.01);
+        assert!(pixels[12 * width + 16 - 3].x > 0.0);
+        // The kernel is finite: a far pixel stays dark.
+        assert_eq!(pixels[0], Vec3::ZERO);
+        // Bloom adds energy (it is an artistic glow, not a redistribution).
+        let total = |p: &[Vec3]| p.iter().map(|c| c.x as f64).sum::<f64>();
+        assert!(total(&pixels) > total(&original));
+
+        // The lens: corners darkened, centre untouched.
+        let flat = vec![Vec3::splat(1.0); width * height];
+        let mut lensed = flat.clone();
+        apply_lens(&mut lensed, width, height, 0.5);
+        let centre = lensed[12 * width + 16];
+        assert!((centre - Vec3::ONE).length() < 1e-5, "{centre:?}");
+        let corner = lensed[0];
+        assert!(corner.max_element() < 0.9, "{corner:?}");
+        // The chromatic split: on a horizontal ramp, red is sampled further
+        // out than blue, so left of centre red < blue.
+        let ramp: Vec<Vec3> = (0..width * height)
+            .map(|i| Vec3::splat((i % width) as f32))
+            .collect();
+        let mut lensed = ramp;
+        apply_lens(&mut lensed, width, height, 0.5);
+        let left = lensed[12 * width + 8];
+        assert!(left.x < left.z, "{left:?}");
     }
 
     /// Depth of field: a thin bar at distance 3 is sharp when the focal plane
