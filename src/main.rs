@@ -71,6 +71,11 @@ operations  move(x, y, z)                  translate
             radial(n=6, r=0, axis=z)       n copies turned around the axis, unioned
             shell(t=0.1, open_top=true)    hollow a solid, walls t thick, open top
             solidify(t=0.1, open_top=false)  hollow a solid closed, or thicken a sheet
+            offset(t=0.1)                 move the surface out by t (negative moves in)
+            deform(mode, axis=z, angle=45, factor=0.5, corners=, subdivs=)
+                                          bend twist taper (angle/factor), lattice
+                                          (corners= 8 points in x,y,z bit order),
+                                          curve (path=[(x,y,z),...], axis)
             subsurf(levels=1, crease=0)    Catmull-Clark; crease= keeps edges sharper
             align(axis, min|center|max, val)   move that side of the part to val
             on(base) / align_z0(z)         stack on another part / set the bottom

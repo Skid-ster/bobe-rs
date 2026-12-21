@@ -91,8 +91,9 @@ steps" sections are the full list; the biggest items are:
   open mesh is still refused, and a bad batch of cutters is skipped rather than forced.
 - One material per part: booleans and `add` keep the left side's material, and `mat` presets
   only cover colour/metallic/roughness/emission.
-- No deform, offset, sweep, loft, sheet, gear, thread or text3d; `extrude2d` takes a simple
-  outline (no holes).
+- No sweep, loft, sheet, gear, thread or text3d; `extrude2d` takes a simple outline (no
+  holes). Deform and offset exist, but deform's shading is angle-based rather than Bob's
+  per-face normals.
 - `group()` only shows in GLB; OBJ has no node tree.
 - `solidify` thickening an open sheet is a bobeRS extension; Bob's solidify is a shell.
 - `subsurf` follows Bob's Catmull-Clark rules, but its shading is angle-based rather than

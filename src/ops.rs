@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use glam::{Mat4, Vec3};
+use glam::{DVec3, Mat4, Vec3};
 
 use crate::boolean::{self, BoolOp};
 use crate::geom::Geometry;
@@ -150,22 +150,21 @@ fn solve3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
 
 /// Bob's `offset_raw`: every welded vertex moves inward by `t` along the
 /// intersection of its adjacent face planes (least squares), keeping the
-/// vertex order. With `open_top`, a vertex on the flat top moves up instead,
-/// so the inner surface pokes through the top.
-fn offset_positions(
-    positions: &[Vec3],
+/// vertex order. A flat top face at height `top` (within `tol`) moves up
+/// instead, so the walls beside it stay parallel to the outside (open shells).
+fn offset_raw_d(
+    positions: &[DVec3],
     triangles: &[[u32; 3]],
     t: f64,
-    open_top: bool,
-) -> Vec<Vec3> {
-    let (lo, hi) = bounds(positions);
-    let diag = (hi - lo).length() as f64;
-    let tol = 1e-6 * diag.max(1.0);
-
-    // Distinct incident face normals per vertex.
-    let mut incident: Vec<Vec<Vec3>> = vec![Vec::new(); positions.len()];
+    top: f64,
+    tol: f64,
+) -> Vec<DVec3> {
+    let mut incident: Vec<Vec<DVec3>> = vec![Vec::new(); positions.len()];
     for triangle in triangles {
-        let normal = face_normal(positions, triangle);
+        let a = positions[triangle[0] as usize];
+        let b = positions[triangle[1] as usize];
+        let c = positions[triangle[2] as usize];
+        let normal = (b - a).cross(c - a).normalize_or_zero();
         for vertex in triangle {
             let list = &mut incident[*vertex as usize];
             if !list.iter().any(|other| other.dot(normal) > 0.9999) {
@@ -179,12 +178,8 @@ fn offset_positions(
         if normals.is_empty() {
             continue;
         }
-        let p = positions[i].as_dvec3();
-        let mut average = glam::DVec3::ZERO;
-        for normal in normals {
-            average += normal.as_dvec3();
-        }
-        let average = average.normalize_or_zero();
+        let p = positions[i];
+        let average = normals.iter().sum::<DVec3>().normalize_or_zero();
         let guess = p - average * t;
         // Least squares: sum n n^T x = sum n (n.p - t), regularized toward
         // the average-normal offset.
@@ -192,8 +187,8 @@ fn offset_positions(
         let mut a = [[0.0f64; 3]; 3];
         let mut r = [0.0f64; 3];
         for normal in normals {
-            let n = normal.as_dvec3();
-            let d = if open_top && n.z > 0.999 && (p.z - hi.z as f64).abs() < tol {
+            let n = *normal;
+            let d = if n.z > 0.999 && (p.z - top).abs() < tol {
                 n.dot(p) + t
             } else {
                 n.dot(p) - t
@@ -212,21 +207,88 @@ fn offset_positions(
             r[u] += regularization * g[u];
         }
         out[i] = match solve3(a, r) {
-            Some(solved) => Vec3::new(solved[0] as f32, solved[1] as f32, solved[2] as f32),
-            None => guess.as_vec3(),
+            Some(solved) => DVec3::new(solved[0], solved[1], solved[2]),
+            None => guess,
         };
     }
 
-    if open_top {
-        // Top vertices off a flat top face (a peak) still go straight up.
-        for i in 0..positions.len() {
-            if ((positions[i].z - hi.z) as f64).abs() < tol && (out[i].z as f64) < hi.z as f64 + 0.5 * t
-            {
-                out[i].z = hi.z + t as f32 + 0.1 * diag.max(1.0) as f32;
+    // A vertex inside a straight edge sees only the two normals beside it, so
+    // the solve keeps its place along the edge while the corners at the ends
+    // slide; on a short wall they pass it and the surface folds. Put it back
+    // between its corners, in proportion.
+    let n = positions.len();
+    let mut adjacent: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for triangle in triangles {
+        for j in 0..3 {
+            let a = triangle[j];
+            let b = triangle[(j + 1) % 3];
+            adjacent[a as usize].push(b);
+            adjacent[b as usize].push(a);
+        }
+    }
+    let mut moved: Vec<(usize, DVec3)> = Vec::new();
+    for i in 0..n {
+        let normals = &incident[i];
+        if normals.len() != 2 {
+            continue;
+        }
+        let e = normals[0].cross(normals[1]).normalize_or_zero();
+        let p = positions[i];
+        // The corner reached walking along d through such vertices.
+        let corner = |d: DVec3| -> Option<usize> {
+            let mut current = i;
+            for _ in 0..n {
+                let pc = positions[current];
+                let mut next = usize::MAX;
+                for b in &adjacent[current] {
+                    if (positions[*b as usize] - pc).normalize_or_zero().dot(d) > 1.0 - 1e-9 {
+                        next = *b as usize;
+                    }
+                }
+                if next == usize::MAX {
+                    return None;
+                }
+                let nb = &incident[next];
+                if nb.len() != 2
+                    || nb.iter().any(|q| q.dot(normals[0]) < 0.9999 && q.dot(normals[1]) < 0.9999)
+                {
+                    return Some(next);
+                }
+                current = next;
+            }
+            None
+        };
+        if let (Some(ca), Some(cb)) = (corner(-e), corner(e)) {
+            let pa = positions[ca];
+            let ab = positions[cb] - pa;
+            let l2 = ab.length_squared();
+            if l2 > 1e-24 {
+                let s = (p - pa).dot(ab) / l2;
+                let qa = out[ca];
+                moved.push((i, qa + (out[cb] - qa) * s));
             }
         }
     }
+    for (vi, q) in moved {
+        out[vi] = q;
+    }
     out
+}
+
+/// Offset every surface inward by `t` (negative moves it outward), Bob's
+/// `offset_inward`: the plane solve above, then the mesh is used as is.
+pub fn offset_inward(mesh: &Geometry, t: f64) -> Result<Geometry, String> {
+    if !t.is_finite() {
+        return Err("offset: the distance must be a finite number".into());
+    }
+    let (positions, triangles) = weld(mesh);
+    if triangles.is_empty() {
+        return Err("offset: needs a part".into());
+    }
+    let input: Vec<DVec3> = positions.iter().map(|p| p.as_dvec3()).collect();
+    let moved = offset_raw_d(&input, &triangles, t, 0.0, -1.0);
+    let flat: Vec<Vec3> = moved.iter().map(|p| p.as_vec3()).collect();
+    Ok(shaded_from(&flat, &triangles, 35.0))
 }
 
 /// Hollow a closed solid: walls of thickness `t`, open at the top when
@@ -242,7 +304,28 @@ pub fn shell(mesh: &Geometry, thickness: f64, open_top: bool) -> Result<Geometry
     if triangles.is_empty() {
         return Err("shell: the mesh has no faces".into());
     }
-    let inner_positions = offset_positions(&positions, &triangles, thickness, open_top);
+    let (lo, hi) = bounds(&positions);
+    let diag = (hi - lo).length() as f64;
+    let tol = 1e-6 * diag.max(1.0);
+    let input: Vec<DVec3> = positions.iter().map(|p| p.as_dvec3()).collect();
+    let mut moved = offset_raw_d(
+        &input,
+        &triangles,
+        thickness,
+        if open_top { hi.z as f64 } else { -1.0 },
+        if open_top { tol } else { -1.0 },
+    );
+    if open_top {
+        // Top vertices off a flat top face (a peak) still go straight up.
+        for i in 0..positions.len() {
+            if ((positions[i].z - hi.z) as f64).abs() < tol
+                && moved[i].z < hi.z as f64 + 0.5 * thickness
+            {
+                moved[i].z = hi.z as f64 + thickness + 0.1 * diag.max(1.0);
+            }
+        }
+    }
+    let inner_positions: Vec<Vec3> = moved.iter().map(|p| p.as_vec3()).collect();
     let inner = shaded_from(&inner_positions, &triangles, 35.0);
     let result = boolean::boolean(mesh, &inner, BoolOp::Cut)
         .map_err(|error| format!("shell: {error}"))?;
@@ -536,6 +619,362 @@ pub fn align(mesh: &mut Geometry, axis: usize, mode: &str, val: f64) {
     mesh.transform(Mat4::from_translation(delta));
 }
 
+// ---------------------------------------------------------------------------
+// Deform (Sculta's bend, twist, taper, lattice and curve)
+// ---------------------------------------------------------------------------
+
+fn bounds_d(points: &[DVec3]) -> (DVec3, DVec3) {
+    let mut iter = points.iter();
+    let Some(first) = iter.next() else {
+        return (DVec3::ZERO, DVec3::ZERO);
+    };
+    let (mut lo, mut hi) = (*first, *first);
+    for p in iter {
+        lo = lo.min(*p);
+        hi = hi.max(*p);
+    }
+    (lo, hi)
+}
+
+/// Point (i, j) of triangle a b c cut into n x n:
+/// `a + (b - a) i / n + (c - a) j / n`.
+fn grid(a: DVec3, b: DVec3, c: DVec3, n: usize, i: usize, j: usize) -> DVec3 {
+    a + (b - a) * (i as f64 / n as f64) + (c - a) * (j as f64 / n as f64)
+}
+
+/// One point on edge u -> v at fraction k / n, shared exactly by both
+/// triangles of the edge (the point is always computed from the canonical
+/// direction, so the two sides get bit-identical positions).
+fn edge_grid_id(
+    u: u32,
+    v: u32,
+    k: usize,
+    positions: &[DVec3],
+    n: usize,
+    out: &mut Vec<DVec3>,
+    edges: &mut HashMap<(u32, u32, usize), u32>,
+) -> u32 {
+    let (key, start, end, index) = if u < v {
+        ((u, v, k), u, v, k)
+    } else {
+        ((v, u, n - k), v, u, n - k)
+    };
+    *edges.entry(key).or_insert_with(|| {
+        let p = positions[start as usize];
+        let q = positions[end as usize];
+        out.push(p + (q - p) * (index as f64 / n as f64));
+        (out.len() - 1) as u32
+    })
+}
+
+fn grid_id(
+    triangle: &[u32; 3],
+    positions: &[DVec3],
+    n: usize,
+    i: usize,
+    j: usize,
+    out: &mut Vec<DVec3>,
+    edges: &mut HashMap<(u32, u32, usize), u32>,
+) -> u32 {
+    let (ta, tb, tc) = (triangle[0], triangle[1], triangle[2]);
+    if j == 0 {
+        return edge_grid_id(ta, tb, i, positions, n, out, edges);
+    }
+    if i == 0 {
+        return edge_grid_id(ta, tc, j, positions, n, out, edges);
+    }
+    if i + j == n {
+        return edge_grid_id(tb, tc, j, positions, n, out, edges);
+    }
+    out.push(grid(
+        positions[ta as usize],
+        positions[tb as usize],
+        positions[tc as usize],
+        n,
+        i,
+        j,
+    ));
+    (out.len() - 1) as u32
+}
+
+/// Cut every triangle into n x n pieces, sharing the edge points.
+fn deform_grid(
+    positions: &[DVec3],
+    triangles: &[[u32; 3]],
+    n: usize,
+) -> (Vec<DVec3>, Vec<[u32; 3]>) {
+    let mut out_positions: Vec<DVec3> = Vec::new();
+    let mut out_triangles: Vec<[u32; 3]> = Vec::new();
+    let mut edges: HashMap<(u32, u32, usize), u32> = HashMap::new();
+    for triangle in triangles {
+        let mut ids = vec![u32::MAX; (n + 1) * (n + 1)];
+        for i in 0..=n {
+            for j in 0..=(n - i) {
+                ids[i * (n + 1) + j] =
+                    grid_id(triangle, positions, n, i, j, &mut out_positions, &mut edges);
+            }
+        }
+        let id = |i: usize, j: usize| ids[i * (n + 1) + j];
+        for i in 0..n {
+            for j in 0..(n - i) {
+                let (p, q, r) = (id(i, j), id(i + 1, j), id(i, j + 1));
+                out_triangles.push([p, q, r]);
+                if i + j + 1 < n {
+                    out_triangles.push([q, id(i + 1, j + 1), r]);
+                }
+            }
+        }
+    }
+    (out_positions, out_triangles)
+}
+
+/// Replace component `a` of v with `x`.
+fn put(mut v: DVec3, a: usize, x: f64) -> DVec3 {
+    v[a] = x;
+    v
+}
+
+/// Turn v by the rotation that takes direction a to b (unchanged when parallel).
+fn turn(v: DVec3, a: DVec3, b: DVec3) -> DVec3 {
+    let axis = a.cross(b);
+    let s = axis.length();
+    if s <= 1e-9 {
+        return v;
+    }
+    let k = axis / s;
+    let g = s.atan2(a.dot(b).clamp(-1.0, 1.0));
+    (v * g.cos() + k.cross(v) * g.sin() + k * (k.dot(v) * (1.0 - g.cos()))).normalize_or_zero()
+}
+
+/// How finely to cut the triangles before deforming: up to four halvings
+/// until no edge is longer than 1.15 times the part's length along the axis
+/// over `steps`, while the triangle count stays under 40k. Returns the grid
+/// and its triangles.
+fn deform_prepare(
+    positions: &[DVec3],
+    triangles: &[[u32; 3]],
+    len: f64,
+    steps: usize,
+) -> (Vec<DVec3>, Vec<[u32; 3]>) {
+    let mut longest = 0.0f64;
+    for t in triangles {
+        let (a, b, c) = (
+            positions[t[0] as usize],
+            positions[t[1] as usize],
+            positions[t[2] as usize],
+        );
+        longest = longest.max((a - b).length()).max((b - c).length()).max((c - a).length());
+    }
+    let mut n = 1usize;
+    while n < 16
+        && longest > (len / steps as f64).max(1e-4) * 1.15
+        && triangles.len() * n * n * 4 <= 40000
+    {
+        n *= 2;
+        longest *= 0.5;
+    }
+    deform_grid(positions, triangles, n)
+}
+
+/// Orient and shade a deformed grid back into a `Geometry`.
+fn deformed_geometry(positions: Vec<DVec3>, mut triangles: Vec<[u32; 3]>) -> Geometry {
+    let volume: f64 = triangles
+        .iter()
+        .map(|t| {
+            let a = positions[t[0] as usize];
+            let b = positions[t[1] as usize];
+            let c = positions[t[2] as usize];
+            a.dot(b.cross(c)) / 6.0
+        })
+        .sum();
+    if volume < 0.0 {
+        for t in &mut triangles {
+            t.swap(1, 2);
+        }
+    }
+    let flat: Vec<Vec3> = positions.iter().map(|p| p.as_vec3()).collect();
+    shaded_from(&flat, &triangles, 35.0)
+}
+
+/// Sculta's deform: mode 0 bend, 1 twist or 2 taper along `axis` by `angle`
+/// degrees or `factor`, or 4 lattice the part's box into the 8 corners in
+/// (x, y, z) bit order.
+pub fn deform(
+    mesh: &Geometry,
+    mode: usize,
+    axis: usize,
+    angle: f64,
+    factor: f64,
+    steps: usize,
+    corners: &[Vec3],
+) -> Result<Geometry, String> {
+    if mode == 4 && corners.len() != 8 {
+        return Err("deform: lattice needs corners= of 8 points in (x,y,z) bit order".into());
+    }
+    let (positions, triangles) = weld(mesh);
+    if triangles.is_empty() {
+        return Err("deform: needs a part".into());
+    }
+    let tv: Vec<DVec3> = positions.iter().map(|p| p.as_dvec3()).collect();
+    let (lo, hi) = bounds_d(&tv);
+    let size = hi - lo;
+    let ax = if mode == 4 { 2 } else { axis % 3 };
+    let (l0, len) = (lo[ax], size[ax]);
+    let st = if mode == 4 {
+        6
+    } else if steps > 0 {
+        steps.max(2)
+    } else if mode == 2 {
+        8
+    } else {
+        (angle.abs() / 12.0).ceil().clamp(8.0, 24.0) as usize
+    };
+    let (mut out, out_triangles) = deform_prepare(&tv, &triangles, len, st);
+    let c = lo.lerp(hi, 0.5);
+    let span = len.max(1e-6);
+    let g = angle.to_radians();
+    let (ia, ja, bx) = ((ax + 1) % 3, (ax + 2) % 3, if ax == 2 { 0 } else { 2 });
+    for v in out.iter_mut() {
+        let p = *v;
+        let r = p - c;
+        let u = (p[ax] - l0) / span;
+        *v = if mode == 0 {
+            if g.abs() <= 1e-5 {
+                p
+            } else {
+                // Arc radius length / angle keeps the length along the centre line.
+                let radius = span / g;
+                let theta = r[ax] / radius;
+                let q = radius - r[bx];
+                put(put(p, ax, c[ax] + q * theta.sin()), bx, c[bx] + radius - q * theta.cos())
+            }
+        } else if mode < 3 {
+            let (s, cs, sc) = if mode == 1 {
+                ((g * (u - 0.5)).sin(), (g * (u - 0.5)).cos(), 1.0)
+            } else {
+                (0.0, 1.0, (1.0 + factor.clamp(-0.95, 4.0) * u).max(0.05))
+            };
+            let (x, y) = (r[ia], r[ja]);
+            put(
+                put(p, ia, c[ia] + (x * cs - y * s) * sc),
+                ja,
+                c[ja] + (x * s + y * cs) * sc,
+            )
+        } else {
+            let h = |a: usize| (r[a] / size[a].max(1e-6) + 0.5).clamp(0.0, 1.0);
+            let e = |a: usize| {
+                corners[a]
+                    .as_dvec3()
+                    .lerp(corners[a + 1].as_dvec3(), h(0))
+                    .lerp(
+                        corners[a + 2].as_dvec3().lerp(corners[a + 3].as_dvec3(), h(0)),
+                        h(1),
+                    )
+            };
+            e(0).lerp(e(4), h(2))
+        };
+    }
+    Ok(deformed_geometry(out, out_triangles))
+}
+
+/// Sculta's `deform("curve")`: bend a part along a 3D polyline `path`, the
+/// part's length along `axis` mapping to the path's arc length.
+pub fn deform_curve(
+    mesh: &Geometry,
+    path: &[Vec3],
+    axis: usize,
+    steps: usize,
+) -> Result<Geometry, String> {
+    let mut cln: Vec<DVec3> = Vec::new();
+    for q in path {
+        let q = q.as_dvec3();
+        if cln.last().is_none_or(|last| (q - *last).length() > 1e-12) {
+            cln.push(q);
+        }
+    }
+    let np = cln.len();
+    if np < 2 {
+        return Err("deform: curve path needs at least 2 points".into());
+    }
+    let (positions, triangles) = weld(mesh);
+    if triangles.is_empty() {
+        return Err("deform: needs a part".into());
+    }
+    let tv: Vec<DVec3> = positions.iter().map(|p| p.as_dvec3()).collect();
+    let (lo, hi) = bounds_d(&tv);
+    let size = hi - lo;
+    let ax = axis % 3;
+    let (l0, len) = (lo[ax], size[ax]);
+    let st = if steps > 0 {
+        steps.max(2)
+    } else if np < 8 {
+        8
+    } else if np > 24 {
+        24
+    } else {
+        np
+    };
+    let (mut out, out_triangles) = deform_prepare(&tv, &triangles, len, st);
+    let mut cum: Vec<f64> = Vec::with_capacity(np);
+    cum.push(0.0);
+    for i in 1..np {
+        cum.push(cum[i - 1] + (cln[i] - cln[i - 1]).length());
+    }
+    let total = cum[np - 1];
+    if total < 1e-6 {
+        return Err("deform: curve path has zero length".into());
+    }
+    let mut frames: Vec<(DVec3, DVec3)> = Vec::with_capacity(np);
+    let t0 = (cln[1] - cln[0]).normalize_or_zero();
+    let mut cur_n = if t0.z.abs() < 0.9 {
+        t0.cross(DVec3::Z).normalize_or_zero()
+    } else {
+        t0.cross(DVec3::Y).normalize_or_zero()
+    };
+    let mut cur_b = t0.cross(cur_n).normalize_or_zero();
+    frames.push((cur_n, cur_b));
+    let mut prev_t = t0;
+    for i in 1..np {
+        let next_t = if i + 1 == np {
+            (cln[np - 1] - cln[np - 2]).normalize_or_zero()
+        } else {
+            (cln[i + 1] - cln[i - 1]).normalize_or_zero()
+        };
+        cur_n = turn(cur_n, prev_t, next_t);
+        cur_b = next_t.cross(cur_n).normalize_or_zero();
+        prev_t = next_t;
+        frames.push((cur_n, cur_b));
+    }
+    let c = lo.lerp(hi, 0.5);
+    let span = len.max(1e-6);
+    let (b1, b2) = match ax {
+        0 => (DVec3::Y, DVec3::Z),
+        1 => (DVec3::X, DVec3::Z),
+        _ => (DVec3::X, DVec3::Y),
+    };
+    for v in out.iter_mut() {
+        let p = *v;
+        let rel = p - c;
+        let u = (p[ax] - l0) / span;
+        let lx = rel.dot(b1);
+        let ly = rel.dot(b2);
+        let target = u.clamp(0.0, 1.0) * total;
+        let mut idx = 0;
+        while idx + 2 < np && cum[idx + 1] < target {
+            idx += 1;
+        }
+        let seg = (cum[idx + 1] - cum[idx]).max(1e-9);
+        let frac = ((target - cum[idx]) / seg).clamp(0.0, 1.0);
+        let pp = cln[idx].lerp(cln[idx + 1], frac);
+        let f0 = frames[idx];
+        let f1 = frames[idx + 1];
+        let nn = f0.0.lerp(f1.0, frac).normalize_or_zero();
+        let nb = f0.1.lerp(f1.1, frac).normalize_or_zero();
+        *v = pp + nn * lx + nb * ly;
+    }
+    Ok(deformed_geometry(out, out_triangles))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,6 +1148,114 @@ mod tests {
         // An unknown mode centres, as in Bob.
         align(&mut mesh, 1, "middle", 0.0);
         assert!((mesh.bounds().unwrap().1.y - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn offset_moves_the_surface_in_and_out() {
+        let cube = geom::box_mesh(1.0, 1.0, 1.0, None);
+        let grown = offset_inward(&cube, -0.1).unwrap();
+        let s = stats(&grown);
+        assert!(s.watertight(), "{s:?}");
+        assert!((s.volume - 1.728).abs() < 1e-3, "volume {} (expected 1.2^3)", s.volume);
+        assert!((s.bbox_min.x + 0.6).abs() < 1e-5 && (s.bbox_max.x - 0.6).abs() < 1e-5, "{s:?}");
+
+        let shrunk = offset_inward(&cube, 0.1).unwrap();
+        let s = stats(&shrunk);
+        assert!(s.watertight(), "{s:?}");
+        assert!((s.volume - 0.512).abs() < 1e-3, "volume {} (expected 0.8^3)", s.volume);
+    }
+
+    #[test]
+    fn offset_keeps_a_cylinder_watertight() {
+        let cyl = geom::cylinder_mesh(0.5, 1.0, 24, None);
+        let before = stats(&cyl).volume;
+        let out = offset_inward(&cyl, -0.05).unwrap();
+        let s = stats(&out);
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.shells, 1);
+        assert!(s.volume > before, "{} vs {}", s.volume, before);
+        // The offset grows the radius by 0.05 and each cap by 0.05: the
+        // 24-gon prism of radius 0.55 and height 1.1.
+        let area = 24.0 / 2.0 * 0.55 * 0.55 * (std::f64::consts::TAU / 24.0).sin();
+        let expected = area * 1.1;
+        assert!((s.volume - expected).abs() / expected < 0.01, "volume {} expected {expected}", s.volume);
+    }
+
+    #[test]
+    fn bend_curves_a_tall_box() {
+        let tall = geom::box_mesh(0.2, 0.2, 2.0, None);
+        let before = stats(&tall);
+        let bent = deform(&tall, 0, 2, 90.0, 0.0, 0, &[]).unwrap();
+        let s = stats(&bent);
+        assert!(s.watertight(), "{s:?}");
+        assert_eq!(s.shells, 1);
+        // The arc keeps the length along the centre line: the volume is close.
+        assert!((s.volume - before.volume).abs() / before.volume < 0.05, "{} vs {}", s.volume, before.volume);
+        // A 90 degree bend of a 2-long bar (arc radius 2 / (pi/2)) swings its
+        // middle out by radius * (1 - cos(pi/4)) plus the half-thickness.
+        assert!(s.bbox_max.x > 0.4, "{s:?}");
+    }
+
+    #[test]
+    fn twist_turns_the_ends() {
+        let bar = geom::box_mesh(0.5, 0.1, 2.0, None);
+        let before = stats(&bar).volume;
+        let twisted = deform(&bar, 1, 2, 90.0, 0.0, 0, &[]).unwrap();
+        let s = stats(&twisted);
+        assert!(s.watertight(), "{s:?}");
+        assert!((s.volume - before).abs() / before < 0.02, "{} vs {}", s.volume, before);
+        // The top end is turned 45 degrees: the long side gains a y extent.
+        assert!(s.bbox_max.y > 0.1, "{s:?}");
+    }
+
+    #[test]
+    fn taper_scales_along_the_axis() {
+        let bar = geom::box_mesh(1.0, 1.0, 2.0, Some(0.0));
+        // factor -0.5: the top is half the bottom.
+        let tapered = deform(&bar, 2, 2, 0.0, -0.5, 0, &[]).unwrap();
+        let s = stats(&tapered);
+        assert!(s.watertight(), "{s:?}");
+        let top = tapered.positions.iter().filter(|p| p.z > 2.0 - 1e-4);
+        let widest = top.into_iter().map(|p| p.x.abs().max(p.y.abs())).fold(0.0f32, f32::max);
+        assert!(widest < 0.3, "top half-width {widest}");
+        let bottom = tapered.positions.iter().filter(|p| p.z < 1e-4);
+        let widest = bottom.into_iter().map(|p| p.x.abs().max(p.y.abs())).fold(0.0f32, f32::max);
+        assert!(widest > 0.49, "bottom half-width {widest}");
+    }
+
+    #[test]
+    fn lattice_moves_the_eight_corners() {
+        let cube = geom::box_mesh(1.0, 1.0, 1.0, None);
+        // (x, y, z) bit order: the last four corners (z bit set) go up by 0.2.
+        let mut corners = Vec::new();
+        for bits in 0..8 {
+            let x = if bits & 1 == 0 { -0.5 } else { 0.5 };
+            let y = if bits & 2 == 0 { -0.5 } else { 0.5 };
+            let z = if bits & 4 == 0 { -0.5 } else { 0.7 };
+            corners.push(Vec3::new(x as f32, y as f32, z as f32));
+        }
+        let out = deform(&cube, 4, 2, 0.0, 0.0, 0, &corners).unwrap();
+        let s = stats(&out);
+        assert!(s.watertight(), "{s:?}");
+        assert!((s.bbox_max.z - 0.7).abs() < 1e-4, "{s:?}");
+        // The trilinear map of a box to a box is exact: 1 x 1 x 1.2.
+        assert!((s.volume - 1.2).abs() < 1e-3, "volume {}", s.volume);
+    }
+
+    #[test]
+    fn curve_bends_along_a_path() {
+        let bar = geom::box_mesh(0.2, 0.2, 1.0, Some(0.0));
+        let before = stats(&bar).volume;
+        let path = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 1.0)];
+        let out = deform_curve(&bar, &path, 2, 0).unwrap();
+        let s = stats(&out);
+        assert!(s.watertight(), "{s:?}");
+        // Bob maps the part's whole length onto the path's arc length (2 here),
+        // so the part is stretched to about twice its volume.
+        assert!((s.volume - before * 2.0).abs() / (before * 2.0) < 0.15, "{} vs {}", s.volume, before * 2.0);
+        assert!(s.bbox_max.x > 0.9, "{s:?}");
+        // A degenerate path is refused.
+        assert!(deform_curve(&bar, &[Vec3::ZERO, Vec3::ZERO], 2, 0).is_err());
     }
 
     #[test]

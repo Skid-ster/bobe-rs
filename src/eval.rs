@@ -1339,7 +1339,7 @@ impl Evaluator {
             "move" | "translate" | "rot" | "rotate" | "scale" | "add" | "cut" | "subtract"
             | "difference" | "intersect" | "union" | "mat" | "material" | "bevel" | "fillet"
             | "chamfer" | "mirror" | "array" | "radial" | "shell" | "solidify" | "hollow"
-            | "subsurf" | "subdivide" | "align" | "align_z0" | "on" => {
+            | "subsurf" | "subdivide" | "align" | "align_z0" | "on" | "offset" | "deform" => {
                 Err(EvalError::new(
                     format!("`{}` is an operation: put it after a mesh with `|`", call.name),
                     call.span,
@@ -1517,6 +1517,22 @@ impl Evaluator {
                 if let Some(angle) = mesh.smooth {
                     mesh.shade(angle);
                 }
+            }
+            "offset" => {
+                let map = bind(call, &["t"], &["t"])?;
+                let t = self.num_optional(&map, "t")?.unwrap_or(0.1);
+                if !t.is_finite() {
+                    return Err(EvalError::new(
+                        "offset: the distance must be a finite number",
+                        call.span,
+                    ));
+                }
+                // Bob's offset(t) is offset_inward(-t): positive moves the surface out.
+                mesh.geometry = ops::offset_inward(&mesh.geometry, -t)
+                    .map_err(|error| EvalError::new(error, call.span))?;
+            }
+            "deform" => {
+                mesh.geometry = self.deform_op(call, &mesh.geometry)?;
             }
             "align" => {
                 let map = bind(call, &["axis", "mode", "val"], &["axis", "mode", "val"])?;
@@ -1918,6 +1934,94 @@ impl Evaluator {
                 .collect(),
             other => Err(bad(other.type_name())),
         }
+    }
+
+    /// `deform(mode, ...)`: Sculta's deform. The positional arguments depend on
+    /// the mode, as in Bob: bend/twist/taper take axis then angle or factor,
+    /// lattice takes its 8 corners, curve takes a path then the axis.
+    fn deform_op(&mut self, call: &Call, geometry: &Geometry) -> Result<Geometry, EvalError> {
+        let mut positional: Vec<Value> = Vec::new();
+        let mut named: HashMap<String, Value> = HashMap::new();
+        for arg in &call.args {
+            match arg {
+                Arg::Positional(expr) => positional.push(self.eval_expr(expr)?),
+                Arg::Named { name, value, .. } => {
+                    named.insert(name.clone(), self.eval_expr(value)?);
+                }
+            }
+        }
+        let bad = |message: String| EvalError::new(message, call.span);
+        let mode_value = positional.first().or_else(|| named.get("mode"));
+        let mode = match mode_value {
+            Some(Value::Sym(word)) | Some(Value::Str(word)) => match word.as_str() {
+                "bend" => 0,
+                "twist" => 1,
+                "taper" => 2,
+                "lattice" => 4,
+                "curve" => 5,
+                _ => {
+                    return Err(bad(format!(
+                        "deform: mode must be bend, twist, taper, lattice or curve, found `{word}`"
+                    )))
+                }
+            },
+            _ => return Err(bad("deform: mode must be bend, twist, taper, lattice or curve".into())),
+        };
+        let argument = |index: usize, name: &str| -> Option<&Value> {
+            positional.get(index).or_else(|| named.get(name))
+        };
+        let axis_value = |value: &Value| -> Option<usize> {
+            match value {
+                Value::Sym(word) | Value::Str(word)
+                    if word.len() == 1 && "xyzXYZ".contains(word) =>
+                {
+                    Some(axis_index(word))
+                }
+                Value::Num(n) => Some((*n as i64).rem_euclid(3) as usize),
+                _ => None,
+            }
+        };
+        let subdivs = named.get("subdivs").and_then(as_num).unwrap_or(0.0);
+        if !subdivs.is_finite() || subdivs < 0.0 {
+            return Err(bad("deform: subdivs must be zero or more".into()));
+        }
+        let subdivs = subdivs.min(24.0) as usize;
+        if mode == 5 {
+            let path = match argument(1, "path") {
+                Some(value) => to_pts3(value).ok_or_else(|| {
+                    bad("deform('curve') path must be [(x, y, z), ...]".into())
+                })?,
+                None => return Err(bad("deform('curve') needs a path".into())),
+            };
+            let axis = match argument(2, "axis") {
+                Some(value) => axis_value(value)
+                    .ok_or_else(|| bad("deform: axis must be x, y or z".into()))?,
+                None => 2,
+            };
+            return ops::deform_curve(geometry, &path, axis, subdivs)
+                .map_err(|error| EvalError::new(error, call.span));
+        }
+        let axis = if mode == 4 {
+            2
+        } else {
+            match argument(1, "axis") {
+                Some(value) => axis_value(value)
+                    .ok_or_else(|| bad("deform: axis must be x, y or z".into()))?,
+                None => 2,
+            }
+        };
+        let angle = argument(2, "angle").and_then(as_num).unwrap_or(45.0);
+        let factor = argument(2, "factor").and_then(as_num).unwrap_or(0.5);
+        let corners = if mode == 4 {
+            match argument(1, "corners") {
+                Some(value) => to_pts3(value).unwrap_or_default(),
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        ops::deform(geometry, mode, axis, angle, factor, subdivs, &corners)
+            .map_err(|error| EvalError::new(error, call.span))
     }
 
     fn smooth_or_flat(&mut self, call: &Call, smooth: bool) -> Result<Value, EvalError> {
@@ -2570,6 +2674,7 @@ const SELECTOR_WORDS: &[&str] = &[
     "x", "y", "z", "X", "Y", "Z", "min", "center", "max", "left", "right", "front", "back",
     "top", "bottom", "up", "down", "vertical", "horizontal", "top_rim", "bottom_rim",
     "outer_rim", "rim", "rims", "sharp", "convex", "concave", "all",
+    "bend", "twist", "taper", "lattice", "curve",
 ];
 
 /// Unit names `units(...)` accepts, in any case (Bob's `UNITS` list).
@@ -3836,6 +3941,51 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("watertight"), "{err}");
     }
+
+    #[test]
+    fn deform_and_offset_run_through_the_language() {
+        // bend: a tall box curves out sideways.
+        let out = eval_src("m = box(0.2, 0.2, 2) | deform(bend, z, 90)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert!(s.bbox_max.x > 0.4, "{s:?}");
+
+        // taper with a factor keeps the solid closed.
+        let out = eval_src("m = box(1, 1, 2, z0=0) | deform(taper, z, factor=-0.5)").unwrap();
+        assert!(out.parts[0].geometry.stats().watertight());
+
+        // lattice from 8 corners in (x, y, z) bit order.
+        let out = eval_src(
+            "m = box(1, 1, 1) | deform(lattice, corners=[(0,0,0),(1,0,0),(0,1,0),(1,1,0),(0,0,1),(1,0,1),(0,1,1),(1,1,2)])",
+        )
+        .unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert!(s.bbox_max.z > 1.5, "{s:?}");
+
+        // curve along a 3D path.
+        let out = eval_src(
+            "m = box(0.2, 0.2, 1, z0=0) | deform(curve, [(0, 0, 0), (0, 0, 1), (1, 0, 1)], z)",
+        )
+        .unwrap();
+        assert!(out.parts[0].geometry.stats().watertight());
+
+        // errors
+        let err = eval_src("m = box(1, 1, 1) | deform(\"wobble\")").unwrap_err();
+        assert!(err.to_string().contains("bend, twist, taper, lattice or curve"), "{err}");
+        let err = eval_src("m = box(1, 1, 1) | deform(lattice)").unwrap_err();
+        assert!(err.to_string().contains("8 points"), "{err}");
+
+        // offset grows for positive t and shrinks for negative.
+        let out = eval_src("m = box(1, 1, 1) | offset(0.1)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!(s.watertight(), "{s:?}");
+        assert!((s.volume - 1.728).abs() < 1e-3, "volume {}", s.volume);
+        let out = eval_src("m = box(1, 1, 1) | offset(-0.1)").unwrap();
+        let s = out.parts[0].geometry.stats();
+        assert!((s.volume - 0.512).abs() < 1e-3, "volume {}", s.volume);
+    }
+
 
     #[test]
     fn time_names_are_a_still_frame() {

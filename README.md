@@ -27,9 +27,10 @@ y4m), with the geometry checks Bob-style tools report.
   `tube_cyl`, `prism`.
 - Operations: `move`, `rot`, `scale`, `add` (mesh concatenation), `union`, `cut`,
   `intersect` (true booleans, all taking `at=`), `join` (plain merge), `bevel` (and `fillet`,
-  the same cut with a rounded default), `shell`/`solidify`, `subsurf`, `mirror`, `array`,
-  `radial`, `align`/`on`/`align_z0`, `smooth`/`flat` shading, `mat` with Bob's named
-  presets, `inst` copies and `group` (a GLB node hierarchy).
+  the same cut with a rounded default), `shell`/`solidify`, `offset`, `deform` (bend, twist,
+  taper, lattice, curve), `subsurf`, `mirror`, `array`, `radial`, `align`/`on`/`align_z0`,
+  `smooth`/`flat` shading, `mat` with Bob's named presets, `inst` copies and `group` (a GLB
+  node hierarchy).
 - Runtime names: `units("mm")` records the scene's unit (geometry stays metres, as in Bob),
   `del("name")` drops a part and its variable, and `t`, `frame`, `frames`, `fps` are the
   animation time (a still is frame 0 of 1 at 30 fps; during `render(frames=N)` they are live).
@@ -353,7 +354,11 @@ topology, open and closed shells (watertight, exact hand volumes, the cavity as 
 surface, a thickness that does not fit refused), a sheet thickened to its exact volume and a
 solid hollowed, Catmull-Clark counts (six triangles per triangle per level), watertightness,
 volume convergence and creases, mirror doubling a solid off the plane but merging one that
-straddles it, array/radial copy counts and summed volumes, and align min/center/max. The
+straddles it, array/radial copy counts and summed volumes, align min/center/max, offset moving
+a box's surface to the exact grown and shrunk volumes and a cylinder's to its widened prism,
+and every deform mode (bend keeps the arc length, twist turns the ends, taper scales along
+the axis, lattice maps a box onto its 8 corners exactly, curve follows a 3D path and refuses
+a degenerate one). The
 evaluator adds `shell`/`solidify`/`subsurf`, `mirror`/`array`/`radial`/`align`/`on`, `group`
 (part tagging by name and inst copies, pivots recorded, no match is an error) and `inst`'s
 shared mesh ids. The GLB exporter tests group node names, parents, translations and
@@ -791,8 +796,11 @@ The project itself is MIT licensed.
   call, and a later part that reuses the name is not tagged.
 - `inst` copies share one GLB mesh through a node matrix; each copy is still a separate part
   in the checks and in OBJ (one object each).
-- No deform, offset, sweep, loft, sheet, gear, thread or text3d. `extrude2d`/`prism` takes a
-  simple outline without holes.
+- No sweep, loft, sheet, gear, thread or text3d. `extrude2d`/`prism` takes a simple
+  outline without holes.
+- `deform` follows Sculta's five modes, but its shading is angle-based (35 degrees) rather
+  than Bob's per-face normals, and `offset` welds through the plane solve without Bob's
+  separate report of folded faces.
 - `smooth()`/`flat()` are applied to vertex normals: `flat()` splits vertices per face (so
   counts grow), and `smooth(angle)` averages normals at shared positions within the angle.
 - Error positions use Bob's 1-based line and byte column, but render as `line:column:` rather
@@ -809,13 +817,12 @@ The project itself is MIT licensed.
 
 ## Next steps
 
-1. **Deform / offset**: Bob's bend, twist, taper, lattice and curve deform, and `offset(t)`.
-2. **Materials**: full PBR options (transmission, ior, clearcoat, sheen, textures),
+1. **Materials**: full PBR options (transmission, ior, clearcoat, sheen, textures),
    per-part material warnings on `add`, and sRGB tuple/hex parity everywhere.
-3. **More modelling**: sweep, loft, sheet, gear, thread, text3d, and `extrude2d` holes.
-4. **Renderer depth**: MIS and emissive-mesh light sampling, textures and HDRI,
+2. **More modelling**: sweep, loft, sheet, gear, thread, text3d, and `extrude2d` holes.
+3. **Renderer depth**: MIS and emissive-mesh light sampling, textures and HDRI,
    depth of field, glass, bloom and lens effects, and Bob's physical sky.
-5. **Animation, deeper**: R15 joint data from real avatar descriptions, IK, physics,
+4. **Animation, deeper**: R15 joint data from real avatar descriptions, IK, physics,
    `CurveAnimation`, face tracks, an MCP server so agents can drive Studio directly, and
    armature/skin export in the GLB.
-6. **CLI parity**: batch `--out-dir`, `--ext`, `--json` field-for-field parity with Bob.
+5. **CLI parity**: batch `--out-dir`, `--ext`, `--json` field-for-field parity with Bob.
