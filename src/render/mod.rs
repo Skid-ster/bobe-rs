@@ -1,7 +1,8 @@
 //! A small CPU path tracer: a BVH over the scene triangles, a perspective
 //! camera, cosine-weighted diffuse and GGX specular bounces chosen by Fresnel
-//! probability, point/area/sun lights with next-event estimation in MIS with
-//! BSDF sampling, a gradient sky, Owen-scrambled Sobol sampling and PNG output.
+//! probability, point/area/sun lights and emissive triangles with next-event
+//! estimation in MIS with BSDF sampling, a gradient sky, Owen-scrambled Sobol
+//! sampling and PNG output.
 //!
 //! This is the renderer behind the scene commands (`camera`, `light`, `sun`,
 //! `world`, `ground`, `render`). It is deliberately a subset of Bob's
@@ -461,6 +462,30 @@ fn power_heuristic(a: f32, b: f32) -> f32 {
     if a2 + b2 <= 0.0 { 0.0 } else { a2 / (a2 + b2) }
 }
 
+/// The perceptual luminance of a linear colour: the weight light selection and
+/// the clamp are measured in.
+fn luminance(c: Vec3) -> f32 {
+    0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+/// A triangle's area in world space.
+fn triangle_area(triangle: &Triangle) -> f32 {
+    0.5 * (Vec3::from(triangle.v[1]) - Vec3::from(triangle.v[0]))
+        .cross(Vec3::from(triangle.v[2]) - Vec3::from(triangle.v[0]))
+        .length()
+}
+
+/// One emissive triangle in the light-sampling CDF: its slot in the BVH, its
+/// area, the power it emits (`luminance(emission) * area`) and the cumulative
+/// power up to and including it.
+#[derive(Clone, Copy, Debug)]
+struct Emitter {
+    triangle: u32,
+    area: f32,
+    weight: f32,
+    cdf: f32,
+}
+
 enum PreparedLightKind {
     /// A sphere: its radius softens the highlight and the shadow.
     Point { radius: f32 },
@@ -569,6 +594,10 @@ struct Prepared {
     materials: Vec<Material>,
     lights: Vec<PreparedLight>,
     light_total: f32,
+    /// Every emissive triangle, by emitted power.
+    emitters: Vec<Emitter>,
+    /// The combined selection weight: analytic lights + emitters.
+    select_total: f32,
     sky_top: Vec3,
     sky_horizon: Vec3,
     sky_bottom: Vec3,
@@ -718,7 +747,7 @@ impl Prepared {
                         if let Some((emission, light_pdf)) =
                             self.light_emission(light, light_hit.point, ray.origin)
                         {
-                            let select = light.weight.max(1e-6) / self.light_total;
+                            let select = light.weight.max(1e-6) / self.select_total;
                             let weight = power_heuristic(bsdf_pdf, select * light_pdf);
                             radiance += throughput * emission * weight;
                             break;
@@ -752,7 +781,21 @@ impl Prepared {
             }
             let v = -ray.dir;
             let bias = self.bias(p);
-            radiance += throughput * material.emission;
+            if material.emission.max_element() > 0.0 {
+                // MIS against the emitter-sampling strategy at the previous
+                // vertex: a camera ray (depth 0) sees the emission as is.
+                let mut weight = 1.0;
+                if depth > 0 && bsdf_pdf > 0.0 {
+                    let area = triangle_area(triangle);
+                    let select = (luminance(material.emission) * area).max(0.0)
+                        / self.select_total.max(1e-6);
+                    let d2 = (p - ray.origin).length_squared().max(1e-12);
+                    let cos_light = ray.dir.dot(ng).abs().max(1e-6);
+                    let light_pdf = d2 / (cos_light * area.max(1e-6));
+                    weight = power_heuristic(bsdf_pdf, select * light_pdf);
+                }
+                radiance += throughput * material.emission * weight;
+            }
             radiance += throughput * self.direct(p, n, v, material, bias, sampler);
             if depth + 1 >= bounces {
                 break;
@@ -795,54 +838,94 @@ impl Prepared {
         bias: f32,
         sampler: &mut S,
     ) -> Vec3 {
-        if self.lights.is_empty() || self.light_total <= 0.0 {
+        if self.select_total <= 0.0 {
             return Vec3::ZERO;
         }
-        let pick = sampler.next() * self.light_total;
-        let light = self
-            .lights
-            .iter()
-            .find(|light| light.cdf >= pick)
-            .unwrap_or_else(|| self.lights.last().unwrap());
-        let select = light.weight.max(1e-6) / self.light_total;
+        let pick = sampler.next() * self.select_total;
 
         // The light sample's two numbers are drawn whatever the kind: a sun
-        // has no position to sample, but the dimension slots stay aligned.
+        // has no position to sample and a triangle reuses them as barycentrics,
+        // but the dimension slots stay aligned.
         let (u1, u2) = sampler.pair();
 
-        // Radiance arriving from the light, the geometric term and the
-        // solid-angle density of this sample, per kind.
-        let (wi, li, distance, light_pdf) = match &light.kind {
-            PreparedLightKind::Point { radius } => {
-                // A sphere light: sample its disk as seen from p, so the
-                // highlight has a real size instead of a delta spike.
-                let to_center = light.at - p;
-                let center_distance = to_center.length().max(1e-4);
-                let axis = to_center / center_distance;
-                let (t, b) = sampling::onb(axis);
-                let disk = radius.min(center_distance * 0.5) * u1.max(0.0).sqrt();
-                let phi = TAU * u2;
-                let sample = light.at + (t * phi.cos() + b * phi.sin()) * disk;
-                let to = sample - p;
-                let distance = to.length().max(1e-4);
-                let wi = to / distance;
-                // The shared pdf: the radiance over it is what NEE integrates.
-                let Some((emission, pdf)) = self.light_emission(light, sample, p) else {
-                    return Vec3::ZERO;
-                };
-                (wi, emission / pdf, distance, pdf)
+        // Radiance arriving from the light, the geometric term, the
+        // solid-angle density of this sample and the selection probability of
+        // the strategy that drew it, per kind.
+        let (wi, li, distance, light_pdf, select) = if pick < self.light_total {
+            let light = self
+                .lights
+                .iter()
+                .find(|light| light.cdf >= pick)
+                .unwrap_or_else(|| self.lights.last().unwrap());
+            let select = light.weight.max(1e-6) / self.select_total;
+            let (wi, li, distance, light_pdf) = match &light.kind {
+                PreparedLightKind::Point { radius } => {
+                    // A sphere light: sample its disk as seen from p, so the
+                    // highlight has a real size instead of a delta spike.
+                    let to_center = light.at - p;
+                    let center_distance = to_center.length().max(1e-4);
+                    let axis = to_center / center_distance;
+                    let (t, b) = sampling::onb(axis);
+                    let disk = radius.min(center_distance * 0.5) * u1.max(0.0).sqrt();
+                    let phi = TAU * u2;
+                    let sample = light.at + (t * phi.cos() + b * phi.sin()) * disk;
+                    let to = sample - p;
+                    let distance = to.length().max(1e-4);
+                    let wi = to / distance;
+                    // The shared pdf: the radiance over it is what NEE integrates.
+                    let Some((emission, pdf)) = self.light_emission(light, sample, p) else {
+                        return Vec3::ZERO;
+                    };
+                    (wi, emission / pdf, distance, pdf)
+                }
+                PreparedLightKind::Area { edge_u, edge_v, .. } => {
+                    let sample = light.at + *edge_u * (u1 - 0.5) + *edge_v * (u2 - 0.5);
+                    let to = sample - p;
+                    let distance = to.length().max(1e-4);
+                    let wi = to / distance;
+                    let Some((emission, pdf)) = self.light_emission(light, sample, p) else {
+                        return Vec3::ZERO;
+                    };
+                    (wi, emission / pdf, distance, pdf)
+                }
+                PreparedLightKind::Sun => {
+                    (light.dir, light.color * light.power, f32::INFINITY, 0.0)
+                }
+            };
+            (wi, li, distance, light_pdf, select)
+        } else {
+            // An emissive triangle, sampled uniformly by area. Its emission is
+            // two-sided, exactly as a BSDF hit shades it.
+            let pick = pick - self.light_total;
+            let emitter = self
+                .emitters
+                .iter()
+                .find(|emitter| emitter.cdf >= pick)
+                .unwrap_or_else(|| self.emitters.last().unwrap());
+            let select = emitter.weight.max(1e-6) / self.select_total;
+            let triangle = &self.bvh.triangles()[emitter.triangle as usize];
+            let a = Vec3::from(triangle.v[0]);
+            let b = Vec3::from(triangle.v[1]);
+            let c = Vec3::from(triangle.v[2]);
+            // Uniform barycentrics: fold the unit square into the triangle.
+            let (mut bu, mut bv) = (u1, u2);
+            if bu + bv > 1.0 {
+                bu = 1.0 - bu;
+                bv = 1.0 - bv;
             }
-            PreparedLightKind::Area { edge_u, edge_v, .. } => {
-                let sample = light.at + *edge_u * (u1 - 0.5) + *edge_v * (u2 - 0.5);
-                let to = sample - p;
-                let distance = to.length().max(1e-4);
-                let wi = to / distance;
-                let Some((emission, pdf)) = self.light_emission(light, sample, p) else {
-                    return Vec3::ZERO;
-                };
-                (wi, emission / pdf, distance, pdf)
+            let sample = a + (b - a) * bu + (c - a) * bv;
+            let to = sample - p;
+            let d2 = to.length_squared().max(1e-12);
+            let distance = d2.sqrt();
+            let wi = to / distance;
+            let normal = (b - a).cross(c - a);
+            let cos_light = (wi.dot(normal) / normal.length().max(1e-9)).abs();
+            if cos_light <= 1e-6 || emitter.area <= 0.0 {
+                return Vec3::ZERO;
             }
-            PreparedLightKind::Sun => (light.dir, light.color * light.power, f32::INFINITY, 0.0),
+            let light_pdf = d2 / (cos_light * emitter.area);
+            let emission = self.materials[triangle.material as usize].emission;
+            (wi, emission / light_pdf, distance, light_pdf, select)
         };
         let cos_surface = n.dot(wi);
         if cos_surface <= 0.0 {
@@ -1052,6 +1135,27 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         light.cdf = total;
     }
 
+    // Emissive triangles are samplable lights too, by emitted power. They are
+    // already visible to BSDF rays through the BVH; this CDF lets NEE reach
+    // them directly, which is the variance win (the mean is unchanged: the
+    // two strategies are MIS-weighted).
+    let mut emitters = Vec::new();
+    let mut emitter_total = 0.0f32;
+    for (slot, triangle) in triangles.iter().enumerate() {
+        let emission = materials[triangle.material as usize].emission;
+        let area = triangle_area(triangle);
+        let weight = luminance(emission) * area;
+        if weight > 0.0 {
+            emitter_total += weight;
+            emitters.push(Emitter {
+                triangle: slot as u32,
+                area,
+                weight,
+                cdf: emitter_total,
+            });
+        }
+    }
+
     // A partial 64-sample block on top of full ones is worse than dropping it
     // (96 spp measured 4.1 dB below 64), so round down and say so.
     let requested_spp = scene.settings.spp.max(1);
@@ -1068,6 +1172,8 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
         materials,
         lights,
         light_total: total,
+        emitters,
+        select_total: total + emitter_total,
         sky_top: sampling::srgb_to_linear(scene.world.top),
         sky_horizon: sampling::srgb_to_linear(scene.world.horizon),
         sky_bottom: sampling::srgb_to_linear(scene.world.bottom),
@@ -1679,6 +1785,214 @@ mod tests {
         }
     }
 
+    /// One emissive triangle above a shading point: the emitter NEE strategy,
+    /// the BSDF-hit strategy and their MIS sum must each estimate the
+    /// analytic emitter integral (or its MIS share). Catches a wrong emitter
+    /// pdf, a missing selection probability or a double count.
+    #[test]
+    fn emitter_mis_strategies_agree_with_a_brute_force_emitter() {
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.settings.clamp = 0.0;
+        // A zero-power light keeps the default sun out of the scene.
+        scene.lights.push(Light { kind: LightKind::Point, power: 0.0, ..Light::default() });
+        let mut triangle = Geometry::new();
+        triangle.positions = vec![
+            Vec3::new(-0.6, -0.5, 1.6),
+            Vec3::new(0.9, -0.2, 1.8),
+            Vec3::new(-0.1, 0.8, 1.7),
+        ];
+        triangle.normals = vec![Vec3::Z; 3];
+        triangle.indices = vec![0, 1, 2];
+        let surface = Surface {
+            color: [1.0, 0.8, 0.5],
+            emission: [1.0, 0.7, 0.4],
+            emission_strength: 5.0,
+            ..Surface::default()
+        };
+        let meshes = [MeshSource { geometry: &triangle, surface }];
+        let prepared = prepare_scene(&scene, &meshes);
+        assert_eq!(prepared.emitters.len(), 1);
+        assert_eq!(prepared.emitters[0].triangle, 0);
+        assert_eq!(prepared.lights.len(), 1);
+        assert_eq!(prepared.light_total, 0.0);
+        let emitter = prepared.emitters[0];
+        let tri = &prepared.bvh.triangles()[emitter.triangle as usize];
+        let (a, b, c) = (Vec3::from(tri.v[0]), Vec3::from(tri.v[1]), Vec3::from(tri.v[2]));
+        let normal = (b - a).cross(c - a).normalize();
+        let emission = prepared.materials[tri.material as usize].emission;
+        let select = emitter.weight / prepared.select_total;
+        assert!((select - 1.0).abs() < 1e-6, "the only emitter is always picked: {select}");
+
+        let p = Vec3::ZERO;
+        let n = Vec3::Z;
+        for (label, surface, v) in [
+            (
+                "rough dielectric",
+                Surface { color: [0.6, 0.5, 0.4], roughness: 0.35, ..Surface::default() },
+                Vec3::Z,
+            ),
+            (
+                "smooth metal",
+                Surface {
+                    color: [0.9, 0.8, 0.5],
+                    metallic: 1.0,
+                    roughness: 0.1,
+                    ..Surface::default()
+                },
+                Vec3::Z,
+            ),
+            (
+                "rough metal",
+                Surface {
+                    color: [0.6, 0.6, 0.6],
+                    metallic: 1.0,
+                    roughness: 0.5,
+                    ..Surface::default()
+                },
+                Vec3::new(0.5, 0.5, 0.707).normalize(),
+            ),
+        ] {
+            let material = Material::prepare(&surface);
+            // Brute force: quadrature over the triangle (fold the square into
+            // it, which preserves the average), split by MIS weight.
+            let steps = 160;
+            let (mut truth, mut truth_nee, mut truth_bsdf) = (0.0f64, 0.0f64, 0.0f64);
+            for i in 0..steps {
+                for j in 0..steps {
+                    let (mut bu, mut bv) = (
+                        (i as f32 + 0.5) / steps as f32,
+                        (j as f32 + 0.5) / steps as f32,
+                    );
+                    if bu + bv > 1.0 {
+                        bu = 1.0 - bu;
+                        bv = 1.0 - bv;
+                    }
+                    let x = a + (b - a) * bu + (c - a) * bv;
+                    let to = x - p;
+                    let d2 = to.length_squared();
+                    let wi = to / d2.sqrt();
+                    let cos_s = n.dot(wi).max(0.0);
+                    let cos_l = (-wi).dot(normal).abs();
+                    let f = luma(material.eval(n, v, wi) * emission * cos_s * cos_l / d2)
+                        as f64
+                        * (emitter.area / (steps * steps) as f32) as f64;
+                    truth += f;
+                    let p_light = select * d2 / (emitter.area * cos_l.max(1e-6));
+                    let p_bsdf = material.bsdf_pdf(n, v, wi);
+                    truth_nee += f * power_heuristic(p_light, p_bsdf) as f64;
+                    truth_bsdf += f * power_heuristic(p_bsdf, p_light) as f64;
+                }
+            }
+
+            let mut rng = Rng::new(29);
+            let count = 200_000;
+            let (mut nee, mut nee2, mut bsdf, mut bsdf2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for _ in 0..count {
+                // The emitter strategy, as direct() runs it.
+                let x = luma(prepared.direct(p, n, v, &material, 1e-4, &mut rng)) as f64;
+                nee += x;
+                nee2 += x * x;
+                // The BSDF strategy: sample the mixture, then hit the emitter.
+                let u_lobe = rng.f32();
+                let (u1, u2) = rng.pair();
+                let mut y = 0.0f64;
+                if let Some((l, weight, pdf)) = material.sample(n, v, u_lobe, u1, u2) {
+                    if n.dot(l) > 0.0 {
+                        if let Some(hit) = prepared.bvh.intersect(p + n * 1e-4, l, 1e30) {
+                            if hit.triangle == emitter.triangle {
+                                let d2 = hit.t * hit.t;
+                                let cos_l = l.dot(normal).abs().max(1e-6);
+                                let p_light = select * d2 / (emitter.area * cos_l);
+                                y = luma(weight * emission * power_heuristic(pdf, p_light))
+                                    as f64;
+                            }
+                        }
+                    }
+                }
+                bsdf += y;
+                bsdf2 += y * y;
+            }
+            let count = count as f64;
+            let (nee_mean, bsdf_mean) = (nee / count, bsdf / count);
+            let se =
+                |sum: f64, sum2: f64| ((sum2 / count - (sum / count).powi(2)) / count).sqrt();
+            let (nee_se, bsdf_se) = (se(nee, nee2), se(bsdf, bsdf2));
+            println!(
+                "{label}: emitter NEE {nee_mean:.5} (quad {truth_nee:.5}), BSDF {bsdf_mean:.5} \
+                 (quad {truth_bsdf:.5}), sum {:.5} (quad {truth:.5})",
+                nee_mean + bsdf_mean
+            );
+            assert!(
+                (nee_mean - truth_nee).abs() < 4.0 * nee_se,
+                "{label}: NEE {nee_mean:.5} vs {truth_nee:.5} (se {nee_se})"
+            );
+            assert!(
+                (bsdf_mean - truth_bsdf).abs() < 4.0 * bsdf_se,
+                "{label}: BSDF {bsdf_mean:.5} vs {truth_bsdf:.5} (se {bsdf_se})"
+            );
+            let sigma = (nee_se * nee_se + bsdf_se * bsdf_se).sqrt();
+            assert!(
+                (nee_mean + bsdf_mean - truth).abs() < 4.0 * sigma,
+                "{label}: MIS total {:.5} vs {truth:.5}",
+                nee_mean + bsdf_mean
+            );
+        }
+    }
+
+    /// The emitter CDF is weighted by emitted power: brighter and larger
+    /// triangles get proportionally more of the selection mass.
+    #[test]
+    fn emitter_cdf_is_power_weighted() {
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        let dim = geom::box_mesh(0.4, 0.4, 0.4, None);
+        let bright = geom::box_mesh(1.0, 1.0, 1.0, None);
+        let meshes = [
+            MeshSource {
+                geometry: &dim,
+                surface: Surface {
+                    emission: [1.0, 1.0, 1.0],
+                    emission_strength: 2.0,
+                    ..Surface::default()
+                },
+            },
+            MeshSource {
+                geometry: &bright,
+                surface: Surface {
+                    emission: [1.0, 0.5, 0.25],
+                    emission_strength: 8.0,
+                    ..Surface::default()
+                },
+            },
+        ];
+        let prepared = prepare_scene(&scene, &meshes);
+        assert_eq!(prepared.emitters.len(), dim.indices.len() / 3 + bright.indices.len() / 3);
+        // The two boxes' powers, from their surface areas and emissions.
+        let (dim_area, bright_area) = (6.0 * 0.16f32, 6.0 * 1.0f32);
+        let dim_power = (luminance(sampling::srgb_to_linear([1.0, 1.0, 1.0])) * 2.0) * dim_area;
+        let bright_power =
+            (luminance(sampling::srgb_to_linear([1.0, 0.5, 0.25])) * 8.0) * bright_area;
+        let emitter_total = prepared.emitters.last().unwrap().cdf;
+        assert!(
+            (emitter_total - (dim_power + bright_power)).abs() < 1e-3 * emitter_total,
+            "{emitter_total} vs {}",
+            dim_power + bright_power
+        );
+        // The CDF is monotone and ends at the total; the bright box holds the
+        // larger share.
+        let mut last = 0.0;
+        for emitter in &prepared.emitters {
+            assert!(emitter.cdf > last);
+            last = emitter.cdf;
+        }
+        assert!((last - emitter_total).abs() < 1e-4);
+        assert!(bright_power > 8.0 * dim_power);
+        let first_bright = prepared.emitters.len() - bright.indices.len() / 3;
+        // The dim box holds a small minority of the selection mass.
+        assert!(prepared.emitters[first_bright - 1].cdf / emitter_total < 0.15);
+    }
+
     #[test]
     fn power_heuristic_weights_sum_to_one() {
         for (a, b) in [(0.5f32, 1.0f32), (3.0, 4.0), (1e-3, 2.0), (2.0, 1e-3), (1.0, 0.0)] {
@@ -1838,13 +2152,20 @@ mod tests {
         mask
     }
 
+    /// The example scene the sampling probe renders: `BOBE_SCENE` names any
+    /// file in `examples/`, default `materials.pipe`.
+    fn probe_scene_name() -> String {
+        std::env::var("BOBE_SCENE").unwrap_or_else(|_| "materials.pipe".to_string())
+    }
+
     #[test]
-    #[ignore = "measurement: renders materials.pipe at 64 and 1024 spp; run in release with --ignored --nocapture"]
+    #[ignore = "measurement: renders an example scene at 64 and 1024 spp; run in release with --ignored --nocapture"]
     fn sampling_probe() {
-        // BOBE_PHASE names the dumps, BOBE_REF_SPP overrides the reference spp
-        // (0 skips it) and BOBE_CLAMP overrides the radiance clamp.
+        // BOBE_PHASE names the dumps, BOBE_SCENE picks the example scene,
+        // BOBE_REF_SPP overrides the reference spp (0 skips it) and
+        // BOBE_CLAMP overrides the radiance clamp.
         let phase = std::env::var("BOBE_PHASE").unwrap_or_else(|_| "old".to_string());
-        let output = eval_pipe("materials.pipe");
+        let output = eval_pipe(&probe_scene_name());
         let mut scene = output.scene.clone();
         scene.settings.width = PROBE_SIZE.0;
         scene.settings.height = PROBE_SIZE.1;
@@ -1890,7 +2211,7 @@ mod tests {
     #[test]
     #[ignore = "measurement: compares the raw dumps sampling_probe wrote; run in release"]
     fn sampling_compare() {
-        let output = eval_pipe("materials.pipe");
+        let output = eval_pipe(&probe_scene_name());
         // Every phase with dumps in the proof folder, in name order.
         let mut phases: Vec<String> = std::fs::read_dir(probe_dir())
             .map(|entries| {
@@ -1910,7 +2231,13 @@ mod tests {
                 refs.push((phase, load_raw(&path)));
             }
         }
-        let mask = metal_mask(&output.scene, PROBE_SIZE.0, PROBE_SIZE.1);
+        // The metal-ball mask only means something for materials.pipe; other
+        // scenes are measured whole.
+        let mask = if probe_scene_name() == "materials.pipe" {
+            Some(metal_mask(&output.scene, PROBE_SIZE.0, PROBE_SIZE.1))
+        } else {
+            None
+        };
         // Reference-free noise: the RMS of the half-difference of two seeds.
         for phase in &phases {
             let a = probe_dir().join(format!("{phase}_64.raw"));
@@ -1923,7 +2250,7 @@ mod tests {
             let (mut metal, mut metal_n, mut other, mut other_n) = (0.0f64, 0usize, 0.0f64, 0usize);
             for (i, (x, y)) in pa.iter().zip(&pb).enumerate() {
                 let d = ((luma(*x) - luma(*y)) as f64).powi(2) / 2.0;
-                if mask[i] {
+                if mask.as_ref().is_some_and(|mask| mask[i]) {
                     metal += d;
                     metal_n += 1;
                 } else {
@@ -1931,11 +2258,20 @@ mod tests {
                     other_n += 1;
                 }
             }
-            println!(
-                "{phase} noise (2 seeds): metal RMS {:.4}, other RMS {:.4}",
-                (metal / metal_n.max(1) as f64).sqrt(),
-                (other / other_n.max(1) as f64).sqrt()
-            );
+            if mask.is_some() {
+                println!(
+                    "{phase} noise (2 seeds): metal RMS {:.4}, other RMS {:.4}, mean luma {:.5}",
+                    (metal / metal_n.max(1) as f64).sqrt(),
+                    (other / other_n.max(1) as f64).sqrt(),
+                    mean_luma(&pa)
+                );
+            } else {
+                println!(
+                    "{phase} noise (2 seeds): RMS {:.4}, mean luma {:.5}",
+                    (other / other_n.max(1) as f64).sqrt(),
+                    mean_luma(&pa)
+                );
+            }
         }
         for phase in &phases {
             let path = probe_dir().join(format!("{phase}_64.raw"));
@@ -1958,14 +2294,28 @@ mod tests {
             };
             for (ref_phase, (rw, rh, reference)) in &refs {
                 assert_eq!((*rw, *rh), (width, height));
+                let metal = mask
+                    .as_deref()
+                    .map(|mask| {
+                        format!(
+                            ", metal RMS {:.4}",
+                            flat_rms_masked(
+                                &displayed(&pixels),
+                                &displayed(reference),
+                                width,
+                                height,
+                                Some(mask)
+                            )
+                        )
+                    })
+                    .unwrap_or_default();
                 println!(
-                    "{phase}_64 vs {ref_phase}_ref: linear PSNR {:.2} dB, mean luma {:.5} vs {:.5} (delta {:+.5}), flat RMS {:.4}, metal RMS {:.4}",
+                    "{phase}_64 vs {ref_phase}_ref: linear PSNR {:.2} dB, mean luma {:.5} vs {:.5} (delta {:+.5}), flat RMS {:.4}{metal}",
                     linear_psnr(&pixels, reference),
                     mean_luma(&pixels),
                     mean_luma(reference),
                     mean_luma(&pixels) - mean_luma(reference),
                     flat_rms_masked(&displayed(&pixels), &displayed(reference), width, height, None),
-                    flat_rms_masked(&displayed(&pixels), &displayed(reference), width, height, Some(&mask)),
                 );
             }
         }

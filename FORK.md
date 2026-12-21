@@ -81,9 +81,10 @@ There is no C++ toolchain or cmake involved. The project itself is MIT licensed.
 **Bob feature parity is not complete.** The README's "Known limits (honest)" and "Next
 steps" sections are the full list; the biggest items are:
 
-- The path tracer is a subset of Bob's renderer: no textures or HDRI, no denoiser, no
-  glass/transmission, no depth of field, bloom, lens effects or spot lights, no MIS, and
-  emissive materials do not light the scene. The sky is a gradient, not Bob's physical sky.
+- The path tracer is a subset of Bob's renderer: no textures or HDRI, no
+  glass/transmission, no depth of field, bloom, lens effects or spot lights. It has a QMC
+  sampler, an OIDN denoiser, MIS for analytic lights and emissive triangles (which do light
+  the scene). The sky is a gradient, not Bob's physical sky.
   Animation is the R6/R15 slice: no IK, physics, face tracks or `CurveAnimation`, no
   armature in the GLB (joint group nodes and pivots only), approximate R15 proportions, and
   the Blender bridge ignores bobeRS easing when it bakes frames. There is no MCP server.

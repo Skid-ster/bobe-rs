@@ -645,6 +645,13 @@ Two more sampling changes, from the research folder's roadmap:
   solid-angle pdfs - one function (`Prepared::light_emission`) computes the light pdf for
   NEE and for the hit, so the two weights always sum to one. The sun stays a delta and
   NEE-only. The QMC dimension layout is unchanged (no new slots).
+- **Emissive-triangle light sampling**: every emissive triangle joins the light-selection
+  CDF by emitted power (`luminance(emission) * area`), so NEE can aim at emitters directly
+  instead of waiting for a BSDF ray to hit one, and the emission a BSDF ray does hit is
+  MIS-weighted against that strategy (the two weights sum to one, so the mean is
+  unchanged). The same pick and 2D position slots are reused (barycentrics for a triangle),
+  so the QMC dimension layout is again unchanged. `examples/emissive.pipe` is the emitter-lit
+  proof scene: a small gallery lit by one glowing bar.
 
 Measured on `examples/materials.pipe` at 360x640 with the two probe tests
 (`sampling_probe` dumps raw linear frames, `sampling_compare` scores them), 64 spp seed 1
@@ -668,6 +675,25 @@ the metals. The property is pinned by unit tests instead:
 quadrature of the direct light, for four material/view pairs) and
 `power_heuristic_weights_sum_to_one`.
 
+Emissive-triangle sampling, measured the same way on `examples/emissive.pipe` (the probe
+test with `BOBE_SCENE=emissive.pipe`, 360x640, 64 spp, seeds 1 and 2, reference 1024 spp):
+
+| 64 spp, emissive.pipe | two-seed noise RMS | PSNR vs reference | mean luma |
+|---|---|---|---|
+| before (BSDF hits only) | 0.0687 | 42.92 dB | 1.30365 |
+| after (emitter NEE + MIS) | 0.0149 | 47.01 dB | 1.30878 |
+| after, clamp=0 | 0.0179 | - | 2.53925 |
+| before, clamp=0 | 0.0788 | - | 2.53970 |
+
+The noise drops **4.6x** and PSNR gains **+4.1 dB**. At `clamp=0` the mean is preserved
+(2.53925 vs 2.53970, -0.018%); at the default clamp it moves +0.4% because the old
+estimator's emitter spikes were being truncated. On `materials.pipe` the change is
+noise-neutral (metal RMS 0.0545 -> 0.0548): its one glow ball carries 0.25% of the light
+power, so there is almost nothing for emitter sampling to win there. The property is pinned
+by `emitter_mis_strategies_agree_with_a_brute_force_emitter` (both strategies against a
+quadrature of one triangle's emission, for three material/view pairs) and
+`emitter_cdf_is_power_weighted`.
+
 `proof/character_render.png`: an explorer stands on a grassy hill - blue shirt, navy trousers,
 black boots with a soft sheen, a skin-toned head with a brown hair cap, two black eyes and a
 small mouth. The warm key light from the left models the shirt and face, the cool fill lifts the
@@ -679,8 +705,8 @@ floor lit only by the sky, the noisiest part of the frame.
 concrete, an emissive "glow" ball, brushed steel, wood, marble, chrome, red plastic, ceramic,
 gold, steel and copper. The metals mirror the wall, the floor and each other (the chrome ball
 shows the room's blue and a red patch), the matte rows read flat, and every sphere has a soft
-contact shadow down-right. The emissive ball is bright but does not light the wall: emissive
-materials are visible to camera rays only (no emitter sampling yet).
+contact shadow down-right. The emissive ball is a sampled light now: its warm glow tints the
+wall and the nearby balls, where it used to be visible to camera rays only.
 
 `proof/trace_test.png` (160x120, 8 spp) is written by the `path_traced_scene_writes_a_png`
 end-to-end test: a red ball and a gold cube on a grey floor. The test checks the PNG exists with
@@ -747,10 +773,10 @@ The project itself is MIT licensed.
 - The path tracer is a subset of Bob's renderer. It has no textures or HDRI, no
   glass/transmission/refraction, no depth of field (`aperture=`/`focus=` are ignored), no bloom,
   lens effects or transparent RGBA output, and no spot lights (a spot is a point light). Direct
-  light comes from next-event estimation without MIS, so very smooth metals show small bright
-  highlights; emissive materials are visible but do not light the scene (no emitter sampling);
-  the sky is a three-band gradient, not Bob's physical sky model (`physical=` is accepted and
-  ignored); `view=` and `studio=` are accepted and ignored. Point lights
+  light comes from next-event estimation, MIS-weighted against BSDF sampling for analytic
+  lights and emissive triangles (the sun stays a delta, NEE-only); the sky is a three-band
+  gradient, not Bob's physical sky model (`physical=` is accepted and ignored); `view=` and
+  `studio=` are accepted and ignored. Point lights
   are sampled as spheres of their `radius=`, area lights as rectangles. ACES and none are the
   tone curves: agx/filmic/standard fall back to ACES. Renders are deterministic per seed
   (denoising is a separate OIDN step, outside that guarantee).
@@ -808,8 +834,8 @@ The project itself is MIT licensed.
 3. **Materials**: full PBR options (transmission, ior, clearcoat, sheen, textures),
    per-part material warnings on `add`, and sRGB tuple/hex parity everywhere.
 4. **More modelling**: sweep, loft, sheet, gear, thread, text3d, and `extrude2d` holes.
-5. **Renderer depth**: MIS and emissive-mesh light sampling, textures and HDRI,
-   depth of field, glass, bloom and lens effects, and Bob's physical sky.
+5. **Renderer depth**: textures and HDRI, depth of field, glass, bloom and lens
+   effects, and Bob's physical sky.
 6. **Animation, deeper**: R15 joint data from real avatar descriptions, IK, physics,
    `CurveAnimation`, face tracks, an MCP server so agents can drive Studio directly, and
    armature/skin export in the GLB.
