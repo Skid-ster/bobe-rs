@@ -153,7 +153,8 @@ pub struct RenderSettings {
     pub height: usize,
     pub spp: usize,
     pub bounces: usize,
-    /// Per-sample radiance clamp (0 = off); kills fireflies.
+    /// Indirect-radiance clamp (0 = off): caps the tail of indirect light by
+    /// luminance, leaving direct light and camera-visible emission exact.
     pub clamp: f32,
     pub exposure: f32,
     pub seed: u64,
@@ -307,12 +308,15 @@ fn smoothstep(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn clamp_radiance(c: Vec3, limit: f32) -> Vec3 {
+/// The indirect-radiance clamp: cap the luminance at `limit`, keeping the
+/// colour's hue (Bob's `acc` clamp). Direct light and camera-visible emission
+/// are never passed through it.
+fn clamp_indirect(c: Vec3, limit: f32) -> Vec3 {
     if limit <= 0.0 {
-        c
-    } else {
-        Vec3::new(c.x.min(limit), c.y.min(limit), c.z.min(limit))
+        return c;
     }
+    let lum = luminance(c);
+    if lum > limit { c * (limit / lum) } else { c }
 }
 
 /// The alpha a perceptual roughness maps to (roughness squared, kept off zero
@@ -790,6 +794,11 @@ impl Prepared {
         // The BSDF density of the last sampled direction, for MIS against the
         // light sampled at the next vertex.
         let mut bsdf_pdf = 0.0f32;
+        // Only the indirect tail is clamped: the first vertex's direct light
+        // and whatever the camera sees are left exact (Bob's `acc` clamp).
+        let clamp = |c: Vec3, depth: usize| {
+            if depth >= 1 { clamp_indirect(c, self.clamp) } else { c }
+        };
         for depth in 0..bounces {
             let geometry = self.bvh.intersect(ray.origin, ray.dir, 1e30);
             // A BSDF-sampled ray can hit an analytic light (the lights are not
@@ -804,7 +813,7 @@ impl Prepared {
                         {
                             let select = light.weight.max(1e-6) / self.select_total;
                             let weight = power_heuristic(bsdf_pdf, select * light_pdf);
-                            radiance += throughput * emission * weight;
+                            radiance += clamp(throughput * emission * weight, depth);
                             break;
                         }
                     }
@@ -818,7 +827,7 @@ impl Prepared {
                     let select = self.sky_weight / self.select_total;
                     weight = power_heuristic(bsdf_pdf, select * self.sky_pdf(ray.dir));
                 }
-                radiance += throughput * self.sky(ray.dir) * weight;
+                radiance += clamp(throughput * self.sky(ray.dir) * weight, depth);
                 break;
             };
             let triangle = &self.bvh.triangles()[hit.triangle as usize];
@@ -856,9 +865,9 @@ impl Prepared {
                     let light_pdf = d2 / (cos_light * area.max(1e-6));
                     weight = power_heuristic(bsdf_pdf, select * light_pdf);
                 }
-                radiance += throughput * material.emission * weight;
+                radiance += clamp(throughput * material.emission * weight, depth);
             }
-            radiance += throughput * self.direct(p, n, v, material, bias, sampler);
+            radiance += clamp(throughput * self.direct(p, n, v, material, bias, sampler), depth);
             if depth + 1 >= bounces {
                 break;
             }
@@ -877,15 +886,21 @@ impl Prepared {
                 break;
             }
             ray = Ray { origin: p + ng * bias, dir: next };
-            if depth >= 2 {
-                let q = throughput.max_element().clamp(0.05, 0.95);
+            // Russian roulette from the fourth vertex: the survival
+            // probability is the throughput's own magnitude (capped at one),
+            // so a bright path is never killed and a dim one rarely survives.
+            if depth >= 3 {
+                let q = throughput.max_element().min(1.0);
+                if q < 1e-3 {
+                    break;
+                }
                 if sampler.next() >= q {
                     break;
                 }
                 throughput /= q;
             }
         }
-        clamp_radiance(radiance, self.clamp)
+        radiance
     }
 
     /// Next-event estimation: one light, chosen by power, sampled directly.
@@ -1016,7 +1031,7 @@ impl Prepared {
             let weight = power_heuristic(select * light_pdf, material.bsdf_pdf(n, v, wi));
             contribution *= weight;
         }
-        if self.clamp > 0.0 { clamp_radiance(contribution, self.clamp) } else { contribution }
+        contribution
     }
 
     fn render(&self) -> Image {
@@ -2251,6 +2266,77 @@ mod tests {
         let first_bright = prepared.emitters.len() - bright.indices.len() / 3;
         // The dim box holds a small minority of the selection mass.
         assert!(prepared.emitters[first_bright - 1].cdf / emitter_total < 0.15);
+    }
+
+    #[test]
+    fn the_indirect_clamp_caps_luminance_and_keeps_hue() {
+        let c = Vec3::new(10.0, 5.0, 2.5);
+        let lum = luminance(c);
+        let clamped = clamp_indirect(c, 5.0);
+        assert!((luminance(clamped) - 5.0).abs() < 1e-4);
+        // Same hue: every channel scaled by the same factor.
+        let scale = 5.0 / lum;
+        assert!((clamped - c * scale).length() < 1e-4);
+        // Under the limit, and with the clamp off, nothing changes.
+        assert_eq!(clamp_indirect(Vec3::new(1.0, 0.5, 0.2), 5.0), Vec3::new(1.0, 0.5, 0.2));
+        assert_eq!(clamp_indirect(c, 0.0), c);
+    }
+
+    /// The camera-visible emission is not clamped (only the indirect tail is):
+    /// a bright emitter seen directly keeps its radiance even with a tiny
+    /// clamp, while the indirectly lit floor darkens.
+    #[test]
+    fn the_clamp_only_touches_indirect_light() {
+        let mut scene = simple_scene();
+        scene.settings.width = 48;
+        scene.settings.height = 32;
+        scene.settings.spp = 16;
+        scene.settings.bounces = 3;
+        scene.settings.ground = false;
+        scene.world.strength = 0.0;
+        scene.lights.clear();
+        let floor = geom::box_mesh(6.0, 6.0, 0.05, Some(-0.05));
+        let mut emitter = geom::box_mesh(1.0, 1.0, 0.05, None);
+        for position in &mut emitter.positions {
+            *position += Vec3::new(0.0, 0.0, 1.5);
+        }
+        let meshes = [
+            MeshSource {
+                geometry: &floor,
+                surface: Surface { color: [0.8, 0.8, 0.8], roughness: 0.9, ..Surface::default() },
+            },
+            MeshSource {
+                geometry: &emitter,
+                surface: Surface {
+                    emission: [1.0, 1.0, 1.0],
+                    emission_strength: 20.0,
+                    ..Surface::default()
+                },
+            },
+        ];
+        scene.settings.clamp = 0.0;
+        let open = render_scene(&scene, &meshes);
+        scene.settings.clamp = 0.05;
+        let clamped = render_scene(&scene, &meshes);
+        let peak = |image: &Image| {
+            image.pixels.iter().map(|p| p.max_element()).fold(0.0f32, f32::max)
+        };
+        // The emitter is seen directly: a 0.05 clamp does not cut it down to
+        // 0.05 (a whole-path clamp would). Its indirect surroundings still
+        // contribute a little to the same pixel, hence the tolerance.
+        assert!(peak(&open) > 5.0, "the emitter should be bright: {}", peak(&open));
+        assert!(peak(&clamped) > 20.0, "camera-visible emission was clamped: {}", peak(&clamped));
+        assert!(
+            (peak(&open) - peak(&clamped)).abs() < 0.05 * peak(&open),
+            "{} vs {}",
+            peak(&open),
+            peak(&clamped)
+        );
+        // The floor is lit indirectly: the clamp can only darken it.
+        let mean = |image: &Image| {
+            image.pixels.iter().map(|p| luminance(*p)).sum::<f32>() / image.pixels.len() as f32
+        };
+        assert!(mean(&clamped) < mean(&open), "{} vs {}", mean(&clamped), mean(&open));
     }
 
     #[test]

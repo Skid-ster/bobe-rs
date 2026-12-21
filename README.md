@@ -707,6 +707,20 @@ quadrature of one triangle's emission, for three material/view pairs) and
   and giving the sky a 16x larger share of the picks made it worse (0.1453), so
   the selection weight stays conservative.
 
+- **Indirect-only clamp + Russian roulette**: the radiance clamp now applies
+  only to indirect contributions (the second vertex onward) and by luminance
+  with hue preserved (Bob's `acc` clamp); direct light and camera-visible
+  emission are never clamped. Russian roulette starts at the fourth vertex with
+  `q = min(1, max(throughput))`, so bright paths are never killed and the
+  default 4-bounce render is untouched. On `emissive.pipe` the old whole-path
+  per-channel clamp kept only 51.5% of the mean (1.30878 vs 2.53925 with the
+  clamp off); the new one keeps 99.97% (2.53842). On `materials.pipe` it is a
+  documented bias trade in the other direction: the mean rises 1.5%
+  (0.59646 -> 0.60570) and the metal two-seed RMS 39% (0.0551 -> 0.0764),
+  because the old clamp was buying smoothness by truncating the tail. Pinned by
+  `the_indirect_clamp_caps_luminance_and_keeps_hue` and
+  `the_clamp_only_touches_indirect_light`.
+
 `proof/character_render.png`: an explorer stands on a grassy hill - blue shirt, navy trousers,
 black boots with a soft sheen, a skin-toned head with a brown hair cap, two black eyes and a
 small mouth. The warm key light from the left models the shirt and face, the cool fill lifts the
