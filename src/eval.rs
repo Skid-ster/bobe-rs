@@ -46,7 +46,9 @@ impl Default for Material {
     fn default() -> Self {
         Self {
             name: "default".to_string(),
-            color: [0.8, 0.8, 0.8],
+            // Bob's default colour is linear light (0.8); bobeRS stores sRGB and
+            // the renderer/exporter convert it back, so it is encoded here.
+            color: crate::render::sampling::linear_to_srgb(Vec3::splat(0.8)),
             metallic: 0.0,
             roughness: 0.5,
             emissive: [0.0, 0.0, 0.0],
@@ -3536,7 +3538,9 @@ fn sample_path(path: &[Vec3], intervals: usize, cubic: bool) -> Vec<Vec3> {
 fn material_preset(name: &str) -> Option<Material> {
     let n = name.to_ascii_lowercase();
     let has = |word: &str| n.contains(word);
-    let mut material = Material::default();
+    // Bob's preset constants are linear light (his Material.color is linear);
+    // bobeRS stores sRGB, so the finished preset is encoded once at the end.
+    let mut material = Material { color: [0.8, 0.8, 0.8], ..Material::default() };
     if has("steel") || has("chrome") || has("aluminum") || has("aluminium") || has("metal") {
         let aluminium = has("aluminum") || has("aluminium");
         material.metallic = 1.0;
@@ -3591,6 +3595,8 @@ fn material_preset(name: &str) -> Option<Material> {
     } else {
         return None;
     }
+    // Bob's constants above are linear; sRGB is what bobeRS stores.
+    material.color = crate::render::sampling::linear_to_srgb(Vec3::from(material.color));
     Some(material)
 }
 
@@ -4691,7 +4697,11 @@ mod tests {
         let material = &out.parts[0].material;
         assert_eq!(material.metallic, 1.0);
         assert!((material.roughness - 0.2).abs() < 1e-6);
-        assert_eq!(material.color, [1.0, 0.78, 0.34]);
+        // Stored sRGB, so the renderer's linear value is Bob's gold constant.
+        let linear = crate::render::sampling::srgb_to_linear(material.color);
+        assert!((linear.x - 1.0).abs() < 1e-6, "{linear:?}");
+        assert!((linear.y - 0.78).abs() < 1e-6, "{linear:?}");
+        assert!((linear.z - 0.34).abs() < 1e-6, "{linear:?}");
         // A metal preset really is metallic, not just grey.
         let out = eval_src("box(1, 1, 1) | mat(\"steel\")").unwrap();
         assert_eq!(out.parts[0].material.metallic, 1.0);
@@ -4701,6 +4711,77 @@ mod tests {
         assert_eq!(material.metallic, 0.0);
         assert_eq!(material.color, [0.5, 0.6, 0.3]);
         assert!((material.roughness - 0.8).abs() < 1e-6);
+    }
+
+    /// Bob's colour pipeline (lang.rt `colour`/`lin`): a script gives sRGB and
+    /// the material holds linear light.
+    fn bob_linear(c: [f64; 3]) -> [f64; 3] {
+        let f = |x: f64| if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) };
+        [f(c[0]), f(c[1]), f(c[2])]
+    }
+
+    /// What the renderer and the GLB exporter see for a bobeRS material.
+    fn bobe_linear(c: [f32; 3]) -> [f64; 3] {
+        let v = crate::render::sampling::srgb_to_linear(c);
+        [v.x.into(), v.y.into(), v.z.into()]
+    }
+
+    fn same_colour(got: [f64; 3], want: [f64; 3], what: &str) {
+        for k in 0..3 {
+            assert!(
+                (got[k] - want[k]).abs() < 1e-5,
+                "{what}: channel {k} {got:?} != {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_colour_path_lands_on_bobs_linear_value() {
+        // The same colour as a tuple, a hex string and a color= keyword.
+        for script in [
+            "box(1, 1, 1) | mat(color=(0.2, 0.4, 0.6))",
+            "box(1, 1, 1) | mat(color=\"#336699\")",
+            "box(1, 1, 1) | mat(\"#336699\")",
+        ] {
+            let out = eval_src(script).unwrap();
+            same_colour(
+                bobe_linear(out.parts[0].material.color),
+                bob_linear([0.2, 0.4, 0.6]),
+                script,
+            );
+        }
+        // Bob's preset constants, from lang.rt's `preset`, are linear light.
+        for (name, linear) in [
+            ("steel", [0.75, 0.76, 0.78]),
+            ("aluminium", [0.91, 0.92, 0.92]),
+            ("gold", [1.0, 0.78, 0.34]),
+            ("brass", [0.89, 0.72, 0.42]),
+            ("copper", [0.95, 0.64, 0.54]),
+            ("glass", [0.98, 0.99, 1.0]),
+            ("water", [0.45, 0.8, 0.85]),
+            ("rubber", [0.05, 0.05, 0.05]),
+            ("ceramic", [0.92, 0.91, 0.88]),
+            ("wood", [0.62, 0.43, 0.25]),
+            ("walnut", [0.33, 0.2, 0.12]),
+            ("marble", [0.93, 0.92, 0.9]),
+            ("concrete", [0.55, 0.54, 0.52]),
+            // No colour of their own: Bob's linear default.
+            ("plastic", [0.8, 0.8, 0.8]),
+            ("fabric", [0.8, 0.8, 0.8]),
+        ] {
+            let out = eval_src(&format!("box(1, 1, 1) | mat(\"{name}\")")).unwrap();
+            same_colour(bobe_linear(out.parts[0].material.color), linear, name);
+        }
+        // The default material is Bob's 0.8 linear too.
+        let out = eval_src("box(1, 1, 1)").unwrap();
+        same_colour(bobe_linear(out.parts[0].material.color), [0.8, 0.8, 0.8], "default");
+        // A preset then an explicit colour: the explicit one wins, in sRGB.
+        let out = eval_src("box(1, 1, 1) | mat(\"gold\", color=(0.2, 0.4, 0.6))").unwrap();
+        same_colour(
+            bobe_linear(out.parts[0].material.color),
+            bob_linear([0.2, 0.4, 0.6]),
+            "override",
+        );
     }
 
     #[test]

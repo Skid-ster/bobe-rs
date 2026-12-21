@@ -920,6 +920,11 @@ The project itself is MIT licensed.
 - One material per part: `add` and the booleans keep the left side's material, and the right
   side's is dropped (a cut's new inner surface is not given the cutter's material).
 - `mat` carries colour/metallic/roughness/emission plus transmission/ior and clearcoat/sheen.
+  Colours are sRGB, as a Bob script gives them, and become linear light at render and export;
+  Bob's preset constants are linear, so the presets are sRGB-encoded to land on the same linear
+  value (a test matrix covers tuple, hex and every preset). A component outside 0..1 is
+  clamped (Bob keeps it), and named colours like `"ceramic"` are a bobeRS extension (Bob
+  takes only `#rrggbb` or a tuple).
   Transmission is a smooth dielectric interface (Fresnel reflection or Snell refraction; its
   roughness is not used), so glass caustics are noisy. Clearcoat is an approximation (a sharper,
   stronger specular lobe), sheen a grazing diffuse lobe, not full coat/sheen BRDFs, and
@@ -999,8 +1004,7 @@ The project itself is MIT licensed.
 
 ## Next steps
 
-1. **Materials**: textures and texture coordinates, true coat/sheen BRDFs,
-   per-part material warnings on `add`, and sRGB tuple/hex parity everywhere.
+1. **Materials**: textures and texture coordinates, and true coat/sheen BRDFs.
 2. **Renderer depth**: solid-angle light sampling, contribution-aware light selection,
    spot lights, transparent RGBA output, and Bob's physical sky.
 3. **Animation, deeper**: IK, physics, smooth skin weights, and an MCP server so agents can
