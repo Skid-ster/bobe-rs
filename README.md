@@ -220,6 +220,7 @@ cargo run -- eval examples\r6_rig.pipe --out proof\r6_rig.glb --scene
 cargo run -- eval examples\base.pipe --set outer=0.3
 cargo run -- eval examples\base.pipe --variant "outer=0.3" --variant "outer=0.5"
 cargo run -- eval examples\base.pipe examples\boolean.pipe --out-dir proof\batch
+cargo run -- eval examples\base.pipe --out-dir proof\batch --ext glb --ext obj
 cargo run -- spec
 ```
 
@@ -229,9 +230,10 @@ cargo run -- spec
 that requires a picture output. `--json` prints the checks as JSON, and `--quiet`/`-q`
 silences a run (files are still written; as in Bob it also silences `--json`).
 `--out-dir DIR` is Bob's batch: every script (and every `--variant` of it) runs and writes
-`DIR/<stem>.glb` (`DIR/<stem>_<k>.glb` for variant k), with one JSON line per run; one failing
-run does not stop the rest, and the exit code is 1 if any failed. `--out` is refused in a
-batch, as in Bob.
+`DIR/<stem>.<ext>` (`DIR/<stem>_<k>.<ext>` for variant k), with one JSON line per run;
+`--ext` picks the extension (it may repeat, and defaults to `glb` with `--out-dir`), and
+`--ext png|gif|y4m` renders instead of exporting. One failing run does not stop the rest,
+and the exit code is 1 if any failed. `--out` is refused in a batch, as in Bob.
 `--size` takes `WxH` or one number for a square. A script path of `-` reads stdin, `bobers
 spec TOPIC` prints one section of the spec, and `bobers version` prints the version.
 `--strict`/`--no-strict` are accepted, but bobeRS does not validate outlines strictly yet, so

@@ -50,7 +50,7 @@ fn batch_out_dir_writes_every_script_and_variant() {
     let (mug, cube) = (mug.to_str().unwrap(), cube.to_str().unwrap());
 
     let out = dir.join("out");
-    let result = bobers(&["eval", mug, cube, "--out-dir", out.to_str().unwrap()]);
+    let result = bobers(&["eval", mug, cube, "--out-dir", out.to_str().unwrap(), "--ext", "glb"]);
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert!(out.join("mug.glb").exists());
     assert!(out.join("cube.glb").exists());
@@ -78,6 +78,43 @@ fn batch_out_dir_writes_every_script_and_variant() {
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0]["set"], "w=2");
     assert_eq!(lines[1]["set"], "w=3");
+}
+
+#[test]
+fn ext_chooses_the_format_per_mode() {
+    let dir = scratch("ext");
+    let script = dir.join("part.pipe");
+    std::fs::write(&script, "box(1, 1, 1)\n").unwrap();
+    let script = script.to_str().unwrap();
+
+    // Several model extensions write one file each.
+    let out = dir.join("models");
+    let result = bobers(&[
+        "eval", script, "--out-dir", out.to_str().unwrap(), "--ext", "obj", "--ext", "glb",
+    ]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(out.join("part.obj").exists());
+    assert!(out.join("part.glb").exists());
+
+    // png / gif are renders.
+    let scene = dir.join("scene.pipe");
+    std::fs::write(&scene, SCENE).unwrap();
+    let out = dir.join("pictures");
+    let result = bobers(&[
+        "eval", scene.to_str().unwrap(), "--out-dir", out.to_str().unwrap(), "--ext", "png",
+        "--size", "32x24", "--spp", "1",
+    ]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(png_size(&out.join("scene.png")), (32, 24));
+
+    let out = dir.join("video");
+    let result = bobers(&[
+        "eval", scene.to_str().unwrap(), "--out-dir", out.to_str().unwrap(), "--ext", "gif",
+        "--size", "16x12", "--spp", "1",
+    ]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let gif = std::fs::read(out.join("scene.gif")).unwrap();
+    assert_eq!(&gif[..6], b"GIF89a");
 }
 
 #[test]
@@ -114,7 +151,7 @@ fn a_failing_batch_run_does_not_stop_the_rest() {
     let out = dir.join("out");
     let result = bobers(&[
         "eval", bad.to_str().unwrap(), good.to_str().unwrap(),
-        "--out-dir", out.to_str().unwrap(),
+        "--out-dir", out.to_str().unwrap(), "--ext", "glb",
     ]);
     assert!(!result.status.success(), "a failed run must exit 1");
     assert!(out.join("good.glb").exists(), "the good run still ran");

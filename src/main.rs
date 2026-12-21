@@ -129,7 +129,8 @@ cli         bobers eval script.pipe                    build and print part chec
             bobers eval script.pipe --set w=2          replace the script's top-level w
             bobers eval script.pipe --variant "a=1;b=2"  one more run per variant (out_0,
                                           out_1, ... with --out)
-            bobers eval a.pipe b.pipe --out-dir out   batch: out/a.glb, out/b.glb
+            bobers eval a.pipe b.pipe --out-dir out --ext glb   batch: out/a.glb, out/b.glb
+            bobers eval script.pipe --out-dir out --ext glb --ext obj
             bobers eval script.pipe --out-dir out --variant "w=2"   out/script_0.glb
             bobers render script.pipe --out out.png   eval that needs a picture output
             bobers spec [topic]                        this text, or one section
@@ -187,7 +188,8 @@ fn print_help() {
     println!("  --out|-o FILE         write the model (.obj/.glb/.json) or a picture (.png/.gif/.y4m)");
     println!("  --render FILE         write a picture or video (same as a picture --out)");
     println!("  --scene               write every part, not just the last");
-    println!("  --out-dir DIR         batch: write DIR/<script>.glb for every script and variant");
+    println!("  --out-dir DIR         batch: write DIR/<script>.<ext> for every script and variant");
+    println!("  --ext EXT             batch output extension (glb by default with --out-dir)");
     println!("  --json                one JSON line per run");
     println!("  --quiet|-q            print nothing from a run (files are still written)");
     println!("  --preview             a quick 400 px look at 8 samples");
@@ -209,6 +211,7 @@ struct Options {
     /// Picture and video outputs: .png, .gif, .y4m.
     renders: Vec<String>,
     out_dir: Option<String>,
+    exts: Vec<String>,
     scene: bool,
     json: bool,
     quiet: bool,
@@ -241,6 +244,11 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--render" | "-r" => {
                 i += 1;
                 o.renders.push(args.get(i).ok_or("`--render` needs a path")?.clone());
+            }
+            "--ext" => {
+                i += 1;
+                let value = args.get(i).ok_or("`--ext` needs an extension")?;
+                o.exts.push(value.trim_start_matches('.').to_ascii_lowercase());
             }
             "--out-dir" => {
                 i += 1;
@@ -332,14 +340,18 @@ struct Plan {
 
 fn eval_command(args: &[String], render_command: bool) -> Result<(), String> {
     let o = parse_options(args)?;
-    if render_command && o.renders.is_empty() {
+    if render_command && o.renders.is_empty() && o.exts.is_empty() {
         return Err("render needs --out FILE.png".into());
     }
-    // Bob's batch: several scripts or --out-dir. bobeRS keeps its older
+    // Bob's batch: several scripts, --out-dir or --ext. bobeRS keeps its older
     // `--variant` + `--out` numbering, so a variant alone is not a batch here.
-    let batch = o.scripts.len() > 1 || o.out_dir.is_some();
+    let batch = o.scripts.len() > 1 || o.out_dir.is_some() || !o.exts.is_empty();
     if batch && !(o.outs.is_empty() && o.renders.is_empty()) {
-        return Err("a batch writes with --out-dir DIR, not --out".into());
+        return Err("a batch writes with --out-dir DIR and --ext, not --out".into());
+    }
+    let mut exts = o.exts.clone();
+    if exts.is_empty() && o.out_dir.is_some() {
+        exts.push("glb".into());
     }
     let scripts = if o.scripts.is_empty() { vec!["-".to_string()] } else { o.scripts.clone() };
 
@@ -373,7 +385,14 @@ fn eval_command(args: &[String], render_command: bool) -> Result<(), String> {
                 // A batch line is machine-readable, as in Bob.
                 plan.json = true;
                 plan.quiet = false;
-                plan.outs.push(batch_path(o.out_dir.as_deref(), &name, "glb"));
+                for ext in &exts {
+                    let path = batch_path(o.out_dir.as_deref(), &name, ext);
+                    if is_render_ext(ext) {
+                        plan.renders.push(path);
+                    } else {
+                        plan.outs.push(path);
+                    }
+                }
             } else {
                 let multiple = runs > 1;
                 if let Some(variant) = variant {
