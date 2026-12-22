@@ -174,8 +174,8 @@ operations  move(x, y, z)
             group("a/b", [names], pivot=)  GLB node hierarchy over the named parts
             smooth(angle=35) / flat()      shading; with no mesh they set the default
             mat(name|color=, metallic=, roughness=, emissive=, emission=,
-                transmission=, ior=, clearcoat=, clearcoat_roughness=, sheen=,
-                sheen_roughness=, sheen_color=, texture=, tscale=, round=,
+                transmission=, ior=, depth=, clearcoat=, clearcoat_roughness=, sheen=,
+                sheen_roughness=, sheen_color=, edge=, texture=, tscale=, round=,
                 alpha=, wear=, rough_var=, aniso=, brush=spun|sunburst, dirt=,
                 subsurface=, sss_radius=, sss_color=)
             color(r, g, b, alpha=)          set only the colour (a tuple or "#rrggbb")
@@ -858,14 +858,15 @@ quadrature of the direct light, for four material/view pairs) and
 `power_heuristic_weights_sum_to_one`.
 
 With the material extras in (alpha cutout/blend, a real coat, the sheen, wear, dirt,
-anisotropy, roughness variation and the random-walk subsurface), the same probe on
-`materials.pipe` at 64 spp (clamp off, seed 1 against a 1024-spp reference) measures a
-two-seed noise RMS of 0.252 (metal) and 0.219 (rest), 45.25 dB PSNR against the reference,
-with the mean preserved to 0.03% (0.64369 vs 0.64351). The row above was recorded before the
-texture, shader and material work, so its noise cannot be attributed to any one change; the
-mean check is the unbiasedness one. The extras cost noise, the random walk most: at the same
-settings a white-furnace sphere returns 0.91 of the incoming light through the subsurface
-model (its Fresnel entry and the specular half), against 1.0 through the coat.
+anisotropy, roughness variation, the random-walk subsurface, the metal edge tint and the
+depth medium), the same probe on `materials.pipe` at 64 spp (clamp off, seed 1 against a
+1024-spp reference) measures a two-seed noise RMS of 0.249 (metal) and 0.219 (rest),
+45.26 dB PSNR against the reference, with the mean preserved to 0.03% (0.64355 vs
+0.64337). The row above was recorded before the texture, shader and material work, so its
+noise cannot be attributed to any one change; the mean check is the unbiasedness one. The
+extras cost noise, the random walk most: at the same settings a white-furnace sphere returns
+0.91 of the incoming light through the subsurface model (its Fresnel entry and the specular
+half), against 1.0 through the coat.
 
 Emissive-triangle sampling, measured the same way on `examples/emissive.pipe` (the probe
 test with `BOBE_SCENE=emissive.pipe`, 360x640, 64 spp, seeds 1 and 2, reference 1024 spp):
@@ -1027,18 +1028,23 @@ The project itself is MIT licensed.
 - One material per part: `add` and the booleans keep the left side's material, and the right
   side's is dropped (a cut's new inner surface is not given the cutter's material). `add`
   and `union` warn (by material name) when the tool's material is lost, as Bob does.
-- `mat` carries colour/metallic/roughness/emission plus transmission/ior and clearcoat/sheen.
+- `mat` carries colour/metallic/roughness/emission plus transmission/ior, the `depth=`
+  absorption medium, the metal `edge=` tint, clearcoat and sheen.
   Colours are sRGB, as a Bob script gives them, and become linear light at render and export;
   Bob's preset constants are linear, so the presets are sRGB-encoded to land on the same linear
   value (a test matrix covers tuple, hex and every preset). A component outside 0..1 is
   clamped (Bob keeps it), and named colours like `"ceramic"` are a bobeRS extension (Bob
   takes only `#rrggbb` or a tuple).
   Transmission is a smooth dielectric interface (Fresnel reflection or Snell refraction; its
-  roughness is not used), so glass caustics are noisy. The clearcoat is a real coat lobe (a
-  third GGX layer with its own Fresnel and the coat's selection probability, Bob's shape,
-  its roughness from `clearcoat_roughness=`), and the sheen is a Charlie fibre lobe tinted by
-  `sheen_color=` with `sheen_roughness=` as its width (Bob's sheen is the plain
-  `(1 - v.h)^5` add; these two fields are bobeRS's own). A colour map
+  roughness is not used), so glass caustics are noisy. With `depth=` the colour is what one
+  depth of the medium lets through: a path inside it is attenuated per segment by
+  Beer-Lambert (entering starts it, leaving clears it, one medium deep as in Bob), and a
+  shadow ray leaving it is attenuated over its distance to the exit surface.
+  The clearcoat is a real coat lobe (a third GGX layer with its own Fresnel and the coat's
+  selection probability, Bob's shape, its roughness from `clearcoat_roughness=`), the sheen
+  is a Charlie fibre lobe tinted by `sheen_color=` with `sheen_roughness=` as its width
+  (Bob's sheen is the plain `(1 - v.h)^5` add; these two fields are bobeRS's own), and the
+  base diffuse is bobeRS's own too (Bob scales it by `1 - F`). A colour map
   is a PNG (`mat(texture="file.png", tscale=metres_per_tile)`), sampled through the geometry's
   texture coordinates; the roughness and bump maps (`rough_tex=`, `bump_tex=`) are sampled the
   same way: the roughness map's luminance replaces the material roughness, and the bump map
@@ -1050,7 +1056,10 @@ The project itself is MIT licensed.
   behind it), and shadow rays carry `1 - alpha` through each surface crossed, so a blended
   part casts a soft, half-strength shadow instead of an opaque one. Opaque surfaces still
   block exactly, and transmissive ones now pass what their interface does not reflect
-  (tinted by the material colour on entry, Bob's `pass_through`).
+  (tinted by the material colour on entry - or, with a depth, absorbed by the medium on the
+  way out - Bob's `pass_through`). Along the main path glass is not tinted by the material
+  colour (Bob tints on entry); bobeRS keeps the path energy-conserving, which is what the
+  furnace test pins.
   The maps are renderer inputs: GLB still embeds only the colour map.
 - Procedural shaders (`part | shader("checker", color2=, scale=, bump=)` or `mat(shader=)`) are
   Bob's patterns, ported from his source: checker, noise, marble, wood, gradient, brick,
@@ -1063,9 +1072,12 @@ The project itself is MIT licensed.
   `apply_material`), so `mat(shader="alpine")` is `mat("alpine")` before explicit arguments.
   Bob's other material extras are implemented as his source shades them: use marks
   (`wear=`), dirt in crevices (`dirt=`), anisotropy with the brush frames
-  (`aniso=`, `brush=spun|sunburst`), uneven gloss (`rough_var=`) and random-walk subsurface
+  (`aniso=`, `brush=spun|sunburst`), uneven gloss (`rough_var=`), random-walk subsurface
   scattering (`subsurface=`, `sss_radius=`, `sss_color=`; porcelain and marble presets carry
-  it). Bob's metal `edge` grazing tint is still not carried.
+  it), the metal `edge` grazing tint (his complex-IOR conductor Fresnel from Gulbrandsen's
+  fit, blended in by the metalness) and the `depth=` medium. Still not copied: the emitter
+  presets (`neon`/`emit`/`lamp`) get gloss but not Bob's glow colour and strength 5, and
+  `plank=` (the wood shader's plank width) is only reachable as `snow=`.
 - The path tracer is a subset of Bob's renderer. It has HDRI environments
   (`world(hdri="sky.hdr")`, an equirectangular Radiance `.hdr` replacing the
   gradient sky and importance-sampled by luminance) and bloom/lens effects
@@ -1178,9 +1190,10 @@ The project itself is MIT licensed.
 
 ## Next steps
 
-1. **Materials**: Bob's metal `edge` tint (his complex-IOR grazing colour) and his `depth=`
-   absorption medium are the material fields still not carried; the coat, the sheen and the
-   wear/dirt/anisotropy/roughness-variation/subsurface extras are in.
+1. **Materials**: Bob's material fields are in - the metal `edge` tint, the `depth=`
+   absorption medium, the coat, the sheen and the
+   wear/dirt/anisotropy/roughness-variation/subsurface extras. The emitter presets' glow
+   and `plank=` are the small bits left.
 2. **Renderer depth**: Bob's light shapes (rectangle/square area, cone spot, sphere radius)
    are covered, and the world sun's disk is now both sampled and drawn in camera rays.
 3. **Animation, deeper**: the Studio bridge ships (`studio_bridge/`), but playback of

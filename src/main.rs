@@ -97,8 +97,8 @@ operations  move(x, y, z)                  translate
             group("a/b", [names], pivot=)  GLB node hierarchy over the named parts
             smooth(angle=35) / flat()      shading; with no mesh they set the default
             mat(name|color=, metallic=, roughness=, emissive=, emission=,
-                transmission=, ior=, clearcoat=, clearcoat_roughness=, sheen=,
-                sheen_roughness=, sheen_color=, texture=, rough_tex=, bump_tex=,
+                transmission=, ior=, depth=, clearcoat=, clearcoat_roughness=, sheen=,
+                sheen_roughness=, sheen_color=, edge=, texture=, rough_tex=, bump_tex=,
                 tscale=, bump=, shader=, color2=, scale=, lit=, snow=, round=,
                 alpha=, wear=, rough_var=, aniso=, brush=, dirt=,
                 subsurface=, sss_radius=, sss_color=)

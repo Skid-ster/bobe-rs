@@ -90,8 +90,8 @@ steps" sections are the full list; the biggest items are:
   lights, transparent RGBA output, material alpha, Bob's physical sky and HDRI environments,
   a QMC sampler, an OIDN denoiser, MIS for analytic lights, emissive triangles and the sky,
   a smooth dielectric interface for `transmission=`/`ior=` glass, depth of field, bloom and
-  lens effects, a real coat lobe, a sheen lobe and the wear/dirt/anisotropy/subsurface
-  material extras.
+  lens effects, a real coat lobe, a sheen lobe, the metal edge tint, the depth medium and the
+  wear/dirt/anisotropy/subsurface material extras.
   Animation is the R6/R15 slice: no IK or physics, because Bob has none either - his
   `@anim` is per-frame script re-evaluation (`t`, `frame`, `frames`, `fps`) and his sources
   have no rig, joint, IK solver or physics step, so there is nothing to port; markers, `CurveAnimation` curves and face
