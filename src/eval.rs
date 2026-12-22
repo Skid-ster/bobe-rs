@@ -83,6 +83,12 @@ pub struct Material {
     /// Grime 0..1 in crevices and corners, from a short occlusion ray
     /// (Bob's `dirt=`).
     pub dirt: f32,
+    /// Subsurface scattering: the weight 0..1 of the random walk that
+    /// replaces part of the diffuse lobe, the mean free path per channel in
+    /// metres, and the walk's colour (zero = the material colour).
+    pub subsurface: f32,
+    pub sss_radius: [f32; 3],
+    pub sss_color: [f32; 3],
 }
 
 impl Default for Material {
@@ -122,6 +128,9 @@ impl Default for Material {
             aniso: 0.0,
             brush: 0,
             dirt: 0.0,
+            subsurface: 0.0,
+            sss_radius: [0.003, 0.0015, 0.001],
+            sss_color: [0.0, 0.0, 0.0],
         }
     }
 }
@@ -2245,6 +2254,7 @@ impl Evaluator {
                         "wear", "rough_var", // stored: surface finish
                         "aniso", "brush", // stored: brushed-metal grooves
                         "dirt", // stored: grime in crevices
+                        "subsurface", "sss_radius", "sss_color", // stored: the random walk
                         "depth", "faces", // checked, not stored
                     ],
                 )?;
@@ -2429,6 +2439,41 @@ impl Evaluator {
                 }
                 if let Some(dirt) = self.num_optional(&map, "dirt")? {
                     mesh.material.dirt = dirt.clamp(0.0, 1.0) as f32;
+                }
+                if let Some(subsurface) = self.num_optional(&map, "subsurface")? {
+                    mesh.material.subsurface = subsurface.clamp(0.0, 1.0) as f32;
+                }
+                if let Some((expr, span)) = map.get("sss_radius") {
+                    // A length, not a colour: one number is grey, a tuple is per channel.
+                    mesh.material.sss_radius = match self.eval_expr(expr)? {
+                        Value::Num(r) => [(r as f32).max(0.0); 3],
+                        Value::Tuple(items) | Value::List(items) if items.len() == 3 => {
+                            let mut radius = [0.0f32; 3];
+                            for (slot, item) in radius.iter_mut().zip(&items) {
+                                let Value::Num(r) = item else {
+                                    return Err(EvalError::new(
+                                        "sss_radius components must be numbers".to_string(),
+                                        *span,
+                                    ));
+                                };
+                                *slot = (*r as f32).max(0.0);
+                            }
+                            radius
+                        }
+                        other => {
+                            return Err(EvalError::new(
+                                format!(
+                                    "sss_radius= must be a number or (r,g,b), found {}",
+                                    other.type_name()
+                                ),
+                                *span,
+                            ));
+                        }
+                    };
+                }
+                if let Some((expr, span)) = map.get("sss_color") {
+                    let value = self.eval_expr(expr)?;
+                    mesh.material.sss_color = parse_color(&value, *span)?;
                 }
                 if let Some((expr, _)) = map.get("brush") {
                     if let Value::Str(word) | Value::Sym(word) = self.eval_expr(expr)? {
@@ -4096,6 +4141,9 @@ fn material_preset(name: &str) -> Option<Material> {
     } else if has("ceramic") || has("porcelain") {
         material.roughness = 0.15;
         material.color = [0.92, 0.91, 0.88];
+        // Porcelain lets light a millimetre or two in (Bob's preset).
+        material.subsurface = 1.0;
+        material.sss_radius = [0.002, 0.0013, 0.0009];
     } else if has("wood") || has("oak") || has("walnut") {
         material.roughness = 0.55;
         material.color =
@@ -4108,6 +4156,10 @@ fn material_preset(name: &str) -> Option<Material> {
         material.color = [0.93, 0.92, 0.9];
         material.shader = "marble".to_string();
         material.color2 = crate::render::sampling::linear_to_srgb(Vec3::new(0.35, 0.36, 0.4));
+        // Light goes a millimetre or so in: cast shadows stay crisp, their
+        // edges soften (Bob's preset).
+        material.subsurface = 0.6;
+        material.sss_radius = [0.0015, 0.0013, 0.0011];
     } else if has("concrete") || has("stone") {
         material.roughness = 0.85;
         material.color = [0.55, 0.54, 0.52];
@@ -5518,6 +5570,29 @@ mod tests {
         // Bob's brushed-steel preset is anisotropic.
         let out = eval_src("box(1, 1, 1) | mat(\"brushed steel\")").unwrap();
         assert!(out.parts[0].material.aniso > 0.0);
+    }
+
+    #[test]
+    fn mat_carries_the_subsurface_fields() {
+        let out = eval_src(
+            "box(1, 1, 1) | mat(subsurface=0.5, sss_radius=0.01, sss_color=(1, 0.5, 0))",
+        )
+        .unwrap();
+        let material = &out.parts[0].material;
+        assert!((material.subsurface - 0.5).abs() < 1e-6);
+        assert_eq!(material.sss_radius, [0.01, 0.01, 0.01]);
+        assert_eq!(material.sss_color, [1.0, 0.5, 0.0]);
+        let out = eval_src("box(1, 1, 1) | mat(sss_radius=(0.002, 0.001, 0.0005))").unwrap();
+        assert_eq!(out.parts[0].material.sss_radius, [0.002, 0.001, 0.0005]);
+        // The porcelain and marble presets scatter light, as Bob's do.
+        let out = eval_src("box(1, 1, 1) | mat(\"ceramic\")").unwrap();
+        assert_eq!(out.parts[0].material.subsurface, 1.0);
+        let out = eval_src("box(1, 1, 1) | mat(\"marble\")").unwrap();
+        assert!(out.parts[0].material.subsurface > 0.0);
+        assert!(out.parts[0].material.subsurface < 1.0);
+        // Default: none.
+        let out = eval_src("box(1, 1, 1)").unwrap();
+        assert_eq!(out.parts[0].material.subsurface, 0.0);
     }
 
     #[test]

@@ -925,6 +925,9 @@ fn surface(material: &Material) -> render::Surface {
         aniso: material.aniso,
         brush: material.brush,
         dirt: material.dirt,
+        subsurface: material.subsurface,
+        sss_radius: material.sss_radius,
+        sss_color: material.sss_color,
     }
 }
 

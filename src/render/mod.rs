@@ -69,6 +69,12 @@ pub struct Surface {
     pub brush: u8,
     /// Grime 0..1 in crevices (Bob's `dirt=`).
     pub dirt: f32,
+    /// Subsurface scattering: weight 0..1, mean free path per channel (m)
+    /// and colour (sRGB; zero = the material colour), Bob's `subsurface=`,
+    /// `sss_radius=` and `sss_color=`.
+    pub subsurface: f32,
+    pub sss_radius: [f32; 3],
+    pub sss_color: [f32; 3],
 }
 
 impl Default for Surface {
@@ -96,6 +102,9 @@ impl Default for Surface {
             aniso: 0.0,
             brush: 0,
             dirt: 0.0,
+            subsurface: 0.0,
+            sss_radius: [0.003, 0.0015, 0.001],
+            sss_color: [0.0, 0.0, 0.0],
         }
     }
 }
@@ -591,6 +600,14 @@ struct Material {
     bt: Vec3,
     /// Grime in crevices 0..1 (Bob's `dirt=`).
     dirt: f32,
+    /// Subsurface: weight 0..1, mean free path per channel, walk colour
+    /// (linear; zero = the albedo).
+    sss: f32,
+    sss_radius: Vec3,
+    sss_color: Vec3,
+    /// Plain Lambert only: the surface a subsurface walk leaves through
+    /// (Bob's `lam`), which has no specular lobe.
+    lambert: bool,
 }
 
 impl Material {
@@ -650,6 +667,10 @@ impl Material {
             brush: surface.brush,
             bt: Vec3::ZERO,
             dirt: surface.dirt.clamp(0.0, 1.0),
+            sss: surface.subsurface.clamp(0.0, 1.0),
+            sss_radius: Vec3::from(surface.sss_radius).max(Vec3::splat(1e-7)),
+            sss_color: sampling::srgb_to_linear(surface.sss_color),
+            lambert: false,
         }
     }
 
@@ -808,6 +829,9 @@ impl Material {
     /// dielectric mostly diffuse at normal incidence and up to half specular
     /// at grazing.
     fn spec_probability(&self, nv: f32) -> f32 {
+        if self.lambert {
+            return 0.0;
+        }
         let specular = sampling::schlick(self.f0, nv).max_element();
         let diffuse =
             if self.metallic < 1.0 { self.albedo.max_element() * (1.0 - self.metallic) } else { 0.0 };
@@ -845,6 +869,10 @@ impl Material {
     fn eval(&self, n: Vec3, v: Vec3, l: Vec3) -> Vec3 {
         let opaque = 1.0 - self.transmission;
         let mut brdf = Vec3::ZERO;
+        if self.lambert {
+            // The surface a subsurface walk leaves through: plain Lambert.
+            return self.albedo * (1.0 / PI);
+        }
         if self.metallic < 1.0 {
             brdf += self.albedo * self.diffuse;
             if self.sheen > 0.0 {
@@ -859,7 +887,6 @@ impl Material {
         if h != Vec3::ZERO {
             let nv = n.dot(v).max(1e-4);
             let nl = n.dot(l).max(1e-4);
-            let nh = n.dot(h).max(1e-4);
             let vh = v.dot(h).max(0.0);
             let fresnel = sampling::schlick(self.f0, vh);
             let (d, g1v) = self.spec_dg(n, h, v);
@@ -1627,6 +1654,77 @@ impl Prepared {
         clear + tint * (blend * (1.0 - fresnel))
     }
 
+    /// Bob's random-walk subsurface scattering into the material under `p`:
+    /// enters through the surface (geometric normal `ng`, shading normal `n`,
+    /// viewer `wo`), scatters isotropically inside with the albedo inversion of
+    /// Chiang et al. 2016 (the walk's total albedo matches the material's),
+    /// one channel's distance chosen per step and weighted over all three. The
+    /// mean free path is `sss_radius`. Returns the exit point, its outward
+    /// geometric and shading normals, and the path weight; `None` if the walk
+    /// never leaves (absorbed).
+    fn walk<S: SampleSource>(
+        &self,
+        material: &Material,
+        p: Vec3,
+        ng: Vec3,
+        n: Vec3,
+        wo: Vec3,
+        sampler: &mut S,
+    ) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
+        let albedo = if material.sss_color.max_element() > 0.0 {
+            material.sss_color
+        } else {
+            material.albedo
+        }
+        .clamp(Vec3::ZERO, Vec3::splat(0.999));
+        // Per channel: the extinction 1/radius and the scattering that makes
+        // the walk's albedo match (Chiang's fit).
+        let mut sigma_t = Vec3::ZERO;
+        let mut sigma_s = Vec3::ZERO;
+        for k in 0..3 {
+            let a = albedo[k];
+            let t = 1.0 / material.sss_radius[k].max(1e-7);
+            sigma_t[k] = t;
+            sigma_s[k] = t * (1.0 - (a * (-5.09406 + a * (2.61188 - a * 4.31805))).exp());
+        }
+        let ior = material.ior.max(1.0001);
+        // Diffuse light refracted in stays inside the critical cone, so it
+        // cannot skim along a curved surface and out again; the walk then
+        // returns about 1 - 0.2 (1 - albedo) of the albedo.
+        let mut weight = (Vec3::ONE
+            - Vec3::splat(sampling::fresnel_dielectric(n.dot(wo).max(0.0), ior)))
+            / (Vec3::splat(0.8) + Vec3::splat(0.2) * albedo.clamp(Vec3::ZERO, Vec3::ONE));
+        let (r1, r2) = sampler.pair();
+        let mut dir = sampling::cosine_hemisphere(-ng, r2 / (ior * ior), r1);
+        let mut origin = p - ng * (1e-5 * (1.0 + p.length()));
+        for _ in 0..256 {
+            let k = ((sampler.next() * 3.0) as usize).min(2);
+            let distance = -(1.0 - sampler.next()).ln() / sigma_t[k].max(1e-7);
+            let hit = self.bvh.intersect(origin, dir, distance);
+            let travelled = hit.as_ref().map_or(distance, |hit| hit.t);
+            let transmittance = (-sigma_t * travelled).exp();
+            let total = (transmittance.x + transmittance.y + transmittance.z).max(1e-30);
+            if let Some(hit) = hit {
+                let triangle = &self.bvh.triangles()[hit.triangle as usize];
+                let point = origin + dir * hit.t;
+                return Some((
+                    point,
+                    -hit.geometric_normal(triangle),
+                    -hit.normal(triangle, dir),
+                    weight * transmittance * (3.0 / total),
+                ));
+            }
+            let density = sigma_t * transmittance;
+            weight *= sigma_s * transmittance
+                * (3.0 / (density.x + density.y + density.z + 1e-300));
+            origin += dir * distance;
+            let z = 1.0 - 2.0 * sampler.next();
+            let (r, phi) = ((1.0 - z * z).max(0.0).sqrt(), TAU * sampler.next());
+            dir = Vec3::new(r * phi.cos(), r * phi.sin(), z);
+        }
+        None
+    }
+
     /// The shading normal of a hit, rounded near hard edges: within `radius`
     /// of an edge it turns toward the neighbouring face's normal, reaching the
     /// mean of the two on the edge itself (Bob's rounded edges).
@@ -1923,7 +2021,7 @@ impl Prepared {
             };
             let triangle = &self.bvh.triangles()[hit.triangle as usize];
             let base = &self.materials[triangle.material as usize];
-            let p = ray.at(hit.t);
+            let mut p = ray.at(hit.t);
             travel += hit.t;
             // Alpha cutout / blend (Bob's rule): with probability
             // `1 - alpha` the surface is passed straight through. That is not
@@ -1953,7 +2051,7 @@ impl Prepared {
                 hit.normal(triangle, ray.dir),
                 base.round,
             );
-            let ng = hit.geometric_normal(triangle);
+            let mut ng = hit.geometric_normal(triangle);
             if n.length_squared() < 0.5 {
                 break;
             }
@@ -1961,8 +2059,9 @@ impl Prepared {
             // roughness and normal they produce are the surface's.
             let footprint =
                 travel * self.camera.tan_half * 2.0 / self.height.max(1) as f32;
-            let (mut material, n) =
+            let (mut material, mut n) =
                 base.shade(&self.textures, uv, p, n, ray.dir, footprint);
+            let mut v = -ray.dir;
             let bias = self.bias(p);
             // Dirt settles where the surface is hemmed in (Bob's dirt=): one
             // short occlusion ray darkens and dulls crevices and corners.
@@ -1978,7 +2077,6 @@ impl Prepared {
                     material.sync();
                 }
             }
-            let material = &material;
             if first_hit {
                 // The denoiser's guides: the surface colour the camera sees
                 // (diffuse albedo, or F0 for metals) and the shading normal.
@@ -1991,7 +2089,6 @@ impl Prepared {
                 };
                 first_hit = false;
             }
-            let v = -ray.dir;
             if material.emission.max_element() > 0.0 {
                 // MIS against the emitter-sampling strategy at the previous
                 // vertex: a camera ray (depth 0) sees the emission as is.
@@ -2007,9 +2104,45 @@ impl Prepared {
                 }
                 radiance += clamp(throughput * material.emission * weight, depth);
             }
+            // Subsurface scattering (Bob's sss): a share of the diffuse
+            // energy enters the surface and random-walks to an exit point,
+            // where the path continues as a plain Lambert surface.
+            if material.sss > 0.0 && hit.front {
+                let share = (material.sss * (1.0 - material.metallic)).clamp(0.0, 1.0);
+                if sampler.next() < 0.5 * share {
+                    match self.walk(&material, p, ng, n, v, sampler) {
+                        Some((exit, exit_ng, exit_n, weight)) => {
+                            // Half the time it walks: weight two, so the
+                            // estimator is unbiased.
+                            throughput *= weight * 2.0;
+                            p = exit;
+                            ng = exit_ng;
+                            n = exit_n;
+                            v = exit_n;
+                            material.albedo = Vec3::ONE;
+                            material.metallic = 0.0;
+                            material.roughness = 1.0;
+                            material.transmission = 0.0;
+                            material.clearcoat = 0.0;
+                            material.sheen = 0.0;
+                            material.emission = Vec3::ZERO;
+                            material.lambert = true;
+                            material.sync();
+                        }
+                        None => break,
+                    }
+                } else {
+                    // What did not go in keeps only the gloss and the
+                    // non-subsurface share of the diffuse.
+                    material.albedo *= 1.0 - share;
+                    throughput *= 1.0 / (1.0 - 0.5 * share);
+                    material.sync();
+                }
+            }
+            let bias = self.bias(p);
             if material.transmission < 1.0 {
                 radiance +=
-                    clamp(throughput * self.direct(p, n, v, material, bias, sampler), depth);
+                    clamp(throughput * self.direct(p, n, v, &material, bias, sampler), depth);
             } else {
                 // Keep the dimension slots aligned: the light sample is drawn
                 // and unused (a pure glass surface has no NEE).
@@ -2026,7 +2159,11 @@ impl Prepared {
             let u_lobe = sampler.next();
             let (u1, u2) = sampler.pair();
             let transmission = material.transmission;
-            let (next, weight, pdf, delta) = if transmission > 0.0 && u_lobe < transmission {
+            let (next, weight, pdf, delta) = if material.lambert {
+                // The walk's exit: a plain cosine-sampled Lambert surface.
+                let next = sampling::cosine_hemisphere(n, u1, u2);
+                (next, Vec3::ONE, n.dot(next).max(1e-6) / PI, false)
+            } else if transmission > 0.0 && u_lobe < transmission {
                 // The dielectric interface: smooth, so its pdf is a delta.
                 let (next, weight) = material.sample_glass(ng, ray.dir, hit.front, u1);
                 (next, weight / transmission, 0.0, true)
@@ -2940,6 +3077,53 @@ mod tests {
             mean(&grimy),
             mean(&clean)
         );
+    }
+
+    #[test]
+    fn subsurface_carries_light_through_a_thin_part() {
+        // A sun behind a thin plate, the camera in front: without subsurface
+        // the front face is dark (the sun is behind it, its NEE is culled),
+        // with it the walk exits the back and gathers the sun there.
+        let mut scene = Scene::default();
+        scene.settings.width = 24;
+        scene.settings.height = 24;
+        scene.settings.spp = 8;
+        scene.settings.bounces = 3;
+        scene.settings.ground = false;
+        scene.world.strength = 0.0;
+        scene.world.set = true;
+        scene.world.sun_dir = -Vec3::Z; // the sun is behind the plate
+        scene.world.sun_strength = 3.0;
+        scene.world.sun_size = 0.0;
+        scene.camera = Camera {
+            eye: Vec3::new(0.0, 0.0, 3.0),
+            look: Vec3::ZERO,
+            fov: 40.0,
+            set: true,
+            ..Camera::default()
+        };
+        let plate = geom::box_mesh(2.0, 2.0, 0.02, Some(-0.01));
+        let render = |subsurface: f32| {
+            let surface = Surface {
+                color: [0.9, 0.9, 0.9],
+                roughness: 0.6,
+                subsurface,
+                sss_radius: [0.005; 3],
+                ..Surface::default()
+            };
+            render_scene(&scene, &[MeshSource { geometry: &plate, surface }])
+        };
+        let mean = |image: &Image| image.luma_stats().2;
+        let dark = render(0.0);
+        let glowing = render(1.0);
+        assert!(
+            mean(&glowing) > 3.0 * mean(&dark).max(1e-5),
+            "the walk lets light through: {} vs {}",
+            mean(&glowing),
+            mean(&dark)
+        );
+        // The walk is sampled from the same sequence: still deterministic.
+        assert_eq!(glowing.pixels, render(1.0).pixels);
     }
 
     #[test]
@@ -5547,6 +5731,9 @@ mod tests {
             aniso: material.aniso,
             brush: material.brush,
             dirt: material.dirt,
+            subsurface: material.subsurface,
+            sss_radius: material.sss_radius,
+            sss_color: material.sss_color,
         }
     }
 
