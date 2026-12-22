@@ -1410,7 +1410,11 @@ endsolid tri
         std::fs::write(&nan, "v 0 0 nan\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
         let error = load_mesh(nan.to_str().unwrap()).unwrap_err();
         assert!(error.contains("finite numbers"), "{error}");
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        // The scratch folder is shared with the other tests running in
+        // parallel, so only this test's files are removed.
+        for name in ["tri.obj", "mesh.ply", "bad.obj", "nan.obj"] {
+            std::fs::remove_file(scratch(name)).ok();
+        }
     }
 
     #[test]
