@@ -57,9 +57,10 @@ y4m), with the geometry checks Bob-style tools report.
   `sun`, `camera`, `world`/`sky`, `ground` and `render` (size, samples, bounces,
   clamp, exposure, seed, threads, tonemap). `group(...)` tags the parts
   it names and builds a real glTF node hierarchy in the GLB.
-- Export: OBJ with normals, binary glTF 2.0 (GLB) with metallic-roughness materials,
-  group nodes and shared instance meshes, Roblox `KeyframeSequence` JSON for a pose clip,
-  and PNG/GIF/y4m renders of the scene.
+- Export: OBJ with normals, binary glTF 2.0 (GLB) with metallic-roughness materials (alpha,
+  emission, transmission/ior, clearcoat and sheen as glTF extensions), embedded colour,
+  roughness and normal maps, group nodes and shared instance meshes, Roblox
+  `KeyframeSequence` JSON for a pose clip, and PNG/GIF/y4m renders of the scene.
 - Per-part checks printed on every build: welded vertex/triangle counts, watertightness,
   boundary and non-manifold edges, shell count, bounding box, volume and genus. Edges are
   paired by direction, so a closed but inconsistently wound mesh is not watertight.
@@ -379,14 +380,14 @@ child of its group node.
 ## Test output
 
 ```
-running 369 tests
+running 380 tests
 ...
-test result: ok. 360 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out
+test result: ok. 371 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out
 
 Running unittests src\main.rs
-running 12 tests
-............
-test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+running 13 tests
+.............
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
 Running tests\cli.rs
 running 13 tests
@@ -431,7 +432,8 @@ the depth guard, comprehension variables, def forms, error positions), every pri
 (vertex/triangle counts, closedness, volume, crease normals), transforms and appends,evaluation (variables, arithmetic and Bob's list/string operators, short-circuiting,
 ternaries, indexing, `def` defaults/recursion/shadowing, comprehensions, both recursion
 guards, materials, all error classes), both exporters (OBJ face offsets; GLB header/chunks,
-Y-up conversion, material dedupe, sRGB-to-linear), booleans: a `Geometry` <-> `MeshGL`
+Y-up conversion, material dedupe, sRGB-to-linear, the material extensions, and the packed
+roughness/normal maps), booleans: a `Geometry` <-> `MeshGL`
 round trip, hand-checked cut/union/intersect volumes, a drilled box and a mug with a unioned
 handle (both genus 1), a cut that splits into two shells, disjoint union/intersection, unit
 normals after a boolean, and a deterministic property test over random box pairs asserting
@@ -455,7 +457,13 @@ and `extrude2d` holes through the evaluator. Import has its own tests: an OBJ bo
 quads, negative indices and `v/vt/vn` tokens, our own OBJ export round-tripped, a concave
 ngon ear-clipped, ASCII and binary STL, the weld tolerance scaling with the model, and the
 errors (a missing file, an unknown extension, a face past the vertex list, a non-finite
-coordinate); the evaluator checks `load`/`import` with `yup=` and `z0=`. The strict outline
+coordinate). The GLB/3MF readers are pinned too: our own GLB export round-tripped exactly
+(positions, normals, faces and the material fields), group-node placement, a foreign GLB
+with TRS nodes, a strip and a material, the material extensions round-tripped, a 3MF build
+tree with components, units and basematerials, and the container errors (a truncated GLB,
+an external buffer, a non-zip 3MF, a missing model part) plus the STEP refusal; the
+evaluator checks `load`/`import` with `yup=`, `z0=` and a GLB (where `yup=` does not turn it
+twice). The strict outline
 check is tested on a bowtie outline (an error, or built with a warning under `--no-strict`),
 a crossing hole, a crossing revolve profile joined to the axis, and clean rings, with the
 CLI flag itself driven end to end. The geometry queries are checked too: `volume`/`bbox`,
@@ -1053,7 +1061,10 @@ The project itself is MIT licensed.
   part casts a soft, half-strength shadow instead of an opaque one. Opaque surfaces still
   block exactly, and transmissive ones now pass what their interface does not reflect
   (tinted by the material colour on entry, Bob's `pass_through`).
-  The maps are renderer inputs: GLB still embeds only the colour map.
+  GLB carries all three maps: the colour map as `baseColorTexture`, the roughness map
+  packed into a `metallicRoughnessTexture`'s G channel (the factor becomes 1, as the
+  renderer lets the map replace the roughness), and the bump map as a tangent-space
+  `normalTexture` whose scale is `bump=`.
 - Procedural shaders (`part | shader("checker", color2=, scale=, bump=)` or `mat(shader=)`) are
   Bob's patterns, ported from his source: checker, noise, marble, wood, gradient, brick,
   voronoi, wave, stripes, alpine, windows and ripple, in the part's object space, with his
@@ -1168,6 +1179,12 @@ The project itself is MIT licensed.
   box-projected per vertex (the dominant normal axis picks the plane), so a boolean that
   rebuilds a mesh loses the channel and it is regenerated. Group
   nodes and inst sharing are GLB-only (OBJ writes flat objects).
+  GLB import reads the binary container's embedded buffer, triangle primitives (lists,
+  strips, fans) and the material fields above; a `.gltf` with external buffers and sparse
+  accessors are refused with a message. 3MF import reads the core model: mesh objects,
+  components, build items with transforms, the unit (converted to metres) and
+  basematerials colours; the production/material extensions (per-triangle colours,
+  texture coordinates, beams) are not carried.
 - CLI parity is partial. A `--variant` with `--out` keeps bobeRS's numbered
   outputs instead of Bob's batch error. `inspect` and `load(...)` read OBJ, STL, GLB and
   3MF; STEP is refused with the reason (its trimmed B-rep surfaces need a CAD kernel, and

@@ -94,6 +94,8 @@ pub fn export_glb_scene_with_skin(
     let mut nodes: Vec<Json> = Vec::new();
     let mut materials: Vec<Json> = Vec::new();
     let mut material_slots: Vec<Material> = Vec::new();
+    // glTF extensions used by the materials, listed in `extensionsUsed`.
+    let mut extensions_used: Vec<&'static str> = Vec::new();
     // Embedded colour maps: one glTF image/texture per distinct PNG path.
     let mut images: Vec<Json> = Vec::new();
     let mut textures: Vec<Json> = Vec::new();
@@ -252,7 +254,7 @@ pub fn export_glb_scene_with_skin(
                         [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5]
                     };
                     let mut pbr = json!({
-                        "baseColorFactor": [base[0], base[1], base[2], 1.0],
+                        "baseColorFactor": [base[0], base[1], base[2], material.alpha],
                         "metallicFactor": material.metallic,
                         "roughnessFactor": material.roughness,
                     });
@@ -269,11 +271,136 @@ pub fn export_glb_scene_with_skin(
                             Err(error) => eprintln!("warning: {error}; the GLB keeps the flat colour"),
                         }
                     }
-                    materials.push(json!({
+                    // The roughness map rides in G of a metallicRoughness
+                    // texture; the factor becomes 1 so the map is the value.
+                    if let Some(path) = &material.rough_texture {
+                        let embedded = std::fs::read(path)
+                            .map_err(|e| format!("texture {path}: {e}"))
+                            .and_then(|bytes| roughness_map_png(&bytes));
+                        match embedded {
+                            Ok(png) => {
+                                let index = embed_image(
+                                    &format!("rough:{path}"),
+                                    &png,
+                                    &mut bin,
+                                    &mut buffer_views,
+                                    &mut images,
+                                    &mut textures,
+                                    &mut texture_slots,
+                                );
+                                pbr["metallicRoughnessTexture"] = json!({ "index": index });
+                                pbr["roughnessFactor"] = json!(1.0);
+                            }
+                            Err(error) => {
+                                eprintln!("warning: {error}; the GLB keeps the flat roughness")
+                            }
+                        }
+                    }
+                    // The bump map becomes a tangent-space normal map; its
+                    // strength is the normal texture's scale.
+                    let mut normal_texture: Option<usize> = None;
+                    if let (Some(path), true) = (&material.bump_texture, material.bump > 0.0) {
+                        let embedded = std::fs::read(path)
+                            .map_err(|e| format!("texture {path}: {e}"))
+                            .and_then(|bytes| normal_map_png(&bytes));
+                        match embedded {
+                            Ok(png) => {
+                                normal_texture = Some(embed_image(
+                                    &format!("bump:{path}"),
+                                    &png,
+                                    &mut bin,
+                                    &mut buffer_views,
+                                    &mut images,
+                                    &mut textures,
+                                    &mut texture_slots,
+                                ));
+                            }
+                            Err(error) => {
+                                eprintln!("warning: {error}; the GLB keeps no normal map")
+                            }
+                        }
+                    }
+                    let mut entry = json!({
                         "name": format!("material_{}", material_slots.len() - 1),
                         "pbrMetallicRoughness": pbr,
                         "doubleSided": true,
-                    }));
+                    });
+                    if let Some(index) = normal_texture {
+                        entry["normalTexture"] = json!({ "index": index, "scale": material.bump });
+                    }
+                    // Alpha: glTF ignores baseColorFactor's alpha under the
+                    // default OPAQUE, so a translucent part asks for BLEND.
+                    if material.alpha < 1.0 {
+                        entry["alphaMode"] = json!("BLEND");
+                    }
+                    // Emissive colour (linear, clamped as glTF wants) and the
+                    // strength extension when it is not 1 (Bob's shape).
+                    let emissive: Vec<f32> = material
+                        .emissive
+                        .iter()
+                        .map(|c| srgb_to_linear(*c) as f32)
+                        .collect();
+                    if emissive.iter().any(|c| *c > 0.0) {
+                        entry["emissiveFactor"] = json!([
+                            emissive[0].clamp(0.0, 1.0),
+                            emissive[1].clamp(0.0, 1.0),
+                            emissive[2].clamp(0.0, 1.0),
+                        ]);
+                    }
+                    let mut extensions = serde_json::Map::new();
+                    let use_extension = |used: &mut Vec<&'static str>, name: &'static str| {
+                        if !used.contains(&name) {
+                            used.push(name);
+                        }
+                    };
+                    if material.emission != 1.0 && emissive.iter().any(|c| *c > 0.0) {
+                        extensions.insert(
+                            "KHR_materials_emissive_strength".into(),
+                            json!({ "emissiveStrength": material.emission }),
+                        );
+                        use_extension(&mut extensions_used, "KHR_materials_emissive_strength");
+                    }
+                    if material.transmission > 0.0 {
+                        extensions.insert(
+                            "KHR_materials_transmission".into(),
+                            json!({ "transmissionFactor": material.transmission }),
+                        );
+                        extensions.insert(
+                            "KHR_materials_ior".into(),
+                            json!({ "ior": material.ior }),
+                        );
+                        use_extension(&mut extensions_used, "KHR_materials_transmission");
+                        use_extension(&mut extensions_used, "KHR_materials_ior");
+                    }
+                    if material.clearcoat > 0.0 {
+                        extensions.insert(
+                            "KHR_materials_clearcoat".into(),
+                            json!({
+                                "clearcoatFactor": material.clearcoat,
+                                "clearcoatRoughnessFactor": material.clearcoat_roughness,
+                            }),
+                        );
+                        use_extension(&mut extensions_used, "KHR_materials_clearcoat");
+                    }
+                    if material.sheen > 0.0 {
+                        let tint = [
+                            srgb_to_linear(material.sheen_color[0]) as f32 * material.sheen,
+                            srgb_to_linear(material.sheen_color[1]) as f32 * material.sheen,
+                            srgb_to_linear(material.sheen_color[2]) as f32 * material.sheen,
+                        ];
+                        extensions.insert(
+                            "KHR_materials_sheen".into(),
+                            json!({
+                                "sheenColorFactor": tint,
+                                "sheenRoughnessFactor": material.sheen_roughness,
+                            }),
+                        );
+                        use_extension(&mut extensions_used, "KHR_materials_sheen");
+                    }
+                    if !extensions.is_empty() {
+                        entry["extensions"] = Json::Object(extensions);
+                    }
+                    materials.push(entry);
                     material_slots.len() - 1
                 }
             };
@@ -390,6 +517,9 @@ pub fn export_glb_scene_with_skin(
     });
     if !skins.is_empty() {
         document["skins"] = json!(skins);
+    }
+    if !extensions_used.is_empty() {
+        document["extensionsUsed"] = json!(extensions_used);
     }
     if !images.is_empty() {
         document["images"] = json!(images);
@@ -646,8 +776,8 @@ fn push_vec2(
     accessor
 }
 
-/// Embed a PNG as a glTF image/texture (deduplicated by path) and return its
-/// texture index.
+/// Embed a PNG file as a glTF image/texture (deduplicated by path) and
+/// return its texture index.
 fn embed_texture(
     path: &str,
     bin: &mut Vec<u8>,
@@ -660,9 +790,26 @@ fn embed_texture(
         return Ok(*slot);
     }
     let bytes = std::fs::read(path).map_err(|e| format!("texture {path}: {e}"))?;
+    Ok(embed_image(path, &bytes, bin, buffer_views, images, textures, slots))
+}
+
+/// Embed PNG bytes as a glTF image/texture under `key` (deduplicated) and
+/// return the texture index.
+fn embed_image(
+    key: &str,
+    bytes: &[u8],
+    bin: &mut Vec<u8>,
+    buffer_views: &mut Vec<Json>,
+    images: &mut Vec<Json>,
+    textures: &mut Vec<Json>,
+    slots: &mut HashMap<String, usize>,
+) -> usize {
+    if let Some(slot) = slots.get(key) {
+        return *slot;
+    }
     pad_to_4(bin);
     let offset = bin.len();
-    bin.extend_from_slice(&bytes);
+    bin.extend_from_slice(bytes);
     pad_to_4(bin);
     let view = buffer_views.len();
     buffer_views.push(json!({
@@ -674,8 +821,93 @@ fn embed_texture(
     images.push(json!({ "bufferView": view, "mimeType": "image/png" }));
     let index = textures.len();
     textures.push(json!({ "source": image, "sampler": 0 }));
-    slots.insert(path.to_string(), index);
-    Ok(index)
+    slots.insert(key.to_string(), index);
+    index
+}
+
+/// A PNG's 8-bit pixels: (width, height, channels, data).
+fn decode_png(bytes: &[u8]) -> Result<(u32, u32, usize, Vec<u8>), String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().map_err(|e| format!("reading a PNG: {e}"))?;
+    let size = reader.output_buffer_size().ok_or("the PNG's output size overflows")?;
+    let mut buffer = vec![0; size];
+    let info = reader.next_frame(&mut buffer).map_err(|e| format!("reading a PNG: {e}"))?;
+    buffer.truncate(info.buffer_size());
+    let channels = match info.color_type {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Indexed => return Err("an indexed PNG stayed indexed".into()),
+    };
+    Ok((info.width, info.height, channels, buffer))
+}
+
+/// The luminance (0..1) of pixel `i` of an 8-bit image with `channels`.
+fn pixel_luma(channels: usize, data: &[u8], i: usize) -> f32 {
+    match channels {
+        1 => data[i] as f32 / 255.0,
+        2 => data[2 * i] as f32 / 255.0,
+        n => {
+            let o = i * n;
+            (0.2126 * data[o] as f32 + 0.7152 * data[o + 1] as f32 + 0.0722 * data[o + 2] as f32)
+                / 255.0
+        }
+    }
+}
+
+/// Encode 8-bit RGB or grayscale pixels as a PNG.
+fn encode_png(width: u32, height: u32, channels: usize, pixels: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(std::io::Cursor::new(&mut out), width, height);
+        encoder.set_color(if channels == 1 { png::ColorType::Grayscale } else { png::ColorType::Rgb });
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|e| format!("writing a PNG: {e}"))?;
+        writer.write_image_data(pixels).map_err(|e| format!("writing a PNG: {e}"))?;
+        writer.finish().map_err(|e| format!("writing a PNG: {e}"))?;
+    }
+    Ok(out)
+}
+
+/// A roughness map as glTF's metallicRoughness texture: G is the map's
+/// luminance (the value the renderer uses in place of the roughness), R is
+/// unused (255) and B is 255 so the metallic factor still applies.
+fn roughness_map_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let (width, height, channels, data) = decode_png(bytes)?;
+    let mut out = Vec::with_capacity((width * height * 3) as usize);
+    for i in 0..(width * height) as usize {
+        let luma = (pixel_luma(channels, &data, i).clamp(0.0, 1.0) * 255.0).round() as u8;
+        out.extend_from_slice(&[255, luma, 255]);
+    }
+    encode_png(width, height, 3, &out)
+}
+
+/// A height (bump) map as a tangent-space normal map: the central differences
+/// of the height field tilt the normal, with +Y up as glTF wants it. The
+/// strength stays on the material's `normalTexture.scale`.
+fn normal_map_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let (width, height, channels, data) = decode_png(bytes)?;
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 {
+        return Err("an empty bump map".into());
+    }
+    let at = |x: usize, y: usize| pixel_luma(channels, &data, y.min(h - 1) * w + x.min(w - 1));
+    let mut out = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            let dx = at(x + 1, y) - at(x.saturating_sub(1), y);
+            let dy = at(x, y + 1) - at(x, y.saturating_sub(1));
+            let n = Vec3::new(-dx, -dy, 1.0).normalize();
+            out.extend_from_slice(&[
+                ((n.x * 0.5 + 0.5) * 255.0).round() as u8,
+                ((n.y * 0.5 + 0.5) * 255.0).round() as u8,
+                ((n.z * 0.5 + 0.5) * 255.0).round() as u8,
+            ]);
+        }
+    }
+    encode_png(width, height, 3, &out)
 }
 /// `JOINTS_0` (u16 vec4) and `WEIGHTS_0` (f32 vec4) from per-vertex
 /// joint/weight pairs. Returns the two accessors.
@@ -929,6 +1161,67 @@ mod tests {
     }
 
     #[test]
+    fn roughness_and_bump_maps_embed_as_gltf_textures() {
+        // A 2x2 grayscale map on disk, used as both the roughness and the
+        // bump (height) map.
+        let path = std::env::temp_dir().join(format!("bobe-glb-maps-{}.png", std::process::id()));
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 2, 2);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[0, 64, 128, 255]).unwrap();
+            writer.finish().unwrap();
+        }
+        let material = Material {
+            rough_texture: Some(path.to_string_lossy().into_owned()),
+            bump_texture: Some(path.to_string_lossy().into_owned()),
+            bump: 0.5,
+            ..Material::default()
+        };
+        let (doc, bin) = read_glb_bin(&export_glb(&[box_part("mapped", material, None)]));
+        std::fs::remove_file(&path).ok();
+
+        /// Decode an embedded image from the GLB.
+        fn image(doc: &Json, bin: &[u8], index: usize) -> (u32, u32, png::ColorType, Vec<u8>) {
+            let view = doc["images"][index]["bufferView"].as_u64().unwrap() as usize;
+            let offset = doc["bufferViews"][view]["byteOffset"].as_u64().unwrap() as usize;
+            let length = doc["bufferViews"][view]["byteLength"].as_u64().unwrap() as usize;
+            let mut decoder =
+                png::Decoder::new(std::io::Cursor::new(&bin[offset..offset + length]));
+            decoder.set_transformations(png::Transformations::normalize_to_color8());
+            let mut reader = decoder.read_info().unwrap();
+            let mut buffer = vec![0; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut buffer).unwrap();
+            buffer.truncate(info.buffer_size());
+            (info.width, info.height, info.color_type, buffer)
+        }
+
+        // The roughness map: G is the height map's luminance, B stays 255
+        // so the metallic factor applies, and the factor is 1.
+        let pbr = &doc["materials"][0]["pbrMetallicRoughness"];
+        assert_eq!(pbr["roughnessFactor"].as_f64(), Some(1.0));
+        let roughness = pbr["metallicRoughnessTexture"]["index"].as_u64().unwrap() as usize;
+        assert_eq!(doc["textures"][roughness]["source"].as_u64(), Some(0));
+        let (w, h, kind, px) = image(&doc, &bin, 0);
+        assert_eq!((w, h, kind), (2, 2, png::ColorType::Rgb));
+        assert_eq!(&px[0..3], &[255, 0, 255]);
+        assert_eq!(&px[3..6], &[255, 64, 255]);
+        assert_eq!(&px[6..9], &[255, 128, 255]);
+        assert_eq!(&px[9..12], &[255, 255, 255]);
+
+        // The bump map: a normal map, scaled by the bump strength.
+        assert_eq!(doc["materials"][0]["normalTexture"]["scale"].as_f64(), Some(0.5));
+        let normal = doc["materials"][0]["normalTexture"]["index"].as_u64().unwrap() as usize;
+        assert_eq!(doc["textures"][normal]["source"].as_u64(), Some(1));
+        let (w, h, kind, px) = image(&doc, &bin, 1);
+        assert_eq!((w, h, kind), (2, 2, png::ColorType::Rgb));
+        // Every normal points out of the surface (+z in tangent space).
+        assert!(px.chunks(3).all(|n| n[2] > 127));
+    }
+
+    #[test]
     fn converts_srgb_colours_to_linear() {
         let doc = read_glb(&export_glb(&[box_part(
             "box",
@@ -1121,6 +1414,61 @@ mod tests {
             }
             assert_eq!(blended, 12, "the seam ring: the top face and the top edges of the sides");
         }
+    }
+
+    #[test]
+    fn materials_carry_alpha_emission_and_the_surface_extensions() {
+        let material = Material {
+            color: [1.0, 0.0, 0.0],
+            alpha: 0.5,
+            metallic: 0.2,
+            roughness: 0.4,
+            emissive: [1.0, 0.5, 0.0],
+            emission: 3.0,
+            transmission: 0.8,
+            ior: 1.4,
+            clearcoat: 0.6,
+            clearcoat_roughness: 0.1,
+            sheen: 0.3,
+            sheen_roughness: 0.2,
+            sheen_color: [0.0, 1.0, 0.0],
+            ..Material::default()
+        };
+        let doc = read_glb(&export_glb(&[box_part("glass", material, None)]));
+        let m = &doc["materials"][0];
+        // The JSON carries f32 values widened to f64.
+        let close = |value: &Json, want: f64| {
+            let got = value.as_f64().unwrap();
+            assert!((got - want).abs() < 1e-6, "{got} != {want}");
+        };
+        close(&m["pbrMetallicRoughness"]["baseColorFactor"][3], 0.5);
+        assert_eq!(m["alphaMode"].as_str(), Some("BLEND"));
+        close(&m["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"], 3.0);
+        close(&m["extensions"]["KHR_materials_transmission"]["transmissionFactor"], 0.8);
+        close(&m["extensions"]["KHR_materials_ior"]["ior"], 1.4);
+        close(&m["extensions"]["KHR_materials_clearcoat"]["clearcoatFactor"], 0.6);
+        close(&m["extensions"]["KHR_materials_clearcoat"]["clearcoatRoughnessFactor"], 0.1);
+        close(&m["extensions"]["KHR_materials_sheen"]["sheenRoughnessFactor"], 0.2);
+        let used: Vec<&str> = doc["extensionsUsed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for name in [
+            "KHR_materials_emissive_strength",
+            "KHR_materials_transmission",
+            "KHR_materials_ior",
+            "KHR_materials_clearcoat",
+            "KHR_materials_sheen",
+        ] {
+            assert!(used.contains(&name), "{name} not in {used:?}");
+        }
+        // An opaque plain material stays OPAQUE, with no extensions.
+        let doc = read_glb(&export_glb(&[box_part("plain", Material::default(), None)]));
+        assert!(doc["materials"][0].get("alphaMode").is_none());
+        assert!(doc["materials"][0].get("extensions").is_none());
+        assert!(doc.get("extensionsUsed").is_none());
     }
 
     #[test]

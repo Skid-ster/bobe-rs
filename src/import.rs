@@ -1518,6 +1518,40 @@ endsolid tri
     }
 
     #[test]
+    fn glb_material_extensions_round_trip() {
+        let material = Material {
+            alpha: 0.5,
+            emissive: [1.0, 0.5, 0.0],
+            emission: 3.0,
+            transmission: 0.8,
+            ior: 1.4,
+            clearcoat: 0.6,
+            clearcoat_roughness: 0.1,
+            ..Material::default()
+        };
+        let part = Part {
+            name: Some("glass".into()),
+            geometry: geom::box_mesh(1.0, 1.0, 1.0, None),
+            material,
+            group: None,
+            shared: None,
+        };
+        let bytes = glb_export::export_glb(&[part]);
+        let path = write_scratch("material.glb", &bytes);
+        let parts = load_parts(path.to_str().unwrap()).unwrap();
+        let m = &parts[0].material;
+        assert!((m.alpha - 0.5).abs() < 1e-6, "{}", m.alpha);
+        assert!((m.emission - 3.0).abs() < 1e-6, "{}", m.emission);
+        assert!((m.transmission - 0.8).abs() < 1e-6);
+        assert!((m.ior - 1.4).abs() < 1e-6);
+        assert!((m.clearcoat - 0.6).abs() < 1e-6);
+        assert!((m.clearcoat_roughness - 0.1).abs() < 1e-6);
+        assert!((m.emissive[0] - 1.0).abs() < 1e-5, "{:?}", m.emissive);
+        assert!((m.emissive[1] - 0.5).abs() < 1e-5, "{:?}", m.emissive);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
     fn glb_group_nodes_place_their_parts() {
         let mut arm = Part {
             name: Some("arm".into()),
