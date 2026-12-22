@@ -710,7 +710,7 @@ Reproduce the Blender side with:
 | Tool | What it does |
 |---|---|
 | `rig_info` | a rig's joints (motors, parents, C0/C1 frames) and body parts, in Roblox studs |
-| `pose_clip` | builds a clip from pose keys, markers, `CurveAnimation` curves and face tracks; returns `KeyframeSequence` JSON, or writes it to `path` |
+| `pose_clip` | builds a clip from pose keys, markers, `CurveAnimation` curves and face tracks; returns `KeyframeSequence` JSON, or writes it to `path`; also publishes it to the Studio bridge |
 | `write_rig_glb` | exports the rig as a skinned GLB with smooth weights |
 
 `cargo run --bin bobers-mcp` serves it on stdin/stdout. In OpenCode:
@@ -733,7 +733,16 @@ or, in `opencode.jsonc`:
 
 `tests/mcp.rs` spawns the binary and speaks the protocol over stdio: the 2026-07-28 `server/discover` probe followed by requests without `initialize`, and the legacy `initialize` handshake followed by `tools/list` and a `tools/call` of all three tools.
 
-The server does not talk to Roblox Studio itself. Driving Studio needs a Studio-side bridge - a plugin inside Studio that receives the clip - and this crate does not ship one. The `KeyframeSequence` JSON `pose_clip` writes is exactly what such a bridge (the Studio R6 bridge) reads.
+The server also drives Roblox Studio through the Studio bridge in `studio_bridge/`.
+`bobers-mcp` serves a small HTTP mailbox on `127.0.0.1:7878` (`BOBERS_BRIDGE_PORT`
+overrides it), and the `BobersBridge` Studio plugin polls it: every clip `pose_clip`
+builds is published there, and the plugin turns it into a `KeyframeSequence`, registers it,
+and plays the `Animation` on an R6/R15 rig (status under `ServerStorage.BobersBridge`,
+reports back over `POST /ack`). Install the plugin from `%LOCALAPPDATA%\Roblox\Plugins`,
+allow HTTP requests in the place, and run the server - `studio_bridge/README.md` has the
+steps, the design trade-offs and the limits (curves and face tracks stay JSON-only;
+Studio's Animator only evaluates the track in Run/Play mode). `studio_bridge/send_clip.ps1`
+is a demo sender with no MCP client, and `studio_bridge/demo_rig.luau` builds the R6 test rig.
 
 ## Path tracer proof
 
@@ -1098,8 +1107,10 @@ The project itself is MIT licensed.
   0.5 m/stud, the scale the Studio R6 export uses. Easing is stored per pose (Roblox's
   `Pose.EasingStyle`/`EasingDirection`) and sampled by bobeRS; the Blender bridge bakes linear
   interpolation and ignores it. The `bobers-mcp` binary serves the rig and clip tools over
-  MCP, but driving Studio directly still needs a Studio-side bridge (a plugin receiving the
-  clip), which this crate does not ship.
+  MCP and drives Studio through the `studio_bridge/` plugin (see its README); the plugin
+  carries pose keyframes only - curves, face tracks and markers have no
+  `KeyframeSequence` equivalent - and Studio's Animator evaluates the track only in
+  Run/Play mode, not in edit mode.
 - Shell is Bob's offset approach (least-squares vertex offset + boolean), so a solid with a face
   narrower than the wall is refused rather than folded. `solidify` hollows a closed solid
   (Bob's closed shell) but thickens an open sheet, which Bob's own solidify (a shell) cannot do.
@@ -1149,9 +1160,10 @@ The project itself is MIT licensed.
 2. **Renderer depth**: the sun disk is sampled as a light but not drawn in camera rays (Bob shows
    the world sun's disk); Bob's other light shapes (rectangle/square area, cone spot, sphere
    radius) are all covered.
-3. **Animation, deeper**: the Studio-side bridge (a Studio plugin) that lets `bobers-mcp`
-   drive Studio directly - the server itself ships now. IK and physics have no Bob
-   counterpart to port (his animation is the `@anim` frame sweep), so they are not planned
-   as parity work.
+3. **Animation, deeper**: the Studio bridge ships (`studio_bridge/`), but playback of
+   curves/face tracks in Studio and an in-edit-mode preview are still open - Studio has no
+   `KeyframeSequence` representation for them, and its Animator only runs in Run/Play mode.
+   IK and physics have no Bob counterpart to port (his animation is the `@anim` frame
+   sweep), so they are not planned as parity work.
 4. **CLI parity, remaining**: `inspect` for the formats
    Bob reads beyond OBJ/STL (GLB/3MF/STEP), and strict outline validation.

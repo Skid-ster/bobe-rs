@@ -39,7 +39,9 @@ bobeRS was built in milestones, each one checked against Bob's behaviour and sou
    schema, live `t`/`frame`/`frames`/`fps` during a frame sweep, numbered PNG frames plus
    GIF and y4m output, and a joint-hierarchy GLB export for Blender with smooth skin
    weights across joints. A stdio MCP server (`bobers-mcp`, over `rmcp`) exposes the rig
-   and clip tools to agents.
+   and clip tools to agents, and a local HTTP mailbox plus a Studio plugin
+   (`studio_bridge/`) carry each `pose_clip` clip into Studio: the plugin rebuilds the
+   `KeyframeSequence`, registers the `Animation` and plays it on an R6/R15 rig.
 
 The code was written by an AI agent in OpenCode sessions. Tests were the gate: the suite
 grew with each milestone, and the corpus and Blender proofs were checked separately.
@@ -62,8 +64,8 @@ cmake involved. The project itself is MIT licensed.
 
 ## How it is checked
 
-- Unit and property tests plus end-to-end tests: 378 total (332 lib, 12 main, 13 cli,
-  2 corpus, 17 e2e, 2 mcp), 369 passing (9 lib tests are ignored), run by `cargo test`.
+- Unit and property tests plus end-to-end tests: 399 total (353 lib, 12 main, 13 cli,
+  2 corpus, 17 e2e, 2 mcp), 390 passing (9 lib tests are ignored), run by `cargo test`.
 - Corpus tests over real Bob scripts: eight upstream `.pipe` files checked in under
   `tests/corpus/` with their upstream paths, URLs and sha256 sums in `MANIFEST.md`. Two of
   them are recorded expected failures (a parser depth guard and an eval depth guard), so a
@@ -98,9 +100,12 @@ steps" sections are the full list; the biggest items are:
   the r6_rig Blender proof by posing the neck: the seam stays closed where a rigid head
   would separate by 0.42 m); R15 uses Studio's real proportions; and
   the Blender bridge ignores bobeRS easing when it bakes frames. `bobers-mcp` serves the rig
-  and clip tools over MCP (rmcp), but there is no Studio-side bridge - a plugin inside Studio
-  to receive the clip - so driving Studio directly is still not possible from this crate
-  alone; the KeyframeSequence JSON it writes is what such a bridge reads.
+  and clip tools over MCP (rmcp) and drives Studio through the `studio_bridge/` plugin
+  (verified live on this machine: the plugin fetched a clip, registered its Animation and
+  the track posed the R6 rig in Run mode). The bridge carries pose keyframes only: curves,
+  face tracks and markers have no `KeyframeSequence` equivalent, easing maps only where
+  `Enum.PoseEasingStyle` has the same name, and Studio's Animator does not evaluate tracks
+  in edit mode, so playback is visible in Run/Play.
 - Bevel handles non-convex solids through Bob's boolean-cutter path (see the README); an
   open mesh is still refused, and a bad batch of cutters is skipped rather than forced.
 - One material per part: booleans and `add` keep the left side's material, and `mat` presets
