@@ -2266,6 +2266,25 @@ impl Evaluator {
                         other => mesh.material.color = parse_color(other, *span)?,
                     }
                 }
+                // Bob's shader preset (lang.rt `apply_material`): a shader= naming
+                // the alpine or windows pattern applies that shader's named preset
+                // first, so its colours, scale, bump and glow are set. Explicit
+                // arguments below still override it. A non-string is ignored, as
+                // Bob ignores it.
+                let shader_name = match map.get("shader") {
+                    Some((expr, _)) => match self.eval_expr(expr)? {
+                        Value::Str(name) | Value::Sym(name) => Some(name),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                if let Some(name) = &shader_name {
+                    if matches!(name.as_str(), "alpine" | "windows") {
+                        if let Some(preset) = material_preset(name) {
+                            mesh.material = preset;
+                        }
+                    }
+                }
                 if let Some((expr, span)) = map.get("color") {
                     let value = self.eval_expr(expr)?;
                     mesh.material.color = parse_color(&value, *span)?;
@@ -2358,11 +2377,8 @@ impl Evaluator {
                 if let Some(tscale) = self.num_optional(&map, "tscale")? {
                     mesh.material.tscale = tscale.max(1e-3) as f32;
                 }
-                if let Some((expr, _)) = map.get("shader") {
-                    match self.eval_expr(expr)? {
-                        Value::Str(name) | Value::Sym(name) => mesh.material.shader = name,
-                        _ => {}
-                    }
+                if let Some(name) = shader_name {
+                    mesh.material.shader = name;
                 }
                 if let Some((expr, span)) = map.get("color2") {
                     let value = self.eval_expr(expr)?;
@@ -5394,6 +5410,33 @@ mod tests {
         let out =
             eval_src("box(1, 1, 1) | mat(texture=\"a.png\", color=(0, 0, 1))").unwrap();
         assert_eq!(out.parts[0].material.color, [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn mat_shader_alpine_or_windows_loads_its_preset() {
+        // Bob (lang.rt `apply_material`): a shader= naming the alpine or windows
+        // pattern applies that preset first, so its colours, scale, bump and
+        // glow are set, and explicit arguments still override them.
+        let preset = |name: &str| {
+            eval_src(&format!("box(1, 1, 1) | mat(\"{name}\")")).unwrap().parts[0].material.clone()
+        };
+        for name in ["alpine", "windows"] {
+            let out = eval_src(&format!("box(1, 1, 1) | mat(shader=\"{name}\")")).unwrap();
+            let mut expected = preset(name);
+            expected.name = "default".to_string();
+            assert_eq!(out.parts[0].material, expected, "mat(shader=\"{name}\")");
+        }
+        // An explicit colour wins over the preset's (Bob applies the preset
+        // before color=).
+        let out =
+            eval_src("box(1, 1, 1) | mat(shader=\"alpine\", color=(1, 0, 0))").unwrap();
+        assert_eq!(out.parts[0].material.color, [1.0, 0.0, 0.0]);
+        // Any other shader name leaves the material settings alone.
+        let out = eval_src("box(1, 1, 1) | mat(shader=\"checker\")").unwrap();
+        let material = &out.parts[0].material;
+        assert_eq!(material.shader, "checker");
+        assert_eq!(material.roughness, 0.5);
+        assert_eq!(material.emission, 0.0);
     }
 
     #[test]
