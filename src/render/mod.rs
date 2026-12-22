@@ -1008,6 +1008,9 @@ struct PreparedLight {
     /// disk's emitted radiance (zero for a delta).
     cos_max: f32,
     le: Vec3,
+    /// Visible to camera rays: the world sun's disk is drawn (Bob's `camera`
+    /// flag), while a `light("sun")` is only sampled as a light.
+    camera_visible: bool,
 }
 
 fn prepare_light(light: &Light) -> PreparedLight {
@@ -1063,6 +1066,7 @@ fn prepare_light(light: &Light) -> PreparedLight {
         weight: light.power.max(0.0) * color.max_element().max(1e-6),
         cos_max,
         le,
+        camera_visible: false,
     }
 }
 
@@ -1737,6 +1741,21 @@ impl Prepared {
                 }
             }
             let Some(hit) = geometry else {
+                // The world sun's disk, drawn to the camera (Bob's `camera`
+                // flag): only at the first vertex, where no BSDF strategy
+                // could have sampled it, so its weight is one. It sits at
+                // infinity, on top of the sky.
+                if depth == 0 {
+                    for light in &self.lights {
+                        if light.camera_visible
+                            && matches!(light.kind, PreparedLightKind::Sun)
+                            && light.cos_max < 1.0
+                            && ray.dir.dot(light.dir) > light.cos_max
+                        {
+                            radiance += throughput * light.le;
+                        }
+                    }
+                }
                 // MIS against sky NEE (the same table density), except the
                 // camera ray, which is not part of any MIS pair.
                 let mut weight = 1.0;
@@ -2379,7 +2398,15 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
             // scatters in, and it sets below the horizon.
             sun.color *= sky_transmittance(sky.physical, sky.sun_dir.z, 1.0)
                 * smooth_range(-0.03, 0.01, sky.sun_dir.z);
+            // The drawn disk is the same radiance the light samples: keep it
+            // in step with the tint.
+            let omega = TAU * (1.0 - sun.cos_max);
+            if omega > 1e-9 {
+                sun.le = sun.color * (sun.power / omega);
+            }
         }
+        // Only the world sun is drawn in camera rays, as in Bob.
+        sun.camera_visible = true;
         lights.push(sun);
     }
     // Bob's studio rig: on request, or when nothing lights the scene and the
@@ -2939,6 +2966,64 @@ mod tests {
         assert!(inside.is_some(), "the disk is hit down its axis");
         let outside = prepared.intersect_lights(Vec3::ZERO, Vec3::X, 1e-4);
         assert!(outside.is_none(), "outside the cone there is nothing");
+    }
+
+    #[test]
+    fn a_camera_ray_draws_the_world_suns_disk() {
+        // Bob (render.rt): the world sun is a light with `camera` set, so a
+        // camera ray that misses geometry and points into its cone adds the
+        // disk's radiance on top of the sky. An explicit sun light is not
+        // camera-visible.
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.settings.width = 32;
+        scene.settings.height = 32;
+        scene.settings.spp = 2;
+        scene.world.strength = 0.0; // black sky: the disk is the only light
+        scene.world.sun_dir = Vec3::Z;
+        scene.world.sun_strength = 5.0;
+        scene.world.sun_size = 10.0;
+        scene.camera = Camera { eye: Vec3::ZERO, look: Vec3::Z, fov: 60.0, set: true, ..Camera::default() };
+        let prepared = prepare_scene(&scene, &[]);
+        let sun = prepared
+            .lights
+            .iter()
+            .find(|light| matches!(light.kind, PreparedLightKind::Sun))
+            .expect("the world sun is a light");
+        assert!(sun.camera_visible);
+        assert!(sun.le.max_element() > 1.0, "the disk has real radiance: {:?}", sun.le);
+        let image = prepared.render();
+        let at = |x: usize, y: usize| image.pixels[y * 32 + x];
+        let centre = at(16, 16);
+        assert!(
+            (centre - sun.le).abs().max_element() < sun.le.max_element() * 1e-3,
+            "the centre sees the disk: {centre:?} vs {:?}",
+            sun.le
+        );
+        let corner = at(0, 0);
+        assert!(corner.max_element() < 1e-4, "outside the cone the sky is black: {corner:?}");
+
+        // A `light("sun")` is not the world sun: the camera does not see it.
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.settings.width = 8;
+        scene.settings.height = 8;
+        scene.settings.spp = 4;
+        scene.world.strength = 0.0;
+        scene.camera = Camera { eye: Vec3::ZERO, look: Vec3::Z, fov: 60.0, set: true, ..Camera::default() };
+        scene.lights.push(Light {
+            kind: LightKind::Sun,
+            dir: Vec3::Z,
+            power: 50.0,
+            radius: 40.0,
+            ..Light::default()
+        });
+        let prepared = prepare_scene(&scene, &[]);
+        let image = prepared.render();
+        assert!(
+            image.pixels.iter().all(|p| p.max_element() < 1e-4),
+            "an explicit sun is not drawn in camera rays"
+        );
     }
 
     #[test]
