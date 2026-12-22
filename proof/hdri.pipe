@@ -1,0 +1,15 @@
+# HDRI proof: the sky is only the equirectangular environment map written by
+# proof/make_hdri.py. A matte ball and a mirror ball stand on a floor: the
+# mirror shows the map (sunset band, sun disk, dark ground), the matte ball
+# is lit by the map alone.
+#
+#   python proof/make_hdri.py
+#   cargo run --release -- eval proof\hdri.pipe --render proof\hdri_render.png
+
+floor = box(6, 6, 0.1, z0=-0.1) | mat(color=(0.5, 0.5, 0.52), roughness=0.6)
+matte = sphere(0.5, segs=32, rings=16) | move(-0.62, 0, 0.5) | mat(color=(0.75, 0.3, 0.2), roughness=0.5)
+mirror = sphere(0.5, segs=32, rings=16) | move(0.62, 0, 0.5) | mat(metallic=1.0, roughness=0.03)
+
+world(hdri="proof/hdri_sky.hdr", strength=1.0)
+camera((0, -4.2, 1.6), (0, 0, 0.8), fov=42)
+render(size=(640, 360), spp=64)
