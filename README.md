@@ -378,9 +378,9 @@ child of its group node.
 ## Test output
 
 ```
-running 369 tests
+running 372 tests
 ...
-test result: ok. 360 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out
+test result: ok. 363 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out
 
 Running unittests src\main.rs
 running 12 tests
@@ -738,12 +738,15 @@ or, in `opencode.jsonc`:
 The server also drives Roblox Studio through the Studio bridge in `studio_bridge/`.
 `bobers-mcp` serves a small HTTP mailbox on `127.0.0.1:7878` (`BOBERS_BRIDGE_PORT`
 overrides it), and the `BobersBridge` Studio plugin polls it: every clip `pose_clip`
-builds is published there, and the plugin turns it into a `KeyframeSequence`, registers it,
-and plays the `Animation` on an R6/R15 rig (status under `ServerStorage.BobersBridge`,
-reports back over `POST /ack`). Install the plugin from `%LOCALAPPDATA%\Roblox\Plugins`,
+builds is published there as a baked copy (all parts sampled at the clip's fps, so
+`CurveAnimation` curves and the pose easing play through the `KeyframeSequence`), and the
+plugin registers it, plays the `Animation` on an R6/R15 rig and also drives a
+`FaceControls` instance from the face tracks (status under `ServerStorage.BobersBridge`,
+reports back over `POST /ack`). In edit mode the plugin poses the rig itself, by driving
+each `Motor6D`'s `C0` from the same sampled clip, since Studio's Animator only evaluates
+the track in Run/Play mode. Install the plugin from `%LOCALAPPDATA%\Roblox\Plugins`,
 allow HTTP requests in the place, and run the server - `studio_bridge/README.md` has the
-steps, the design trade-offs and the limits (curves and face tracks stay JSON-only;
-Studio's Animator only evaluates the track in Run/Play mode). `studio_bridge/send_clip.ps1`
+steps, the design trade-offs and the limits. `studio_bridge/send_clip.ps1`
 is a demo sender with no MCP client, and `studio_bridge/demo_rig.luau` builds the R6 test rig.
 
 ## Path tracer proof
@@ -1129,10 +1132,13 @@ The project itself is MIT licensed.
   0.5 m/stud, the scale the Studio R6 export uses. Easing is stored per pose (Roblox's
   `Pose.EasingStyle`/`EasingDirection`) and sampled by bobeRS; the Blender bridge bakes linear
   interpolation and ignores it. The `bobers-mcp` binary serves the rig and clip tools over
-  MCP and drives Studio through the `studio_bridge/` plugin (see its README); the plugin
-  carries pose keyframes only - curves, face tracks and markers have no
-  `KeyframeSequence` equivalent - and Studio's Animator evaluates the track only in
-  Run/Play mode, not in edit mode.
+  MCP and drives Studio through the `studio_bridge/` plugin (see its README): the mailbox
+  serves each clip baked into dense keyframes, so curves and easing play through the
+  `KeyframeSequence`; face tracks cannot be keyed in one, so the plugin drives a
+  `FaceControls` instance instead (a dynamic head deforms, a blocky R6/R15 head has no
+  facial rig to move); markers stay best effort; and the plugin previews poses in edit mode
+  by driving `Motor6D.C0` directly, while Studio's Animator evaluates the track only in
+  Run/Play mode.
 - Shell is Bob's offset approach (least-squares vertex offset + boolean), so a solid with a face
   narrower than the wall is refused rather than folded. `solidify` hollows a closed solid
   (Bob's closed shell) but thickens an open sheet, which Bob's own solidify (a shell) cannot do.
@@ -1183,10 +1189,12 @@ The project itself is MIT licensed.
    wear/dirt/anisotropy/roughness-variation/subsurface extras are in.
 2. **Renderer depth**: Bob's light shapes (rectangle/square area, cone spot, sphere radius)
    are covered, and the world sun's disk is now both sampled and drawn in camera rays.
-3. **Animation, deeper**: the Studio bridge ships (`studio_bridge/`), but playback of
-   curves/face tracks in Studio and an in-edit-mode preview are still open - Studio has no
-   `KeyframeSequence` representation for them, and its Animator only runs in Run/Play mode.
-   IK and physics have no Bob counterpart to port (his animation is the `@anim` frame
-   sweep), so they are not planned as parity work.
+3. **Animation, deeper**: the Studio bridge plays curves (baked into keyframes by
+   `bobers-mcp`), drives face tracks through `FaceControls` and previews poses in edit
+   mode by driving `Motor6D.C0` (see `studio_bridge/README.md`). What stays open: face
+   tracks only visibly move a dynamic head (a blocky R6/R15 head has no facial rig),
+   markers are best effort, and the Animator itself still only evaluates the track in
+   Run/Play mode. IK and physics have no Bob counterpart to port (his animation is the
+   `@anim` frame sweep), so they are not planned as parity work.
 4. **CLI parity, remaining**: `inspect` for the formats
    Bob reads beyond OBJ/STL (GLB/3MF/STEP), and strict outline validation.

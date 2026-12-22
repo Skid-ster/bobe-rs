@@ -64,8 +64,8 @@ cmake involved. The project itself is MIT licensed.
 
 ## How it is checked
 
-- Unit and property tests plus end-to-end tests: 416 total (370 lib, 12 main, 13 cli,
-  2 corpus, 17 e2e, 2 mcp), 407 passing (9 lib tests are ignored), run by `cargo test`.
+- Unit and property tests plus end-to-end tests: 418 total (372 lib, 12 main, 13 cli,
+  2 corpus, 17 e2e, 2 mcp), 409 passing (9 lib tests are ignored), run by `cargo test`.
 - Corpus tests over real Bob scripts: eight upstream `.pipe` files checked in under
   `tests/corpus/` with their upstream paths, URLs and sha256 sums in `MANIFEST.md`. Two of
   them are recorded expected failures (a parser depth guard and an eval depth guard), so a
@@ -102,10 +102,15 @@ steps" sections are the full list; the biggest items are:
   the Blender bridge ignores bobeRS easing when it bakes frames. `bobers-mcp` serves the rig
   and clip tools over MCP (rmcp) and drives Studio through the `studio_bridge/` plugin
   (verified live on this machine: the plugin fetched a clip, registered its Animation and
-  the track posed the R6 rig in Run mode). The bridge carries pose keyframes only: curves,
-  face tracks and markers have no `KeyframeSequence` equivalent, easing maps only where
-  `Enum.PoseEasingStyle` has the same name, and Studio's Animator does not evaluate tracks
-  in edit mode, so playback is visible in Run/Play.
+  the track posed the R6 rig in Run mode; then a clip with curves and face tracks:
+  `bobers-mcp` baked it into 31 keyframes, the plugin rebuilt and played it, and the
+  plugin's edit-mode preview posed the Motor6D C0s and the FaceControls). The mailbox
+  serves the baked copy of a clip: curves and pose easing become dense linear keyframes,
+  so they play; face tracks cannot be keyed in a `KeyframeSequence`, so the plugin drives
+  `FaceControls` (visible on a dynamic head only - a blocky R6/R15 head has no facial
+  rig); markers are best effort; and Studio's Animator still does not evaluate tracks in
+  edit mode, which is why the plugin previews by driving `Motor6D.C0` (Transform does not
+  apply in edit mode).
 - Bevel handles non-convex solids through Bob's boolean-cutter path (see the README); an
   open mesh is still refused, and a bad batch of cutters is skipped rather than forced.
 - One material per part: booleans and `add` keep the left side's material, and `mat` presets
