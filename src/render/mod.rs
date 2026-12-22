@@ -57,6 +57,12 @@ pub struct Surface {
     pub shader: Option<Shader>,
     /// Round the shading normal near hard edges as if they had this radius.
     pub round: f32,
+    /// Use marks 0..1: smudges dull the gloss, tone in patches and a fine
+    /// grain tilts the normal (Bob's `wear=`).
+    pub wear: f32,
+    /// Uneven gloss 0..1: patches of higher roughness from smooth noise
+    /// (Bob's `rough_var=`).
+    pub rough_var: f32,
 }
 
 impl Default for Surface {
@@ -79,6 +85,8 @@ impl Default for Surface {
             bump: 0.0,
             shader: None,
             round: 0.0,
+            wear: 0.0,
+            rough_var: 0.0,
         }
     }
 }
@@ -564,6 +572,9 @@ struct Material {
     half_height: f32,
     /// Rounded-edge shading radius (0 = sharp).
     round: f32,
+    /// Use marks and uneven gloss (0 = none), Bob's `wear=` and `rough_var=`.
+    wear: f32,
+    rough_var: f32,
 }
 
 impl Material {
@@ -614,6 +625,8 @@ impl Material {
             origin: Vec3::ZERO,
             half_height: 1.0,
             round: surface.round.max(0.0),
+            wear: surface.wear.clamp(0.0, 1.0),
+            rough_var: surface.rough_var.clamp(0.0, 1.0),
         }
     }
 
@@ -671,6 +684,29 @@ impl Material {
             shaded.emission = out.emission;
             shaded.alpha = self.alpha_for(out.roughness);
             n = out.normal;
+        }
+        // Bob's surface finish, after the pattern and before the photo maps:
+        // use marks, then uneven gloss.
+        let local = p - self.origin;
+        if self.wear > 0.0 {
+            let smudge = shader::fbm(local * 25.0 + Vec3::new(3.1, 7.7, 1.3), 4);
+            let gradient = shader::turn_gradient(shader::fbm_d(shader::turn(local) * 250.0, 3).1);
+            let tangent = gradient - n * gradient.dot(n);
+            // The fine grain fades once a pixel covers it (no moire far away).
+            let fade = (1.0 - footprint * 500.0).clamp(0.0, 1.0);
+            shaded.albedo *= 1.0 - 0.12 * self.wear * smudge;
+            shaded.roughness += self.wear * 0.25 * shader::smooth_range(0.4, 0.8, smudge);
+            n = (n - tangent * (self.wear * 0.02 * fade)).normalize_or(n);
+        }
+        if self.rough_var > 0.0 {
+            // Smudges a few cm across with finer streaks inside, on a lattice
+            // off the axes.
+            shaded.roughness += self.rough_var
+                * 0.3
+                * shader::smooth_range(0.3, 0.85, shader::fbm(shader::turn(local) * 30.0, 5));
+        }
+        if self.wear > 0.0 || self.rough_var > 0.0 {
+            shaded.alpha = self.alpha_for(shaded.roughness);
         }
         let uv = uv * self.uv_scale;
         if let Some(slot) = self.texture {
@@ -2692,6 +2728,41 @@ mod tests {
             ..Light::default()
         });
         scene
+    }
+
+    #[test]
+    fn wear_and_rough_variation_shade_the_surface() {
+        let textures: [Texture; 0] = [];
+        let base = Surface { color: [0.6, 0.5, 0.4], roughness: 0.3, ..Surface::default() };
+        let plain = Material::prepare(&base, &[]);
+        let (unshaded, normal) =
+            plain.shade(&textures, Vec2::ZERO, Vec3::new(0.3, 0.2, 0.1), Vec3::Z, Vec3::NEG_Z, 0.0);
+        assert_eq!(unshaded.roughness, 0.3);
+        assert_eq!(normal, Vec3::Z);
+        // Wear dulls the gloss, tones the colour and tilts the normal.
+        let worn = Material::prepare(&Surface { wear: 1.0, ..base.clone() }, &[]);
+        let (shaded, tilted) =
+            worn.shade(&textures, Vec2::ZERO, Vec3::new(0.3, 0.2, 0.1), Vec3::Z, Vec3::NEG_Z, 0.0);
+        assert!(shaded.roughness > 0.3, "{}", shaded.roughness);
+        assert!(shaded.albedo.max_element() <= 0.6 + 1e-6, "{:?}", shaded.albedo);
+        assert!(tilted.dot(Vec3::Z) > 0.9 && tilted.length() > 0.999, "{tilted:?}");
+        assert_ne!(tilted, Vec3::Z, "the grain tilts the normal");
+        // The grain fades once a pixel covers it.
+        let (_, far) =
+            worn.shade(&textures, Vec2::ZERO, Vec3::new(0.3, 0.2, 0.1), Vec3::Z, Vec3::NEG_Z, 0.1);
+        assert_eq!(far, Vec3::Z, "a large footprint sees no grain");
+        // Uneven gloss raises the roughness somewhere and the GGX alpha follows.
+        let uneven = Material::prepare(&Surface { rough_var: 1.0, ..base }, &[]);
+        let mut raised = false;
+        for i in 0..20 {
+            let p = Vec3::new(i as f32 * 0.037, 0.11, 0.05);
+            let (shaded, _) =
+                uneven.shade(&textures, Vec2::ZERO, p, Vec3::Z, Vec3::NEG_Z, 0.0);
+            assert!((shaded.alpha - uneven.alpha_for(shaded.roughness)).abs() < 1e-6);
+            assert!(shaded.roughness >= 0.3);
+            raised |= shaded.roughness > 0.31;
+        }
+        assert!(raised, "the smudges must raise the roughness somewhere");
     }
 
     #[test]
@@ -5294,6 +5365,8 @@ mod tests {
                 snow: material.snow,
             }),
             round: material.round,
+            wear: material.wear,
+            rough_var: material.rough_var,
         }
     }
 

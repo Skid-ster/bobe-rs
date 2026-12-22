@@ -69,6 +69,12 @@ pub struct Material {
     pub snow: f32,
     /// Rounded-edge shading radius (0 = sharp edges).
     pub round: f32,
+    /// Use marks 0..1: smudges dull the gloss and tone in patches, with a fine
+    /// grain that tilts the normal (Bob's `wear=`).
+    pub wear: f32,
+    /// Uneven gloss 0..1: patches of higher roughness from smooth noise
+    /// (Bob's `rough_var=`).
+    pub rough_var: f32,
 }
 
 impl Default for Material {
@@ -103,6 +109,8 @@ impl Default for Material {
             shader_scale: 4.0,
             lit: 0.0,
             snow: 0.0,
+            wear: 0.0,
+            rough_var: 0.0,
         }
     }
 }
@@ -2223,6 +2231,7 @@ impl Evaluator {
                         "texture", "rough_tex", "bump_tex", "tscale", // stored: the maps and their tile size
                         "bump", "shader", "color2", "scale", "lit", "snow", // stored: the shader
                         "round", // stored: rounded-edge shading radius
+                        "wear", "rough_var", // stored: surface finish
                         "depth", "faces", // checked, not stored
                     ],
                 )?;
@@ -2395,6 +2404,12 @@ impl Evaluator {
                 }
                 if let Some(round) = self.num_optional(&map, "round")? {
                     mesh.material.round = round.max(0.0) as f32;
+                }
+                if let Some(wear) = self.num_optional(&map, "wear")? {
+                    mesh.material.wear = wear.clamp(0.0, 1.0) as f32;
+                }
+                if let Some(rough_var) = self.num_optional(&map, "rough_var")? {
+                    mesh.material.rough_var = rough_var.clamp(0.0, 1.0) as f32;
                 }
                 // Bob warns when a material name resolved to nothing and no
                 // keyword argument gave the material anything: it will look plain.
@@ -5437,6 +5452,21 @@ mod tests {
         assert_eq!(material.shader, "checker");
         assert_eq!(material.roughness, 0.5);
         assert_eq!(material.emission, 0.0);
+    }
+
+    #[test]
+    fn mat_carries_the_surface_finish() {
+        let out = eval_src("box(1, 1, 1) | mat(wear=0.4, rough_var=0.7)").unwrap();
+        let material = &out.parts[0].material;
+        assert!((material.wear - 0.4).abs() < 1e-6);
+        assert!((material.rough_var - 0.7).abs() < 1e-6);
+        // Defaults: no finish, and out-of-range values are clamped.
+        let out = eval_src("box(1, 1, 1) | mat(color=(1, 0, 0))").unwrap();
+        assert_eq!(out.parts[0].material.wear, 0.0);
+        assert_eq!(out.parts[0].material.rough_var, 0.0);
+        let out = eval_src("box(1, 1, 1) | mat(wear=2, rough_var=-1)").unwrap();
+        assert_eq!(out.parts[0].material.wear, 1.0);
+        assert_eq!(out.parts[0].material.rough_var, 0.0);
     }
 
     #[test]

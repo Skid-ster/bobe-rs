@@ -920,6 +920,8 @@ fn surface(material: &Material) -> render::Surface {
             snow: material.snow,
         }),
         round: material.round,
+        wear: material.wear,
+        rough_var: material.rough_var,
     }
 }
 
