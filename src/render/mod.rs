@@ -34,6 +34,9 @@ use texture::Texture;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Surface {
     pub color: [f32; 3],
+    /// Opacity 0..1 (Bob's `alpha`): below one the surface is a stochastic
+    /// cutout/blend - a ray passes through with probability `1 - alpha`.
+    pub alpha: f32,
     pub metallic: f32,
     pub roughness: f32,
     pub emission: [f32; 3],
@@ -60,6 +63,7 @@ impl Default for Surface {
     fn default() -> Self {
         Self {
             color: [0.8, 0.8, 0.8],
+            alpha: 1.0,
             metallic: 0.0,
             roughness: 0.5,
             emission: [0.0, 0.0, 0.0],
@@ -517,6 +521,8 @@ fn alpha_of(roughness: f32) -> f32 {
 #[derive(Clone, Copy)]
 struct Material {
     albedo: Vec3,
+    /// Opacity 0..1: a ray passes through with probability `1 - opacity`.
+    opacity: f32,
     metallic: f32,
     /// `alpha_of(roughness)`, the GGX alpha.
     alpha: f32,
@@ -587,6 +593,7 @@ impl Material {
                 let base = alpha_of(roughness);
                 base + (alpha_of(0.03) - base) * clearcoat
             },
+            opacity: surface.alpha.clamp(0.0, 1.0),
             f0,
             // The opaque share of a partly transmissive surface.
             diffuse: (1.0 - metallic) / PI * (1.0 - transmission),
@@ -1476,6 +1483,31 @@ impl Prepared {
         1e-4 * (1.0 + p.length())
     }
 
+    /// The share of a shadow ray a surface passes: Bob's `pass_through`.
+    /// Opaque surfaces stop it (zero), a blend passes `1 - alpha`, and a
+    /// transmissive one passes what its interface does not reflect, tinted by
+    /// the material's colour as the light enters it.
+    fn shadow_through(&self, triangle: &Triangle, dir: Vec3) -> Vec3 {
+        let material = &self.materials[triangle.material as usize];
+        let alpha = material.opacity.clamp(0.0, 1.0);
+        let transmission = material.transmission.clamp(0.0, 1.0);
+        let metallic = material.metallic.clamp(0.0, 1.0);
+        let blend = alpha * transmission * (1.0 - metallic);
+        let clear = Vec3::splat(1.0 - alpha);
+        if blend <= 0.0 {
+            return clear;
+        }
+        let cos = triangle.face_normal().dot(dir);
+        let front = cos < 0.0;
+        let ior = material.ior.max(1.0001);
+        // bobeRS's Fresnel takes eta = eta_i / eta_t (Bob's convention is the
+        // inverse), so the front face is 1 / ior here.
+        let eta = if front { 1.0 / ior } else { ior };
+        let fresnel = sampling::fresnel_dielectric(cos.abs(), eta);
+        let tint = if front { material.albedo } else { Vec3::ONE };
+        clear + tint * (blend * (1.0 - fresnel))
+    }
+
     /// The shading normal of a hit, rounded near hard edges: within `radius`
     /// of an edge it turns toward the neighbouring face's normal, reaching the
     /// mean of the two on the edge itself (Bob's rounded edges).
@@ -1695,7 +1727,11 @@ impl Prepared {
         };
         // Distance travelled along the path, for the shaders' pixel footprint.
         let mut travel = 0.0f32;
-        for depth in 0..bounces {
+        // Consecutive alpha pass-throughs (Bob's guard): a stack of blended
+        // surfaces is not allowed to keep a path alive forever.
+        let mut passes = 0usize;
+        let mut depth = 0usize;
+        while depth < bounces {
             let geometry = self.bvh.intersect(ray.origin, ray.dir, 1e30);
             // Distance fog: attenuate the segment and add the in-scattered
             // colour (Bob's homogeneous or height fog). It is applied before
@@ -1767,14 +1803,31 @@ impl Prepared {
                 break;
             };
             let triangle = &self.bvh.triangles()[hit.triangle as usize];
+            let base = &self.materials[triangle.material as usize];
+            let p = ray.at(hit.t);
+            travel += hit.t;
+            // Alpha cutout / blend (Bob's rule): with probability
+            // `1 - alpha` the surface is passed straight through. That is not
+            // a bounce, and it leaves emission and the denoiser guides for
+            // the surface behind it.
+            if base.opacity < 1.0 {
+                let passes_through =
+                    if base.opacity <= 0.0 { true } else { sampler.next() >= base.opacity };
+                if passes_through {
+                    if passes >= 64 {
+                        break;
+                    }
+                    passes += 1;
+                    ray = Ray { origin: p + ray.dir * self.bias(p), dir: ray.dir };
+                    continue;
+                }
+            }
+            passes = 0;
             if depth == 0 {
                 covered = true;
             }
-            let base = &self.materials[triangle.material as usize];
             let uv = hit.uv(triangle);
-            let p = ray.at(hit.t);
             last_p = p;
-            travel += hit.t;
             let n = self.rounded_normal(
                 triangle,
                 &hit,
@@ -1885,6 +1938,7 @@ impl Prepared {
                 }
                 throughput /= q;
             }
+            depth += 1;
         }
         (radiance, covered)
     }
@@ -2040,16 +2094,19 @@ impl Prepared {
             return Vec3::ZERO;
         }
         let origin = p + n * bias;
-        let blocked = if distance.is_finite() {
-            self.bvh.occluded(origin, wi, distance - bias * 2.0)
+        let transmittance = if distance.is_finite() {
+            self.bvh.transmit(origin, wi, distance - bias * 2.0, |triangle| {
+                self.shadow_through(triangle, wi)
+            })
         } else {
-            self.bvh.occluded(origin, wi, 1e30)
+            self.bvh.transmit(origin, wi, 1e30, |triangle| self.shadow_through(triangle, wi))
         };
-        if blocked {
+        if transmittance.max_element() <= 0.0 {
             return Vec3::ZERO;
         }
 
         let mut contribution = material.eval(n, v, wi) * li * cos_surface / select;
+        contribution *= transmittance;
         if light_pdf > 0.0 {
             // MIS against the BSDF strategy, which samples the same light at
             // `wi` with the mixture density below.
@@ -3023,6 +3080,131 @@ mod tests {
         assert!(
             image.pixels.iter().all(|p| p.max_element() < 1e-4),
             "an explicit sun is not drawn in camera rays"
+        );
+    }
+
+    #[test]
+    fn alpha_zero_passes_the_camera_ray_through() {
+        // A fully transparent part is not there: alpha 0 always passes, so the
+        // image is the one without the part (up to the bias restart).
+        let mut scene = simple_scene();
+        // No auto ground: it sits under the lowest part, so the sphere would
+        // move it.
+        scene.settings.ground = false;
+        let sphere = geom::sphere_mesh_rings(0.5, 16, 12);
+        let plane = geom::box_mesh(6.0, 6.0, 0.05, Some(-0.05));
+        let plane_surface = Surface { color: [0.7, 0.7, 0.72], roughness: 0.8, ..Surface::default() };
+        let alone = render_scene(
+            &scene,
+            &[MeshSource { geometry: &plane, surface: plane_surface.clone() }],
+        );
+        let hidden = render_scene(
+            &scene,
+            &[
+                MeshSource {
+                    geometry: &sphere,
+                    surface: Surface { color: [0.9, 0.2, 0.2], roughness: 0.4, alpha: 0.0, ..Surface::default() },
+                },
+                MeshSource { geometry: &plane, surface: plane_surface.clone() },
+            ],
+        );
+        // Not bit-exact: the ray restarts one bias off the passed surface,
+        // which glossy shading can amplify per pixel - the means must agree.
+        let mean = |image: &Image| image.luma_stats().2;
+        assert!(
+            (mean(&alone) - mean(&hidden)).abs() < 1e-3 * mean(&alone),
+            "{} vs {}",
+            mean(&alone),
+            mean(&hidden)
+        );
+        // Opaque, the same sphere does block the plane.
+        let opaque = render_scene(
+            &scene,
+            &[
+                MeshSource {
+                    geometry: &sphere,
+                    surface: Surface { color: [0.9, 0.2, 0.2], roughness: 0.4, ..Surface::default() },
+                },
+                MeshSource { geometry: &plane, surface: plane_surface },
+            ],
+        );
+        assert!(
+            opaque.pixels.iter().zip(&alone.pixels).any(|(a, b)| (*a - *b).abs().max_element() > 0.05),
+            "the opaque sphere must change the image"
+        );
+    }
+
+    #[test]
+    fn blended_alpha_is_the_expected_mixture() {
+        // A wall that emits E around a black world: a camera ray either stops
+        // on it and sees E, or passes and sees nothing. So each pixel's mean
+        // is exactly alpha * E (the 64-point net stratifies the decision in
+        // 64ths), a zero-variance check of the blend weight.
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.settings.width = 8;
+        scene.settings.height = 8;
+        scene.settings.spp = 64;
+        scene.settings.bounces = 1;
+        scene.world.strength = 0.0;
+        // As if world() had been called: no studio rig in the dark scene.
+        scene.world.set = true;
+        // The camera sits inside the sphere so every ray crosses one surface.
+        scene.camera =
+            Camera { eye: Vec3::ZERO, look: Vec3::Z, fov: 60.0, set: true, ..Camera::default() };
+        let sphere = geom::sphere_mesh_rings(2.0, 24, 16);
+        let mean = |alpha: f32| {
+            let surface = Surface {
+                alpha,
+                emission: [1.0, 1.0, 1.0],
+                emission_strength: 2.0,
+                ..Surface::default()
+            };
+            render_scene(&scene, &[MeshSource { geometry: &sphere, surface }]).luma_stats().2
+        };
+        let full = mean(1.0);
+        assert!(full > 1.0, "the wall emits: {full}");
+        for alpha in [0.0, 0.25, 0.5, 0.75] {
+            let got = mean(alpha);
+            assert!(
+                (got - alpha * full).abs() < 1e-3 * full,
+                "alpha {alpha}: {got} vs {}",
+                alpha * full
+            );
+        }
+    }
+
+    #[test]
+    fn alpha_attenuates_shadow_rays() {
+        // A closed slab between the shading point and the light is crossed
+        // twice by the shadow ray, so a blend of alpha passes (1 - alpha)
+        // each time, as Bob's `pass_through` does.
+        let slab = geom::box_mesh(4.0, 4.0, 0.02, Some(1.0));
+        let lit = |alpha: f32| {
+            let mut scene = Scene::default();
+            scene.settings.ground = false;
+            scene.world.strength = 0.0;
+            scene.lights.push(Light {
+                kind: LightKind::Area,
+                at: Vec3::new(0.0, 0.0, 3.0),
+                dir: -Vec3::Z,
+                power: 100.0,
+                size: (1.0, 0.0),
+                ..Light::default()
+            });
+            let meshes = [MeshSource { geometry: &slab, surface: Surface { alpha, ..Surface::default() } }];
+            let prepared = prepare_scene(&scene, &meshes);
+            let material = Material::prepare(&Surface::default(), &[]);
+            let mut rng = Rng::new(7);
+            prepared.direct(Vec3::ZERO, Vec3::Z, Vec3::Z, &material, 1e-4, &mut rng)
+        };
+        let clear = lit(0.0);
+        assert!(clear.max_element() > 0.0, "the light reaches the point");
+        assert_eq!(lit(1.0), Vec3::ZERO, "an opaque surface blocks it");
+        let half = lit(0.5);
+        assert!(
+            (half - clear * 0.25).abs().max_element() < 1e-4,
+            "{half:?} vs a quarter of {clear:?}"
         );
     }
 
@@ -5090,6 +5272,7 @@ mod tests {
     fn probe_surface(material: &crate::eval::Material) -> Surface {
         Surface {
             color: material.color,
+            alpha: material.alpha,
             metallic: material.metallic,
             roughness: material.roughness,
             emission: material.emissive,

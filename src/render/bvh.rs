@@ -325,6 +325,76 @@ impl Bvh {
         }
         false
     }
+
+    /// The transmittance along the ray up to `t_max`: every triangle it crosses
+    /// multiplies in `through` (a blended or transmissive surface passes part
+    /// of a shadow ray), and the walk stops once a surface returns zero
+    /// (opaque) or the product is negligible. The product commutes, so the
+    /// traversal order does not matter.
+    #[inline]
+    pub fn transmit(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        t_max: f32,
+        mut through: impl FnMut(&Triangle) -> Vec3,
+    ) -> Vec3 {
+        if self.nodes.is_empty() {
+            return Vec3::ONE;
+        }
+        let origin = Vec3A::from(origin);
+        let dir = Vec3A::from(dir);
+        let inv = dir.recip();
+        let mut transmittance = Vec3::ONE;
+        let mut stack = [StackEntry { node: 0, t: 0.0 }; STACK];
+        let mut depth = 1;
+        match slab(&self.nodes[0], origin, inv, t_max) {
+            Some(t) => stack[0] = StackEntry { node: 0, t },
+            None => return transmittance,
+        }
+        while depth > 0 {
+            depth -= 1;
+            let entry = stack[depth];
+            let node = &self.nodes[entry.node as usize];
+            if node.count > 0 {
+                let start = node.left as usize;
+                for &slot in &self.order[start..start + node.count as usize] {
+                    let triangle = &self.triangles[slot as usize];
+                    if triangle.intersect_a(origin, dir, 1e-4, t_max).is_some() {
+                        transmittance *= through(triangle);
+                        if transmittance.max_element() < 1e-3 {
+                            return transmittance;
+                        }
+                    }
+                }
+            } else {
+                let left = slab(&self.nodes[node.left as usize], origin, inv, t_max);
+                let right = slab(&self.nodes[node.right as usize], origin, inv, t_max);
+                match (left, right) {
+                    (Some(tl), Some(tr)) => {
+                        if tl <= tr {
+                            stack[depth] = StackEntry { node: node.right, t: tr };
+                            stack[depth + 1] = StackEntry { node: node.left, t: tl };
+                        } else {
+                            stack[depth] = StackEntry { node: node.left, t: tl };
+                            stack[depth + 1] = StackEntry { node: node.right, t: tr };
+                        }
+                        depth += 2;
+                    }
+                    (Some(tl), None) => {
+                        stack[depth] = StackEntry { node: node.left, t: tl };
+                        depth += 1;
+                    }
+                    (None, Some(tr)) => {
+                        stack[depth] = StackEntry { node: node.right, t: tr };
+                        depth += 1;
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        transmittance
+    }
 }
 
 /// One traversal stack entry: the node and the near distance its slab test
@@ -521,6 +591,27 @@ mod tests {
         assert!(bvh.occluded(Vec3::new(0.0, 0.0, 2.0), -Vec3::Z, f32::INFINITY));
         assert!(!bvh.occluded(Vec3::new(0.0, 0.0, 2.0), -Vec3::Z, 1.0));
         assert!(!bvh.occluded(Vec3::new(3.0, 0.0, 2.0), -Vec3::Z, f32::INFINITY));
+    }
+
+    #[test]
+    fn transmit_multiplies_every_surface_crossed() {
+        // Two triangles in the ray's way, each passing half: the product is a
+        // quarter (the order of the traversal does not matter).
+        let bvh = Bvh::new(quad());
+        let origin = Vec3::new(0.0, 0.0, 2.0);
+        let half = bvh.transmit(origin, -Vec3::Z, f32::INFINITY, |_| Vec3::splat(0.5));
+        assert_eq!(half, Vec3::splat(0.25));
+        // An opaque surface ends the walk at zero.
+        let blocked = bvh.transmit(origin, -Vec3::Z, f32::INFINITY, |triangle| {
+            if triangle.material == 0 { Vec3::splat(0.5) } else { Vec3::ZERO }
+        });
+        assert_eq!(blocked, Vec3::ZERO);
+        // A ray that misses passes everything.
+        let miss = bvh.transmit(Vec3::new(3.0, 0.0, 2.0), -Vec3::Z, f32::INFINITY, |_| Vec3::ZERO);
+        assert_eq!(miss, Vec3::ONE);
+        // Out of range is not crossed.
+        let short = bvh.transmit(origin, -Vec3::Z, 1.0, |_| Vec3::ZERO);
+        assert_eq!(short, Vec3::ONE);
     }
 
     #[test]

@@ -898,6 +898,7 @@ fn frame_path(path: &str, frame: usize) -> String {
 fn surface(material: &Material) -> render::Surface {
     render::Surface {
         color: material.color,
+        alpha: material.alpha,
         metallic: material.metallic,
         roughness: material.roughness,
         emission: material.emissive,
