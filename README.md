@@ -175,7 +175,9 @@ operations  move(x, y, z)
             smooth(angle=35) / flat()      shading; with no mesh they set the default
             mat(name|color=, metallic=, roughness=, emissive=, emission=,
                 transmission=, ior=, clearcoat=, clearcoat_roughness=, sheen=,
-                sheen_roughness=, sheen_color=, texture=, tscale=, round=)
+                sheen_roughness=, sheen_color=, texture=, tscale=, round=,
+                alpha=, wear=, rough_var=, aniso=, brush=spun|sunburst, dirt=,
+                subsurface=, sss_radius=, sss_color=)
             color(r, g, b, alpha=)          set only the colour (a tuple or "#rrggbb")
             inst(part, at=, rot=, scale=, name=)   copies as name_0, name_1, ... (a count)
             units("m"|"cm"|"mm"|"um"|"in"|"ft")   the scene's unit name (geometry stays metres)
@@ -376,9 +378,9 @@ child of its group node.
 ## Test output
 
 ```
-running 332 tests
+running 370 tests
 ...
-test result: ok. 323 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out
+test result: ok. 361 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out
 
 Running unittests src\main.rs
 running 12 tests
@@ -846,6 +848,16 @@ the metals. The property is pinned by unit tests instead:
 quadrature of the direct light, for four material/view pairs) and
 `power_heuristic_weights_sum_to_one`.
 
+With the material extras in (alpha cutout/blend, a real coat, the sheen, wear, dirt,
+anisotropy, roughness variation and the random-walk subsurface), the same probe on
+`materials.pipe` at 64 spp (clamp off, seed 1 against a 1024-spp reference) measures a
+two-seed noise RMS of 0.252 (metal) and 0.219 (rest), 45.25 dB PSNR against the reference,
+with the mean preserved to 0.03% (0.64369 vs 0.64351). The row above was recorded before the
+texture, shader and material work, so its noise cannot be attributed to any one change; the
+mean check is the unbiasedness one. The extras cost noise, the random walk most: at the same
+settings a white-furnace sphere returns 0.91 of the incoming light through the subsurface
+model (its Fresnel entry and the specular half), against 1.0 through the coat.
+
 Emissive-triangle sampling, measured the same way on `examples/emissive.pipe` (the probe
 test with `BOBE_SCENE=emissive.pipe`, 360x640, 64 spp, seeds 1 and 2, reference 1024 spp):
 
@@ -1013,11 +1025,11 @@ The project itself is MIT licensed.
   clamped (Bob keeps it), and named colours like `"ceramic"` are a bobeRS extension (Bob
   takes only `#rrggbb` or a tuple).
   Transmission is a smooth dielectric interface (Fresnel reflection or Snell refraction; its
-  roughness is not used), so glass caustics are noisy. Clearcoat is an approximation (a sharper,
-  stronger specular lobe), sheen a grazing diffuse lobe, not full coat/sheen BRDFs. The extra
-  coat/sheen data a true lobe needs (`clearcoat_roughness=`, `sheen_roughness=`,
-  `sheen_color=`) is carried in the material, but the renderer does not use it yet: how the
-  lobes shade is the renderer's. A colour map
+  roughness is not used), so glass caustics are noisy. The clearcoat is a real coat lobe (a
+  third GGX layer with its own Fresnel and the coat's selection probability, Bob's shape,
+  its roughness from `clearcoat_roughness=`), and the sheen is a Charlie fibre lobe tinted by
+  `sheen_color=` with `sheen_roughness=` as its width (Bob's sheen is the plain
+  `(1 - v.h)^5` add; these two fields are bobeRS's own). A colour map
   is a PNG (`mat(texture="file.png", tscale=metres_per_tile)`), sampled through the geometry's
   texture coordinates; the roughness and bump maps (`rough_tex=`, `bump_tex=`) are sampled the
   same way: the roughness map's luminance replaces the material roughness, and the bump map
@@ -1037,17 +1049,21 @@ The project itself is MIT licensed.
   second colour, scale, bump (normal from the pattern's gradient), `lit` (glow of the light
   parts), `snow` (snow line of alpine, plank width of wood) and the windows' distance-faded
   facade. The `mat("wood")`/`mat("marble")`/`mat("concrete")`/`mat("alpine")`/`mat("windows")`
-  presets carry their patterns, and GLB exports a pattern as its mean colour. What is not
-  ported: `mat(shader="alpine"|"windows")` does not load that shader's preset (the named
-  presets above do), and Bob's other material extras (wear marks, dirt, anisotropy, brushed
-  frames, roughness variation, subsurface) stay unimplemented.
+  presets carry their patterns, and GLB exports a pattern as its mean colour. A shader=
+  naming the alpine or windows pattern loads that shader's preset too (Bob's
+  `apply_material`), so `mat(shader="alpine")` is `mat("alpine")` before explicit arguments.
+  Bob's other material extras are implemented as his source shades them: use marks
+  (`wear=`), dirt in crevices (`dirt=`), anisotropy with the brush frames
+  (`aniso=`, `brush=spun|sunburst`), uneven gloss (`rough_var=`) and random-walk subsurface
+  scattering (`subsurface=`, `sss_radius=`, `sss_color=`; porcelain and marble presets carry
+  it). Bob's metal `edge` grazing tint is still not carried.
 - The path tracer is a subset of Bob's renderer. It has HDRI environments
   (`world(hdri="sky.hdr")`, an equirectangular Radiance `.hdr` replacing the
   gradient sky and importance-sampled by luminance) and bloom/lens effects
   (`render(bloom=, lens=)`), and material colour maps (PNG, through
   box-projected UVs). Direct
   light comes from next-event estimation, MIS-weighted against BSDF sampling for analytic
-  lights and emissive triangles (the sun stays a delta, NEE-only); the sky is a three-band
+  lights and emissive triangles (a delta sun is NEE-only); the sky is a three-band
   gradient, or Bob's physical clear-sky model with `world(physical=haze)` (the haze is the Mie
   turbidity, and as in Bob it turns the sun on at strength 3). `world(fog=, fog_color=,
   fog_height=)` is Bob's distance fog: each ray segment is attenuated by the closed-form height
@@ -1060,7 +1076,9 @@ The project itself is MIT licensed.
   the bounding cone) when the light's geometric term spans more than 10x from the shading point,
   where area sampling measured 62x noisier; area stays better (1.05x-15x) in ordinary framing.
   A sun with an angular size (`world(sun_size=)` or `light("sun", angle=)`) is a disk sampled as
-  a cone and MIS-weighted against BSDF rays that see it; size 0 is a delta. Bob's only area
+  a cone and MIS-weighted against BSDF rays that see it; size 0 is a delta. The world sun's
+  disk is also drawn to camera rays that miss geometry (Bob's `camera` flag), on top of the
+  sky; a `light("sun")` is not. Bob's only area
   shape is the rectangle (a square when `size=(w)`), so there is no disc/ellipse to port.
   Next-event estimation picks a light by its estimated contribution at the shading point
   (power over distance², cone-aware for spots) rather than by power alone; emissive triangles
@@ -1149,10 +1167,11 @@ The project itself is MIT licensed.
 
 ## Next steps
 
-1. **Materials**: true coat/sheen BRDFs, and Bob's wear/dirt/anisotropy/subsurface extras.
-2. **Renderer depth**: the sun disk is sampled as a light but not drawn in camera rays (Bob shows
-   the world sun's disk); Bob's other light shapes (rectangle/square area, cone spot, sphere
-   radius) are all covered.
+1. **Materials**: Bob's metal `edge` tint (his complex-IOR grazing colour) and his `depth=`
+   absorption medium are the material fields still not carried; the coat, the sheen and the
+   wear/dirt/anisotropy/roughness-variation/subsurface extras are in.
+2. **Renderer depth**: Bob's light shapes (rectangle/square area, cone spot, sphere radius)
+   are covered, and the world sun's disk is now both sampled and drawn in camera rays.
 3. **Animation, deeper**: the Studio-side bridge (a Studio plugin) that lets `bobers-mcp`
    drive Studio directly - the server itself ships now. IK and physics have no Bob
    counterpart to port (his animation is the `@anim` frame sweep), so they are not planned

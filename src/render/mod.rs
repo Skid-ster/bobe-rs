@@ -1713,11 +1713,11 @@ impl Prepared {
         wo: Vec3,
         sampler: &mut S,
     ) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
-        let albedo = if material.sss_color.max_element() > 0.0 {
+        let albedo = (if material.sss_color.max_element() > 0.0 {
             material.sss_color
         } else {
             material.albedo
-        }
+        })
         .clamp(Vec3::ZERO, Vec3::splat(0.999));
         // Per channel: the extinction 1/radius and the scattering that makes
         // the walk's albedo match (Chiang's fit).
@@ -2181,6 +2181,7 @@ impl Prepared {
                     material.sync();
                 }
             }
+            last_p = p;
             let bias = self.bias(p);
             if material.transmission < 1.0 {
                 radiance +=
@@ -4461,6 +4462,29 @@ mod tests {
                 geometry: &sphere,
                 surface: Surface { transmission: 1.0, ior, ..Surface::default() },
             }];
+            let image = render_scene(&scene, &mesh);
+            let mean = image.pixels.iter().map(|p| luminance(*p)).sum::<f32>()
+                / image.pixels.len() as f32;
+            assert!((mean - 1.0).abs() < tolerance, "{label}: furnace mean {mean}");
+        }
+        // The coat and the subsurface walk are energy-conserving layers too:
+        // the coat takes its Fresnel share and gives it back, the walk's
+        // albedo inversion returns the material's albedo.
+        for (label, surface, tolerance) in [
+            (
+                "coat",
+                Surface { color: [1.0; 3], clearcoat: 1.0, clearcoat_roughness: 0.2, ..Surface::default() },
+                0.05f32,
+            ),
+            (
+                "subsurface",
+                Surface { color: [1.0; 3], roughness: 1.0, subsurface: 1.0, sss_radius: [0.2; 3], ..Surface::default() },
+                // About 9% short: the walk's Fresnel entry and the specular
+                // half of the mixture, as Bob's approximate model has it.
+                0.1,
+            ),
+        ] {
+            let mesh = [MeshSource { geometry: &sphere, surface }];
             let image = render_scene(&scene, &mesh);
             let mean = image.pixels.iter().map(|p| luminance(*p)).sum::<f32>()
                 / image.pixels.len() as f32;
