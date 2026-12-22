@@ -323,6 +323,20 @@ pub fn smith_g2(n_dot_v: f32, n_dot_l: f32, alpha: f32) -> f32 {
     2.0 * nv * nl / (gv + gl).max(1e-12)
 }
 
+/// The Smith masking-shadowing for both directions of the Charlie sheen
+/// distribution (Estevez & Kulla 2017, as in Filament).
+pub fn charlie_vis(n_dot_v: f32, n_dot_l: f32) -> f32 {
+    1.0 / (4.0 * (n_dot_l + n_dot_v - n_dot_l * n_dot_v) + 1e-6)
+}
+
+/// Charlie's normal distribution for the fabric sheen: `roughness` is the
+/// fibre roughness (0 = a mirror-ish sheen, 1 = broad).
+pub fn charlie_d(n_dot_h: f32, roughness: f32) -> f32 {
+    let inv_r = 1.0 / roughness.max(1e-3);
+    let sin2 = (1.0 - n_dot_h * n_dot_h).max(0.0);
+    (2.0 + inv_r) * sin2.powf(0.5 * inv_r) / TAU
+}
+
 /// Exact dielectric Fresnel reflectance for unpolarized light. `cos_i` is the
 /// angle of incidence (the cosine against the surface normal) and
 /// `eta = eta_i / eta_t` the index ratio. One at or past total internal
@@ -631,6 +645,21 @@ mod tests {
                 (integral - accepted).abs() < 5.0 * se + 1e-3,
                 "{v:?} a {a} asp {asp}: integral {integral} vs accepted {accepted} (se {se})"
             );
+        }
+    }
+
+    #[test]
+    fn charlie_sheen_is_a_normalized_ndf() {
+        // 2 pi * the integral of D(u) u du over the hemisphere is 1.
+        for roughness in [0.2f32, 0.5, 1.0] {
+            let steps = 20_000;
+            let mut sum = 0.0f64;
+            for i in 0..steps {
+                let u = (i as f32 + 0.5) / steps as f32;
+                sum += (charlie_d(u, roughness) * u) as f64;
+            }
+            let integral = sum / steps as f64 * 2.0 * std::f64::consts::PI;
+            assert!((integral - 1.0).abs() < 1e-3, "roughness {roughness}: {integral}");
         }
     }
 

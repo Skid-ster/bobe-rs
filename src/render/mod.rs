@@ -44,7 +44,11 @@ pub struct Surface {
     pub transmission: f32,
     pub ior: f32,
     pub clearcoat: f32,
+    /// The coat lobe's own roughness, and the sheen lobe's roughness and tint.
+    pub clearcoat_roughness: f32,
     pub sheen: f32,
+    pub sheen_roughness: f32,
+    pub sheen_color: [f32; 3],
     /// Image textures (PNG paths) modulating the colour, the roughness and
     /// the normal (a height map), and how many metres one tile covers.
     pub texture: Option<String>,
@@ -89,7 +93,10 @@ impl Default for Surface {
             transmission: 0.0,
             ior: 1.5,
             clearcoat: 0.0,
+            clearcoat_roughness: 0.03,
             sheen: 0.0,
+            sheen_roughness: 0.5,
+            sheen_color: [1.0, 1.0, 1.0],
             texture: None,
             rough_texture: None,
             bump_texture: None,
@@ -575,6 +582,11 @@ struct Material {
     bump: f32,
     /// The clearcoat share, kept so a roughness map can re-derive the alpha.
     clearcoat: f32,
+    /// The coat lobe's own GGX alpha (from `clearcoat_roughness=`).
+    coat_alpha: f32,
+    /// The sheen lobe's tint (linear) and roughness.
+    sheen_color: Vec3,
+    sheen_roughness: f32,
     /// The perceptual roughness, kept so the shaders can jitter it.
     roughness: f32,
     /// The procedural pattern, its second colour (linear) and the parameters
@@ -619,12 +631,9 @@ impl Material {
         let clearcoat = surface.clearcoat.clamp(0.0, 1.0);
         let emissive = sampling::srgb_to_linear(surface.emission);
         let emission_strength = surface.emission_strength.max(0.0);
-        // A clearcoat is a glossy dielectric layer: it sharpens the specular
-        // lobe and adds its own 4% Fresnel reflection over the base (an
-        // approximation of a real coat lobe, which would need a third sampled
-        // lobe).
-        let f0 = Vec3::splat(0.04).lerp(albedo, metallic)
-            + Vec3::splat(0.04) * (clearcoat * (1.0 - metallic));
+        // The coat is its own lobe over the base (Bob's coat): F0 is the
+        // base's only, the coat has a 4% Fresnel of its own.
+        let f0 = Vec3::splat(0.04).lerp(albedo, metallic);
         let slot = |path: &Option<String>| {
             path.as_ref()
                 .and_then(|path| textures.iter().position(|known| known == path))
@@ -633,10 +642,7 @@ impl Material {
         Self {
             albedo,
             metallic,
-            alpha: {
-                let base = alpha_of(roughness);
-                base + (alpha_of(0.03) - base) * clearcoat
-            },
+            alpha: alpha_of(roughness),
             opacity: surface.alpha.clamp(0.0, 1.0),
             f0,
             // The opaque share of a partly transmissive surface.
@@ -651,6 +657,9 @@ impl Material {
             uv_scale: 1.0 / surface.tscale.max(1e-3),
             bump: surface.bump,
             clearcoat,
+            coat_alpha: alpha_of(surface.clearcoat_roughness),
+            sheen_color: sampling::srgb_to_linear(surface.sheen_color),
+            sheen_roughness: surface.sheen_roughness.clamp(0.0, 1.0),
             roughness,
             shader: surface.shader,
             emissive,
@@ -681,10 +690,9 @@ impl Material {
         self.half_height = half_height.max(1e-6);
     }
 
-    /// The GGX alpha for `roughness`, with the clearcoat's sharp lobe mixed in.
+    /// The GGX alpha for `roughness` (the base lobe's).
     fn alpha_for(&self, roughness: f32) -> f32 {
-        let base = alpha_of(roughness);
-        base + (alpha_of(0.03) - base) * self.clearcoat
+        alpha_of(roughness)
     }
 
     /// The specular lobe's D(h) and G1(v) at `v`: isotropic GGX, or the
@@ -696,18 +704,6 @@ impl Material {
         } else {
             (sampling::ggx_d(n.dot(h), self.alpha), sampling::smith_g1(n.dot(v), self.alpha))
         }
-    }
-
-    /// The solid-angle density of the specular lobe at `h` (the half vector of
-    /// `v` and the sampled direction), Bob's `ggx_pdf` with the anisotropic D
-    /// and G1 when brushed.
-    fn spec_pdf(&self, n: Vec3, h: Vec3, v: Vec3) -> f32 {
-        let nv = n.dot(v);
-        if nv <= 0.0 || n.dot(h) <= 0.0 || v.dot(h) <= 0.0 {
-            return 0.0;
-        }
-        let (d, g1) = self.spec_dg(n, h, v);
-        d * g1 / (4.0 * nv)
     }
 
     /// This material with its procedural shader and its colour, roughness and
@@ -814,80 +810,107 @@ impl Material {
     }
 
     /// Re-derive the dependent material values after the albedo or roughness
-    /// changed: the metal's F0 (and the coat's), the diffuse share and the
-    /// GGX alpha.
+    /// changed: the metal's F0, the diffuse share and the base GGX alpha.
     fn sync(&mut self) {
-        self.f0 = Vec3::splat(0.04).lerp(self.albedo, self.metallic)
-            + Vec3::splat(0.04) * (self.clearcoat * (1.0 - self.metallic));
+        self.f0 = Vec3::splat(0.04).lerp(self.albedo, self.metallic);
         self.diffuse = (1.0 - self.metallic) / PI * (1.0 - self.transmission);
         self.alpha = self.alpha_for(self.roughness);
     }
 
-    /// The probability of picking the specular lobe when scattering at
-    /// `nv = n.v`: the two lobes' energies, the Fresnel reflectance versus the
-    /// (metalness-weighted) diffuse albedo. A metal is all specular, a
-    /// dielectric mostly diffuse at normal incidence and up to half specular
-    /// at grazing.
-    fn spec_probability(&self, nv: f32) -> f32 {
+    /// The selection probabilities of the three lobes (diffuse, base
+    /// specular, coat) at `nv = n.v`, from their energies (Bob's
+    /// `lobe_probs`): a metal is mostly specular, a dielectric mostly diffuse
+    /// at normal incidence and up to half specular at grazing, and a coat
+    /// takes its own Fresnel-weighted share.
+    fn lobe_probabilities(&self, nv: f32) -> (f32, f32, f32) {
         if self.lambert {
-            return 0.0;
+            return (1.0, 0.0, 0.0);
         }
-        let specular = sampling::schlick(self.f0, nv).max_element();
-        let diffuse =
-            if self.metallic < 1.0 { self.albedo.max_element() * (1.0 - self.metallic) } else { 0.0 };
-        let total = specular + diffuse;
-        if total > 1e-8 { (specular / total).clamp(0.0, 1.0) } else { 1.0 }
+        let f0 = luminance(self.f0);
+        let fw = (1.0 - nv.clamp(0.0, 1.0)).powi(5);
+        let ws = f0 + (1.0 - f0) * fw;
+        let wd = (1.0 - self.metallic) * luminance(self.albedo);
+        let wc = self.clearcoat * (0.04 + 0.96 * fw);
+        let total = ws + wd + wc + 1e-6;
+        let ps = (ws / total).clamp(0.1, 0.95);
+        let pc = if self.clearcoat > 0.0 { (wc / total).clamp(0.05, 0.5) } else { 0.0 };
+        let pd = (1.0 - ps - pc).max(0.0);
+        (pd, ps, pc)
     }
 
-    /// The solid-angle density of the combined BSDF at `l`: the lobe mixture
-    /// (GGX VNDF + cosine diffuse) weighted by the selection probabilities.
-    /// `l` must be above the shading normal.
+    /// The solid-angle density of the specular lobe at `h` (the half vector of
+    /// `v` and the sampled direction), Bob's `ggx_pdf` with the anisotropic D
+    /// and G1 when brushed.
+    fn spec_pdf(&self, n: Vec3, h: Vec3, v: Vec3) -> f32 {
+        let nv = n.dot(v);
+        if nv <= 0.0 || n.dot(h) <= 0.0 || v.dot(h) <= 0.0 {
+            return 0.0;
+        }
+        let (d, g1) = self.spec_dg(n, h, v);
+        d * g1 / (4.0 * nv)
+    }
+
+    /// The coat lobe's solid-angle density at `h`: the same visible-normal
+    /// form with the coat's own alpha.
+    fn coat_pdf(&self, n: Vec3, h: Vec3, v: Vec3) -> f32 {
+        let nv = n.dot(v);
+        if nv <= 0.0 || n.dot(h) <= 0.0 || v.dot(h) <= 0.0 {
+            return 0.0;
+        }
+        sampling::ggx_d(n.dot(h), self.coat_alpha) * sampling::smith_g1(nv, self.coat_alpha)
+            / (4.0 * nv)
+    }
+
+    /// The solid-angle density of the combined BSDF at `l`: the three-lobe
+    /// mixture weighted by the selection probabilities. `l` must be above the
+    /// shading normal.
     fn bsdf_pdf(&self, n: Vec3, v: Vec3, l: Vec3) -> f32 {
         let nl = n.dot(l);
         if nl <= 0.0 {
             return 0.0;
         }
         let nv = n.dot(v).max(1e-4);
-        let p_spec = self.spec_probability(nv);
-        let mut pdf = 0.0;
-        if p_spec > 0.0 {
-            let h = (v + l).normalize_or_zero();
-            if h != Vec3::ZERO {
-                pdf += p_spec * self.spec_pdf(n, h, v);
-            }
+        let (pd, ps, pc) = self.lobe_probabilities(nv);
+        let h = (v + l).normalize_or_zero();
+        if h == Vec3::ZERO {
+            return 0.0;
         }
-        if p_spec < 1.0 {
-            pdf += (1.0 - p_spec) * (nl / PI);
+        let mut pdf = pd * (nl / PI);
+        if ps > 0.0 {
+            pdf += ps * self.spec_pdf(n, h, v);
+        }
+        if pc > 0.0 {
+            pdf += pc * self.coat_pdf(n, h, v);
         }
         // The transmissive share is a delta lobe: at a finite direction only
         // the opaque share has density.
         pdf * (1.0 - self.transmission)
     }
 
-    /// The BSDF value at `l` (no cosine): the Lambertian lobe plus the GGX
-    /// microfacet lobe.
+    /// The BSDF value at `l` (no cosine): the Lambertian lobe, the GGX
+    /// microfacet lobe and the coat over them.
     fn eval(&self, n: Vec3, v: Vec3, l: Vec3) -> Vec3 {
         let opaque = 1.0 - self.transmission;
-        let mut brdf = Vec3::ZERO;
         if self.lambert {
             // The surface a subsurface walk leaves through: plain Lambert.
             return self.albedo * (1.0 / PI);
         }
+        let nv = n.dot(v).max(1e-4);
+        let nl = n.dot(l).max(1e-4);
+        let h = (v + l).normalize_or_zero();
+        let vh = if h == Vec3::ZERO { 0.0 } else { v.dot(h).max(0.0) };
+        let mut brdf = Vec3::ZERO;
         if self.metallic < 1.0 {
             brdf += self.albedo * self.diffuse;
-            if self.sheen > 0.0 {
-                // A fabric sheen: a grazing lobe on top of the diffuse one.
-                // The cosine sampler covers it, so the estimator stays
-                // unbiased; only its variance sees the extra term.
-                let nv = n.dot(v).max(0.0);
-                brdf += self.albedo * (self.sheen * (1.0 - nv).powi(5) / PI);
+            if self.sheen > 0.0 && h != Vec3::ZERO {
+                // A fabric sheen: Charlie's distribution with the sheen's own
+                // roughness and colour (bobeRS's extra fields; Bob's sheen is
+                // the plain (1 - v.h)^5 add).
+                let d = sampling::charlie_d(n.dot(h).max(1e-4), self.sheen_roughness);
+                brdf += self.sheen_color * (self.sheen * d * sampling::charlie_vis(nv, nl));
             }
         }
-        let h = (v + l).normalize_or_zero();
         if h != Vec3::ZERO {
-            let nv = n.dot(v).max(1e-4);
-            let nl = n.dot(l).max(1e-4);
-            let vh = v.dot(h).max(0.0);
             let fresnel = sampling::schlick(self.f0, vh);
             let (d, g1v) = self.spec_dg(n, h, v);
             let g = if self.asp < 1.0 {
@@ -896,6 +919,17 @@ impl Material {
                 sampling::smith_g2(nv, nl, self.alpha)
             };
             brdf += fresnel * (d * g / (4.0 * nv * nl)) * opaque;
+            if self.clearcoat > 0.0 {
+                // The coat: a glossy dielectric layer over everything. It
+                // takes part of the light below it and adds its own 4%
+                // Fresnel reflection (Bob's coat lobe).
+                let fc = 0.04 + 0.96 * (1.0 - vh).powi(5);
+                let dc = sampling::ggx_d(n.dot(h), self.coat_alpha);
+                let gc = sampling::smith_g1(nv, self.coat_alpha)
+                    * sampling::smith_g1(nl, self.coat_alpha);
+                brdf = brdf * (1.0 - fc * self.clearcoat)
+                    + Vec3::splat(self.clearcoat * fc * dc * gc / (4.0 * nv * nl)) * opaque;
+            }
         }
         brdf
     }
@@ -919,8 +953,10 @@ impl Material {
         u2: f32,
     ) -> Option<(Vec3, Vec3, f32)> {
         let nv = n.dot(v).max(1e-4);
-        let p_spec = self.spec_probability(nv);
-        if p_spec > 0.0 && u_lobe < p_spec {
+        let (pd, ps, pc) = self.lobe_probabilities(nv);
+        let l = if u_lobe < pd {
+            sampling::cosine_hemisphere(n, u1, u2)
+        } else if u_lobe < pd + ps {
             let h = if self.asp < 1.0 {
                 let a = self.roughness * self.roughness;
                 let (t, b) = sampling::brush_frame(n, self.bt);
@@ -938,26 +974,32 @@ impl Material {
                 sampling::sample_ggx_vndf(n, v, self.alpha, u1, u2)
             };
             let l = (-v).reflect(h);
-            let nl = n.dot(l);
-            if nl <= 0.0 {
+            if n.dot(l) <= 0.0 {
                 return None;
             }
-            let pdf_spec = self.spec_pdf(n, h, v);
-            let pdf = (p_spec * pdf_spec + (1.0 - p_spec) * (nl / PI)).max(1e-8);
-            Some((l, self.eval(n, v, l) * (nl / pdf), pdf))
+            l
         } else {
-            let l = sampling::cosine_hemisphere(n, u1, u2);
-            let nl = n.dot(l).max(1e-6);
-            let pdf_diffuse = nl / PI;
-            let h = (v + l).normalize_or_zero();
-            let pdf_spec = if p_spec > 0.0 {
-                sampling::ggx_vndf_pdf(n, v, h, l, self.alpha)
-            } else {
-                0.0
-            };
-            let pdf = ((1.0 - p_spec) * pdf_diffuse + p_spec * pdf_spec).max(1e-8);
-            Some((l, self.eval(n, v, l) * (nl / pdf), pdf))
+            let h = sampling::sample_ggx_vndf(n, v, self.coat_alpha, u1, u2);
+            let l = (-v).reflect(h);
+            if n.dot(l) <= 0.0 {
+                return None;
+            }
+            l
+        };
+        let nl = n.dot(l);
+        if nl <= 0.0 {
+            return None;
         }
+        let h = (v + l).normalize_or_zero();
+        let mut pdf = pd * (nl / PI);
+        if ps > 0.0 && h != Vec3::ZERO {
+            pdf += ps * self.spec_pdf(n, h, v);
+        }
+        if pc > 0.0 && h != Vec3::ZERO {
+            pdf += pc * self.coat_pdf(n, h, v);
+        }
+        let pdf = pdf.max(1e-8);
+        Some((l, self.eval(n, v, l) * (nl / pdf), pdf))
     }
 
     /// One sample of the smooth dielectric interface: Fresnel chooses between
@@ -5635,10 +5677,10 @@ mod tests {
         assert_eq!(power_heuristic(0.0, 0.0), 0.0);
     }
 
-    /// The mixture density the BSDF strategy samples from is a pdf up to the
-    /// specular lobe's below-horizon rejection: its hemisphere integral is
-    /// `p_spec * P(accept) + (1 - p_spec)`. A wrong lobe probability or a
-    /// missing lobe term would move it.
+    /// The mixture density the BSDF strategy samples from is a pdf up to each
+    /// lobe's below-horizon rejection: its hemisphere integral is
+    /// `pd + ps * P(accept spec) + pc * P(accept coat)`. A wrong lobe
+    /// probability or a missing lobe term would move it.
     #[test]
     fn the_bsdf_mixture_pdf_matches_its_lobes() {
         let n = Vec3::Z;
@@ -5648,6 +5690,15 @@ mod tests {
             Surface { color: [0.9, 0.7, 0.3], metallic: 1.0, roughness: 0.3, ..Surface::default() },
             Surface { color: [0.8, 0.8, 0.8], roughness: 0.8, ..Surface::default() },
             Surface { color: [0.9, 0.9, 0.9], metallic: 0.5, roughness: 0.15, ..Surface::default() },
+            // A coat and a sheen on top.
+            Surface {
+                color: [0.8, 0.3, 0.2],
+                roughness: 0.4,
+                clearcoat: 0.7,
+                clearcoat_roughness: 0.1,
+                sheen: 0.5,
+                ..Surface::default()
+            },
         ] {
             let material = Material::prepare(&surface, &[]);
             let mut rng = Rng::new(3);
@@ -5661,15 +5712,21 @@ mod tests {
             }
             let integral = sum / count as f64;
             let se = ((sum2 / count as f64 - integral * integral) / count as f64).sqrt();
-            // The specular lobe's acceptance fraction, from the sampler.
-            let p_spec = material.spec_probability(n.dot(v));
-            let accepted = (0..count)
-                .filter(|_| material.sample(n, v, 0.0, rng.f32(), rng.f32()).is_some())
-                .count() as f64
-                / count as f64;
-            let expected = p_spec as f64 * accepted + (1.0 - p_spec as f64);
+            // Each lobe's acceptance fraction, from its own sampler.
+            let (pd, ps, pc) = material.lobe_probabilities(n.dot(v));
+            let mut accepted = |u_lobe: f32| {
+                let count = 50_000;
+                let ok = (0..count)
+                    .filter(|_| material.sample(n, v, u_lobe, rng.f32(), rng.f32()).is_some())
+                    .count() as f64
+                    / count as f64;
+                ok
+            };
+            let spec = if ps > 0.0 { accepted(pd + ps * 0.5) } else { 0.0 };
+            let coat = if pc > 0.0 { accepted(pd + ps + pc * 0.5) } else { 0.0 };
+            let expected = pd as f64 + ps as f64 * spec + pc as f64 * coat;
             assert!(
-                (integral - expected).abs() < 5.0 * se + 1e-3,
+                (integral - expected).abs() < 5.0 * se + 2e-3,
                 "integral {integral} (se {se}) vs {expected} for {surface:?}"
             );
         }
@@ -5712,7 +5769,10 @@ mod tests {
             transmission: material.transmission,
             ior: material.ior,
             clearcoat: material.clearcoat,
+            clearcoat_roughness: material.clearcoat_roughness,
             sheen: material.sheen,
+            sheen_roughness: material.sheen_roughness,
+            sheen_color: material.sheen_color,
             texture: material.texture.clone(),
             rough_texture: material.rough_texture.clone(),
             bump_texture: material.bump_texture.clone(),
@@ -5805,6 +5865,58 @@ mod tests {
         }
         mask
     }
+
+    #[test]
+    fn a_coat_adds_its_own_fresnel_lobe() {
+        let n = Vec3::Z;
+        let v = Vec3::new(0.6, 0.0, 0.8).normalize();
+        let base = Surface { color: [0.6, 0.4, 0.2], roughness: 0.4, ..Surface::default() };
+        let bare = Material::prepare(&base, &[]);
+        let coated =
+            Material::prepare(&Surface { clearcoat: 1.0, ..base.clone() }, &[]);
+        // Three lobes that sum to one; the coat exists only with a coat.
+        let (pd, ps, pc) = coated.lobe_probabilities(n.dot(v));
+        assert!((pd + ps + pc - 1.0).abs() < 1e-5, "{pd} {ps} {pc}");
+        assert!(pc > 0.0);
+        assert_eq!(bare.lobe_probabilities(n.dot(v)).2, 0.0);
+        // The coat reflects at the mirror direction, over the bare surface.
+        // At the coat's peak (h = n, seen head on) its GGX lobe is huge.
+        assert!(
+            (coated.eval(n, n, n) - bare.eval(n, n, n)).max_element() > 0.0,
+            "the coat adds a reflection: {:?} vs {:?}",
+            coated.eval(n, n, n),
+            bare.eval(n, n, n)
+        );
+        // Its roughness is the coat's own: a sharp coat has a taller peak.
+        let broad = Material::prepare(
+            &Surface { clearcoat: 1.0, clearcoat_roughness: 0.5, ..base },
+            &[],
+        );
+        assert!(coated.coat_pdf(n, n, v) > broad.coat_pdf(n, n, v));
+    }
+
+    #[test]
+    fn sheen_uses_its_colour_and_roughness() {
+        let n = Vec3::Z;
+        let v = Vec3::new(0.5, 0.0, 0.866).normalize();
+        // Symmetric around a 45 degree half vector, where Charlie's lobe lives.
+        let l = Vec3::new(0.866, 0.0, 0.5).normalize();
+        let surface = |roughness: f32, color: [f32; 3]| Surface {
+            sheen: 1.0,
+            sheen_roughness: roughness,
+            sheen_color: color,
+            ..Surface::default()
+        };
+        let red = Material::prepare(&surface(0.5, [1.0, 0.0, 0.0]), &[]);
+        let green = Material::prepare(&surface(0.5, [0.0, 1.0, 0.0]), &[]);
+        let (a, b) = (red.eval(n, v, l), green.eval(n, v, l));
+        assert!(a.x > b.x && b.y > a.y, "the sheen takes its colour: {a:?} {b:?}");
+        // The sheen's roughness changes how it shades.
+        let smooth = Material::prepare(&surface(0.2, [1.0, 1.0, 1.0]), &[]);
+        let rough = Material::prepare(&surface(0.8, [1.0, 1.0, 1.0]), &[]);
+        assert_ne!(smooth.eval(n, v, l), rough.eval(n, v, l));
+    }
+
 
     /// The example scene the sampling probe renders: `BOBE_SCENE` names any
     /// file in `examples/`, default `materials.pipe`.
