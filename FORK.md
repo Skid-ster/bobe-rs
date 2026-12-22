@@ -86,12 +86,12 @@ cmake involved. The project itself is MIT licensed.
 **Bob feature parity is not complete.** The README's "Known limits (honest)" and "Next
 steps" sections are the full list; the biggest items are:
 
-- The path tracer is a subset of Bob's renderer: colour, roughness and bump maps, spot
-  lights, transparent RGBA output, material alpha, Bob's physical sky and HDRI environments,
-  a QMC sampler, an OIDN denoiser, MIS for analytic lights, emissive triangles and the sky,
-  a smooth dielectric interface for `transmission=`/`ior=` glass, depth of field, bloom and
-  lens effects, a real coat lobe, a sheen lobe and the wear/dirt/anisotropy/subsurface
-  material extras.
+- The path tracer is close to Bob's but not identical: agx/filmic/standard tone curves fall
+  back to ACES, the metal `edge` grazing tint and `depth=` absorption are not carried, and
+  textures are sampled through UVs where Bob projects them triplanar. The sampler is
+  Owen-scrambled Sobol against Bob's PCG32 and the denoiser is Intel OIDN rather than Bob's
+  own, so noise and exact pixels differ even where the image converges to the same one. Bob's
+  experimental GPU renderers (OptiX, Metal) are not ported.
   Animation is the R6/R15 slice: no IK or physics, because Bob has none either - his
   `@anim` is per-frame script re-evaluation (`t`, `frame`, `frames`, `fps`) and his sources
   have no rig, joint, IK solver or physics step, so there is nothing to port; markers, `CurveAnimation` curves and face
@@ -108,8 +108,10 @@ steps" sections are the full list; the biggest items are:
   in edit mode, so playback is visible in Run/Play.
 - Bevel handles non-convex solids through Bob's boolean-cutter path (see the README); an
   open mesh is still refused, and a bad batch of cutters is skipped rather than forced.
-- One material per part: booleans and `add` keep the left side's material, and `mat` presets
-  only cover colour/metallic/roughness/emission.
+- One material per part: booleans and `add` keep the left side's material. The `mat` presets
+  cover the surface fields (transmission/ior for glass, subsurface for porcelain and marble,
+  procedural shaders for wood, marble, concrete, alpine and windows) but not every Bob extra;
+  the README's "Known limits (honest)" lists the rest.
 - Sweep, loft, sheet, gear, thread, text3d and `extrude2d` holes are implemented from
   Sculta's sources, but shaded at an angle rather than Bob's exact per-face normals.
 - `group()` only shows in GLB; OBJ has no node tree.
@@ -117,7 +119,10 @@ steps" sections are the full list; the biggest items are:
 - `subsurf` follows Bob's Catmull-Clark rules, but its shading is angle-based rather than
   Bob's exact per-face fan clustering.
 
-Also, nobody has compared bobeRS outputs byte-for-byte with Bob's. The corpus checks parse
-and eval success (or a recorded error), the unit tests check hand-computed numbers, and the
-Blender proofs check that the GLBs import and render - none of that is an output diff
-against the original engine.
+Also, bobeRS's outputs have not yet been compared against Bob's on the same scripts. The
+harness for it is in `parity/` (`tests/parity.rs`): it runs both engines with the same flags
+and diffs their OBJ vertex/face geometry, GLB structure, JSON fields and rendered PNGs. Its
+diffing logic is proven locally by mutating recorded snapshots, but Bob is a Linux program and
+this machine has no Linux runtime, so the cross-engine run itself is still blocked. The corpus
+checks parse and eval success (or a recorded error), the unit tests check hand-computed
+numbers, and the Blender proofs check that the GLBs import and render.
