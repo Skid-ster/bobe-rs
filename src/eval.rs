@@ -4159,13 +4159,17 @@ fn material_preset(name: &str) -> Option<Material> {
         material.color = [0.45, 0.8, 0.85];
         material.transmission = 1.0;
         material.ior = 1.33;
+        // The colour is what one metre of the medium lets through.
+        material.depth = 1.0;
     } else if has("plastic") {
         material.roughness = 0.35;
+        material.clearcoat = 0.3;
     } else if has("rubber") {
         material.roughness = 0.9;
         material.color = [0.05, 0.05, 0.05];
     } else if has("ceramic") || has("porcelain") {
         material.roughness = 0.15;
+        material.clearcoat = 0.8;
         material.color = [0.92, 0.91, 0.88];
         // Porcelain lets light a millimetre or two in (Bob's preset).
         material.subsurface = 1.0;
@@ -4179,6 +4183,7 @@ fn material_preset(name: &str) -> Option<Material> {
         material.shader_scale = 6.0;
     } else if has("marble") {
         material.roughness = 0.12;
+        material.clearcoat = 0.6;
         material.color = [0.93, 0.92, 0.9];
         material.shader = "marble".to_string();
         material.color2 = crate::render::sampling::linear_to_srgb(Vec3::new(0.35, 0.36, 0.4));
@@ -4210,6 +4215,7 @@ fn material_preset(name: &str) -> Option<Material> {
         material.shader_scale = 0.3;
     } else if has("fabric") || has("velvet") || has("cloth") {
         material.roughness = 0.95;
+        material.sheen = 1.0;
     } else if has("neon") || has("emit") || has("lamp") {
         material.roughness = 0.4;
     } else {
@@ -5332,6 +5338,35 @@ mod tests {
         assert_eq!(material.metallic, 0.0);
         assert_eq!(material.color, [0.5, 0.6, 0.3]);
         assert!((material.roughness - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn presets_copy_bobs_extra_fields() {
+        // Bob's preset (lang.rt) sets every extra field by field; a preset
+        // that drops one shades differently from his.
+        let preset = |name: &str| {
+            eval_src(&format!("box(1, 1, 1) | mat(\"{name}\")")).unwrap().parts[0].material.clone()
+        };
+        let plastic = preset("plastic");
+        assert!((plastic.roughness - 0.35).abs() < 1e-6);
+        assert!((plastic.clearcoat - 0.3).abs() < 1e-6, "plastic clearcoat {}", plastic.clearcoat);
+        for name in ["ceramic", "porcelain"] {
+            let m = preset(name);
+            assert!((m.roughness - 0.15).abs() < 1e-6, "{name}");
+            assert!((m.clearcoat - 0.8).abs() < 1e-6, "{name} clearcoat {}", m.clearcoat);
+        }
+        assert!((preset("marble").clearcoat - 0.6).abs() < 1e-6);
+        for name in ["fabric", "velvet", "cloth"] {
+            let m = preset(name);
+            assert!((m.roughness - 0.95).abs() < 1e-6, "{name}");
+            assert!((m.sheen - 1.0).abs() < 1e-6, "{name} sheen {}", m.sheen);
+        }
+        let water = preset("water");
+        assert_eq!(water.transmission, 1.0);
+        assert!((water.depth - 1.0).abs() < 1e-6, "water depth {}", water.depth);
+        // An explicit argument still overrides the preset.
+        let out = eval_src("box(1, 1, 1) | mat(\"plastic\", clearcoat=0.9)").unwrap();
+        assert!((out.parts[0].material.clearcoat - 0.9).abs() < 1e-6);
     }
 
     #[test]
