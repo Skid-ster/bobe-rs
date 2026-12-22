@@ -67,6 +67,8 @@ pub struct Surface {
     /// (`brush=`: 0 along the height, 1 spun, 2 sunburst).
     pub aniso: f32,
     pub brush: u8,
+    /// Grime 0..1 in crevices (Bob's `dirt=`).
+    pub dirt: f32,
 }
 
 impl Default for Surface {
@@ -93,6 +95,7 @@ impl Default for Surface {
             rough_var: 0.0,
             aniso: 0.0,
             brush: 0,
+            dirt: 0.0,
         }
     }
 }
@@ -586,6 +589,8 @@ struct Material {
     asp: f32,
     brush: u8,
     bt: Vec3,
+    /// Grime in crevices 0..1 (Bob's `dirt=`).
+    dirt: f32,
 }
 
 impl Material {
@@ -644,6 +649,7 @@ impl Material {
             },
             brush: surface.brush,
             bt: Vec3::ZERO,
+            dirt: surface.dirt.clamp(0.0, 1.0),
         }
     }
 
@@ -782,10 +788,18 @@ impl Material {
             }
         }
         // The albedo changed: the metal's F0 and the diffuse share follow it.
-        shaded.f0 = Vec3::splat(0.04).lerp(shaded.albedo, shaded.metallic)
-            + Vec3::splat(0.04) * (self.clearcoat * (1.0 - shaded.metallic));
-        shaded.diffuse = (1.0 - shaded.metallic) / PI * (1.0 - shaded.transmission);
+        shaded.sync();
         (shaded, n)
+    }
+
+    /// Re-derive the dependent material values after the albedo or roughness
+    /// changed: the metal's F0 (and the coat's), the diffuse share and the
+    /// GGX alpha.
+    fn sync(&mut self) {
+        self.f0 = Vec3::splat(0.04).lerp(self.albedo, self.metallic)
+            + Vec3::splat(0.04) * (self.clearcoat * (1.0 - self.metallic));
+        self.diffuse = (1.0 - self.metallic) / PI * (1.0 - self.transmission);
+        self.alpha = self.alpha_for(self.roughness);
     }
 
     /// The probability of picking the specular lobe when scattering at
@@ -1947,8 +1961,23 @@ impl Prepared {
             // roughness and normal they produce are the surface's.
             let footprint =
                 travel * self.camera.tan_half * 2.0 / self.height.max(1) as f32;
-            let (material, n) =
+            let (mut material, n) =
                 base.shade(&self.textures, uv, p, n, ray.dir, footprint);
+            let bias = self.bias(p);
+            // Dirt settles where the surface is hemmed in (Bob's dirt=): one
+            // short occlusion ray darkens and dulls crevices and corners.
+            if material.dirt > 0.0 && depth < 2 {
+                let reach = (material.half_height * 0.5).clamp(0.005, 0.2);
+                let (u1, u2) = sampler.pair();
+                let toward = sampling::cosine_hemisphere(n, u1, u2);
+                if let Some(block) = self.bvh.intersect(p + ng * bias, toward, reach) {
+                    let k = (material.dirt * 2.0 * (1.0 - block.t / reach)).min(1.0);
+                    material.albedo =
+                        material.albedo.lerp(material.albedo * Vec3::new(0.3, 0.26, 0.2), k);
+                    material.roughness += (1.0 - material.roughness) * k;
+                    material.sync();
+                }
+            }
             let material = &material;
             if first_hit {
                 // The denoiser's guides: the surface colour the camera sees
@@ -1963,7 +1992,6 @@ impl Prepared {
                 first_hit = false;
             }
             let v = -ray.dir;
-            let bias = self.bias(p);
             if material.emission.max_element() > 0.0 {
                 // MIS against the emitter-sampling strategy at the previous
                 // vertex: a camera ray (depth 0) sees the emission as is.
@@ -2864,6 +2892,53 @@ mod tests {
                 .zip(&brushed.pixels)
                 .any(|(a, b)| (*a - *b).abs().max_element() > 0.05),
             "the highlight changes shape"
+        );
+    }
+
+    #[test]
+    fn dirt_darkens_where_the_surface_is_hemmed_in() {
+        // An invisible (alpha 0) shell around the sphere still blocks its dirt
+        // rays from every side, so the whole surface is hemmed in: the grime
+        // darkens it and dulls the gloss.
+        let scene = simple_scene();
+        let mut scene = scene;
+        scene.camera = Camera {
+            eye: Vec3::new(1.2, -1.2, 0.8),
+            look: Vec3::ZERO,
+            fov: 40.0,
+            set: true,
+            ..Camera::default()
+        };
+        let shell = geom::box_mesh(1.06, 1.06, 1.06, Some(-0.53));
+        let sphere = geom::sphere_mesh_rings(0.5, 24, 16);
+        let render = |dirt: f32| {
+            render_scene(
+                &scene,
+                &[
+                    MeshSource {
+                        geometry: &shell,
+                        surface: Surface { alpha: 0.0, ..Surface::default() },
+                    },
+                    MeshSource {
+                        geometry: &sphere,
+                        surface: Surface {
+                            color: [0.8, 0.7, 0.6],
+                            roughness: 0.5,
+                            dirt,
+                            ..Surface::default()
+                        },
+                    },
+                ],
+            )
+        };
+        let clean = render(0.0);
+        let grimy = render(1.0);
+        let mean = |image: &Image| image.luma_stats().2;
+        assert!(
+            mean(&grimy) < 0.95 * mean(&clean),
+            "dirt darkens the enclosed surface: {} vs {}",
+            mean(&grimy),
+            mean(&clean)
         );
     }
 
@@ -5471,6 +5546,7 @@ mod tests {
             rough_var: material.rough_var,
             aniso: material.aniso,
             brush: material.brush,
+            dirt: material.dirt,
         }
     }
 

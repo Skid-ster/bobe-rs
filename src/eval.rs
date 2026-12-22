@@ -80,6 +80,9 @@ pub struct Material {
     /// 2 sunburst out from it.
     pub aniso: f32,
     pub brush: u8,
+    /// Grime 0..1 in crevices and corners, from a short occlusion ray
+    /// (Bob's `dirt=`).
+    pub dirt: f32,
 }
 
 impl Default for Material {
@@ -118,6 +121,7 @@ impl Default for Material {
             rough_var: 0.0,
             aniso: 0.0,
             brush: 0,
+            dirt: 0.0,
         }
     }
 }
@@ -2240,6 +2244,7 @@ impl Evaluator {
                         "round", // stored: rounded-edge shading radius
                         "wear", "rough_var", // stored: surface finish
                         "aniso", "brush", // stored: brushed-metal grooves
+                        "dirt", // stored: grime in crevices
                         "depth", "faces", // checked, not stored
                     ],
                 )?;
@@ -2421,6 +2426,9 @@ impl Evaluator {
                 }
                 if let Some(aniso) = self.num_optional(&map, "aniso")? {
                     mesh.material.aniso = aniso.clamp(0.0, 1.0) as f32;
+                }
+                if let Some(dirt) = self.num_optional(&map, "dirt")? {
+                    mesh.material.dirt = dirt.clamp(0.0, 1.0) as f32;
                 }
                 if let Some((expr, _)) = map.get("brush") {
                     if let Value::Str(word) | Value::Sym(word) = self.eval_expr(expr)? {
@@ -5480,17 +5488,20 @@ mod tests {
 
     #[test]
     fn mat_carries_the_surface_finish() {
-        let out = eval_src("box(1, 1, 1) | mat(wear=0.4, rough_var=0.7)").unwrap();
+        let out = eval_src("box(1, 1, 1) | mat(wear=0.4, rough_var=0.7, dirt=0.2)").unwrap();
         let material = &out.parts[0].material;
         assert!((material.wear - 0.4).abs() < 1e-6);
         assert!((material.rough_var - 0.7).abs() < 1e-6);
+        assert!((material.dirt - 0.2).abs() < 1e-6);
         // Defaults: no finish, and out-of-range values are clamped.
         let out = eval_src("box(1, 1, 1) | mat(color=(1, 0, 0))").unwrap();
         assert_eq!(out.parts[0].material.wear, 0.0);
         assert_eq!(out.parts[0].material.rough_var, 0.0);
-        let out = eval_src("box(1, 1, 1) | mat(wear=2, rough_var=-1)").unwrap();
+        assert_eq!(out.parts[0].material.dirt, 0.0);
+        let out = eval_src("box(1, 1, 1) | mat(wear=2, rough_var=-1, dirt=3)").unwrap();
         assert_eq!(out.parts[0].material.wear, 1.0);
         assert_eq!(out.parts[0].material.rough_var, 0.0);
+        assert_eq!(out.parts[0].material.dirt, 1.0);
     }
 
     #[test]
