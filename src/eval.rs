@@ -75,6 +75,11 @@ pub struct Material {
     /// Uneven gloss 0..1: patches of higher roughness from smooth noise
     /// (Bob's `rough_var=`).
     pub rough_var: f32,
+    /// Brushed metal 0..1 (Bob's `aniso=`) and the groove direction
+    /// (`brush=`): 0 along the height, 1 spun round the vertical axis,
+    /// 2 sunburst out from it.
+    pub aniso: f32,
+    pub brush: u8,
 }
 
 impl Default for Material {
@@ -111,6 +116,8 @@ impl Default for Material {
             snow: 0.0,
             wear: 0.0,
             rough_var: 0.0,
+            aniso: 0.0,
+            brush: 0,
         }
     }
 }
@@ -2232,6 +2239,7 @@ impl Evaluator {
                         "bump", "shader", "color2", "scale", "lit", "snow", // stored: the shader
                         "round", // stored: rounded-edge shading radius
                         "wear", "rough_var", // stored: surface finish
+                        "aniso", "brush", // stored: brushed-metal grooves
                         "depth", "faces", // checked, not stored
                     ],
                 )?;
@@ -2410,6 +2418,19 @@ impl Evaluator {
                 }
                 if let Some(rough_var) = self.num_optional(&map, "rough_var")? {
                     mesh.material.rough_var = rough_var.clamp(0.0, 1.0) as f32;
+                }
+                if let Some(aniso) = self.num_optional(&map, "aniso")? {
+                    mesh.material.aniso = aniso.clamp(0.0, 1.0) as f32;
+                }
+                if let Some((expr, _)) = map.get("brush") {
+                    if let Value::Str(word) | Value::Sym(word) = self.eval_expr(expr)? {
+                        // Bob's words, exactly: anything else is the default frame.
+                        mesh.material.brush = match word.as_str() {
+                            "spun" => 1,
+                            "sunburst" => 2,
+                            _ => 0,
+                        };
+                    }
                 }
                 // Bob warns when a material name resolved to nothing and no
                 // keyword argument gave the material anything: it will look plain.
@@ -3787,6 +3808,8 @@ const SELECTOR_WORDS: &[&str] = &[
     "top", "bottom", "up", "down", "vertical", "horizontal", "top_rim", "bottom_rim",
     "outer_rim", "rim", "rims", "sharp", "convex", "concave", "all", "iso",
     "bend", "twist", "taper", "lattice", "curve",
+    // mat(brush=): the groove directions of a brushed metal.
+    "spun", "sunburst",
 ];
 
 /// Unit names `units(...)` accepts, in any case (Bob's `UNITS` list).
@@ -4031,6 +4054,7 @@ fn material_preset(name: &str) -> Option<Material> {
         let aluminium = has("aluminum") || has("aluminium");
         material.metallic = 1.0;
         material.roughness = if has("brushed") {
+            material.aniso = 0.8;
             0.35
         } else if has("chrome") {
             0.05
@@ -5467,6 +5491,22 @@ mod tests {
         let out = eval_src("box(1, 1, 1) | mat(wear=2, rough_var=-1)").unwrap();
         assert_eq!(out.parts[0].material.wear, 1.0);
         assert_eq!(out.parts[0].material.rough_var, 0.0);
+    }
+
+    #[test]
+    fn mat_carries_the_brushed_finish() {
+        let out = eval_src("box(1, 1, 1) | mat(aniso=0.7, brush=spun)").unwrap();
+        let material = &out.parts[0].material;
+        assert!((material.aniso - 0.7).abs() < 1e-6);
+        assert_eq!(material.brush, 1);
+        let out = eval_src("box(1, 1, 1) | mat(brush=\"sunburst\")").unwrap();
+        assert_eq!(out.parts[0].material.brush, 2);
+        // Any other word is the default frame, as in Bob.
+        let out = eval_src("box(1, 1, 1) | mat(brush=\"diagonal\")").unwrap();
+        assert_eq!(out.parts[0].material.brush, 0);
+        // Bob's brushed-steel preset is anisotropic.
+        let out = eval_src("box(1, 1, 1) | mat(\"brushed steel\")").unwrap();
+        assert!(out.parts[0].material.aniso > 0.0);
     }
 
     #[test]

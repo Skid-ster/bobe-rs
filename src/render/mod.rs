@@ -63,6 +63,10 @@ pub struct Surface {
     /// Uneven gloss 0..1: patches of higher roughness from smooth noise
     /// (Bob's `rough_var=`).
     pub rough_var: f32,
+    /// Brushed metal 0..1 (Bob's `aniso=`) and the groove direction
+    /// (`brush=`: 0 along the height, 1 spun, 2 sunburst).
+    pub aniso: f32,
+    pub brush: u8,
 }
 
 impl Default for Surface {
@@ -87,6 +91,8 @@ impl Default for Surface {
             round: 0.0,
             wear: 0.0,
             rough_var: 0.0,
+            aniso: 0.0,
+            brush: 0,
         }
     }
 }
@@ -575,6 +581,11 @@ struct Material {
     /// Use marks and uneven gloss (0 = none), Bob's `wear=` and `rough_var=`.
     wear: f32,
     rough_var: f32,
+    /// Anisotropy: alpha along the brush frame's `t` is `a / asp`, along `b`
+    /// `a * asp` (1 = isotropic), the brush kind and the hit's brush direction.
+    asp: f32,
+    brush: u8,
+    bt: Vec3,
 }
 
 impl Material {
@@ -627,6 +638,12 @@ impl Material {
             round: surface.round.max(0.0),
             wear: surface.wear.clamp(0.0, 1.0),
             rough_var: surface.rough_var.clamp(0.0, 1.0),
+            asp: {
+                let aniso = surface.aniso.clamp(0.0, 1.0);
+                if aniso <= 0.0 { 1.0 } else { (1.0 - 0.9 * aniso).sqrt() }
+            },
+            brush: surface.brush,
+            bt: Vec3::ZERO,
         }
     }
 
@@ -641,6 +658,29 @@ impl Material {
     fn alpha_for(&self, roughness: f32) -> f32 {
         let base = alpha_of(roughness);
         base + (alpha_of(0.03) - base) * self.clearcoat
+    }
+
+    /// The specular lobe's D(h) and G1(v) at `v`: isotropic GGX, or the
+    /// anisotropic one along the brush frame (Bob's `aniso_dg`, which uses the
+    /// plain squared roughness rather than the clearcoat-mixed alpha).
+    fn spec_dg(&self, n: Vec3, h: Vec3, v: Vec3) -> (f32, f32) {
+        if self.asp < 1.0 {
+            sampling::aniso_dg(n, h, v, self.roughness * self.roughness, self.asp, self.bt)
+        } else {
+            (sampling::ggx_d(n.dot(h), self.alpha), sampling::smith_g1(n.dot(v), self.alpha))
+        }
+    }
+
+    /// The solid-angle density of the specular lobe at `h` (the half vector of
+    /// `v` and the sampled direction), Bob's `ggx_pdf` with the anisotropic D
+    /// and G1 when brushed.
+    fn spec_pdf(&self, n: Vec3, h: Vec3, v: Vec3) -> f32 {
+        let nv = n.dot(v);
+        if nv <= 0.0 || n.dot(h) <= 0.0 || v.dot(h) <= 0.0 {
+            return 0.0;
+        }
+        let (d, g1) = self.spec_dg(n, h, v);
+        d * g1 / (4.0 * nv)
     }
 
     /// This material with its procedural shader and its colour, roughness and
@@ -708,6 +748,16 @@ impl Material {
         if self.wear > 0.0 || self.rough_var > 0.0 {
             shaded.alpha = self.alpha_for(shaded.roughness);
         }
+        if self.asp < 1.0 {
+            // Spun grooves run round the part's vertical axis, sunburst out
+            // from it; the default frame runs up vertical faces.
+            let radial = Vec3::new(local.x, local.y, 0.0);
+            shaded.bt = match self.brush {
+                1 => radial,
+                2 => Vec3::Z.cross(radial),
+                _ => Vec3::ZERO,
+            };
+        }
         let uv = uv * self.uv_scale;
         if let Some(slot) = self.texture {
             shaded.albedo *= textures[slot as usize].sample(uv);
@@ -765,7 +815,7 @@ impl Material {
         if p_spec > 0.0 {
             let h = (v + l).normalize_or_zero();
             if h != Vec3::ZERO {
-                pdf += p_spec * sampling::ggx_vndf_pdf(n, v, h, l, self.alpha);
+                pdf += p_spec * self.spec_pdf(n, h, v);
             }
         }
         if p_spec < 1.0 {
@@ -798,8 +848,12 @@ impl Material {
             let nh = n.dot(h).max(1e-4);
             let vh = v.dot(h).max(0.0);
             let fresnel = sampling::schlick(self.f0, vh);
-            let d = sampling::ggx_d(nh, self.alpha);
-            let g = sampling::smith_g2(nv, nl, self.alpha);
+            let (d, g1v) = self.spec_dg(n, h, v);
+            let g = if self.asp < 1.0 {
+                g1v * self.spec_dg(n, h, l).1
+            } else {
+                sampling::smith_g2(nv, nl, self.alpha)
+            };
             brdf += fresnel * (d * g / (4.0 * nv * nl)) * opaque;
         }
         brdf
@@ -826,13 +880,28 @@ impl Material {
         let nv = n.dot(v).max(1e-4);
         let p_spec = self.spec_probability(nv);
         if p_spec > 0.0 && u_lobe < p_spec {
-            let h = sampling::sample_ggx_vndf(n, v, self.alpha, u1, u2);
+            let h = if self.asp < 1.0 {
+                let a = self.roughness * self.roughness;
+                let (t, b) = sampling::brush_frame(n, self.bt);
+                sampling::sample_ggx_vndf_aniso(
+                    n,
+                    t,
+                    b,
+                    v,
+                    (a / self.asp).min(1.0),
+                    a * self.asp,
+                    u1,
+                    u2,
+                )
+            } else {
+                sampling::sample_ggx_vndf(n, v, self.alpha, u1, u2)
+            };
             let l = (-v).reflect(h);
             let nl = n.dot(l);
             if nl <= 0.0 {
                 return None;
             }
-            let pdf_spec = sampling::ggx_vndf_pdf(n, v, h, l, self.alpha);
+            let pdf_spec = self.spec_pdf(n, h, v);
             let pdf = (p_spec * pdf_spec + (1.0 - p_spec) * (nl / PI)).max(1e-8);
             Some((l, self.eval(n, v, l) * (nl / pdf), pdf))
         } else {
@@ -2763,6 +2832,39 @@ mod tests {
             raised |= shaded.roughness > 0.31;
         }
         assert!(raised, "the smudges must raise the roughness somewhere");
+    }
+
+    #[test]
+    fn anisotropy_stretches_the_metal_highlight() {
+        let scene = simple_scene();
+        let sphere = geom::sphere_mesh_rings(0.5, 24, 16);
+        let render = |aniso: f32| {
+            let surface = Surface {
+                color: [0.9, 0.9, 0.9],
+                metallic: 1.0,
+                roughness: 0.25,
+                aniso,
+                ..Surface::default()
+            };
+            render_scene(&scene, &[MeshSource { geometry: &sphere, surface }])
+        };
+        let plain = render(0.0);
+        let brushed = render(1.0);
+        let mean = |image: &Image| image.luma_stats().2;
+        assert!(
+            (mean(&plain) - mean(&brushed)).abs() < 0.1 * mean(&plain).max(0.05),
+            "energy is roughly kept: {} vs {}",
+            mean(&plain),
+            mean(&brushed)
+        );
+        assert!(
+            plain
+                .pixels
+                .iter()
+                .zip(&brushed.pixels)
+                .any(|(a, b)| (*a - *b).abs().max_element() > 0.05),
+            "the highlight changes shape"
+        );
     }
 
     #[test]
@@ -5367,6 +5469,8 @@ mod tests {
             round: material.round,
             wear: material.wear,
             rough_var: material.rough_var,
+            aniso: material.aniso,
+            brush: material.brush,
         }
     }
 

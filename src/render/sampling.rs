@@ -242,6 +242,68 @@ pub fn ggx_vndf_pdf(n: Vec3, v: Vec3, h: Vec3, l: Vec3, alpha: f32) -> f32 {
     ggx_d(n.dot(h), alpha) * smith_g1(nv, alpha) / (4.0 * nv)
 }
 
+/// Brush frame of an anisotropic surface (Bob's): `t`, the rough direction,
+/// runs around vertical faces (grooves run up them) and along x on flat tops
+/// and bottoms; `bt` is the brush direction before projection (zero = the
+/// default frame).
+pub fn brush_frame(n: Vec3, bt: Vec3) -> (Vec3, Vec3) {
+    let c = Vec3::Z.cross(n);
+    let t = c + Vec3::new(0.3, 0.0, 0.0) * (1.0 - c.length() * 5.0).max(0.0);
+    let projected = bt - n * bt.dot(n);
+    let t = if projected.length() > 1e-9 { projected } else { t };
+    let t = (t - n * t.dot(n)).normalize_or(Vec3::X);
+    (t, n.cross(t))
+}
+
+/// Anisotropic GGX (Bob's `aniso_dg`): the normal distribution D(h) and Smith
+/// G1(v), with alpha `a / asp` along the brush frame's `t` and `a * asp`
+/// along `b`.
+pub fn aniso_dg(n: Vec3, h: Vec3, v: Vec3, a: f32, asp: f32, bt: Vec3) -> (f32, f32) {
+    let (t, b) = brush_frame(n, bt);
+    let (ax, ay) = ((a / asp).min(1.0), a * asp);
+    let (hx, hy, hz) = (h.dot(t) / ax, h.dot(b) / ay, n.dot(h));
+    let k = hx * hx + hy * hy + hz * hz;
+    let vz = n.dot(v);
+    let (vx, vy) = (v.dot(t) * ax, v.dot(b) * ay);
+    (
+        1.0 / (PI * ax * ay * k * k + 1e-30),
+        2.0 * vz / (vz + (vx * vx + vy * vy + vz * vz).sqrt()),
+    )
+}
+
+/// An anisotropic GGX half-vector visible from `v` (Heitz's VNDF sampling
+/// with `ax` along `t` and `ay` along `b`), Bob's `ggx_sample_vndf`.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_ggx_vndf_aniso(
+    n: Vec3,
+    t: Vec3,
+    b: Vec3,
+    v: Vec3,
+    ax: f32,
+    ay: f32,
+    u1: f32,
+    u2: f32,
+) -> Vec3 {
+    let vh = Vec3::new(ax * v.dot(t), ay * v.dot(b), v.dot(n).max(1e-6)).normalize_or(Vec3::Z);
+    let lensq = vh.x * vh.x + vh.y * vh.y;
+    let t1 = if lensq > 0.0 {
+        Vec3::new(-vh.y, vh.x, 0.0) / lensq.sqrt()
+    } else {
+        Vec3::X
+    };
+    let t2 = vh.cross(t1);
+    let r = u1.max(0.0).sqrt();
+    let phi = TAU * u2;
+    let p1 = r * phi.cos();
+    let s = 0.5 * (1.0 + vh.z);
+    let p2 = (1.0 - s) * (1.0 - p1 * p1).max(0.0).sqrt() + s * r * phi.sin();
+    let nh = t1 * p1
+        + t2 * p2
+        + vh * (1.0 - p1 * p1 - p2 * p2).max(0.0).sqrt();
+    let ne = Vec3::new(ax * nh.x, ay * nh.y, nh.z.max(0.0)).normalize_or(Vec3::Z);
+    (t * ne.x + b * ne.y + n * ne.z).normalize_or(n)
+}
+
 /// Smith masking-shadowing for one direction (Schlick-GGX with the height
 /// correlated k = alpha / 2... the standard GGX k = alpha^2 / 2 form).
 pub fn smith_g1(n_dot_v: f32, alpha: f32) -> f32 {
@@ -493,6 +555,81 @@ mod tests {
             assert!(
                 (integral - accepted).abs() < 5.0 * se + 1e-3,
                 "{v:?} alpha {alpha}: integral {integral} vs accepted {accepted} (se {se})"
+            );
+        }
+    }
+
+    #[test]
+    fn aniso_dg_is_isotropic_at_asp_one() {
+        let n = Vec3::Z;
+        let mut rng = Rng::new(31);
+        for _ in 0..200 {
+            let v = uniform_hemisphere(n, rng.f32(), rng.f32());
+            let h = uniform_hemisphere(n, rng.f32(), rng.f32());
+            let a = 0.02 + rng.f32() * 0.8;
+            let (d, g1) = aniso_dg(n, h, v, a, 1.0, Vec3::new(0.3, 0.2, 0.0));
+            let (d0, g10) = (ggx_d(n.dot(h), a), smith_g1(n.dot(v), a));
+            assert!((d - d0).abs() < 1e-4 * d0.max(1.0), "{d} vs {d0}");
+            assert!((g1 - g10).abs() < 1e-4, "{g1} vs {g10}");
+        }
+    }
+
+    #[test]
+    fn aniso_vndf_pdf_matches_the_sampler() {
+        // As the isotropic test: the integral of the pdf over the hemisphere
+        // (uniform quadrature) is the fraction of samples whose reflection
+        // stays above the surface.
+        let n = Vec3::Z;
+        let mut rng = Rng::new(23);
+        let brush = Vec3::new(0.2, 0.1, 0.0);
+        for (v, a, asp) in [
+            (Vec3::Z, 0.3f32, 0.5f32),
+            (Vec3::new(0.6, 0.0, 0.8).normalize(), 0.2, 0.3),
+            (Vec3::new(0.9, 0.1, 0.3).normalize(), 0.5, 0.7),
+        ] {
+            let (t, b) = brush_frame(n, brush);
+            let (ax, ay) = ((a / asp).min(1.0), a * asp);
+            let pdf = |v: Vec3, l: Vec3| -> f32 {
+                if n.dot(l) <= 0.0 {
+                    return 0.0;
+                }
+                let h = (v + l).normalize_or_zero();
+                if h == Vec3::ZERO || v.dot(h) <= 0.0 {
+                    return 0.0;
+                }
+                let (d, g1) = aniso_dg(n, h, v, a, asp, brush);
+                d * g1 / (4.0 * n.dot(v).max(1e-4))
+            };
+            let count = 100_000;
+            let mut sum = 0.0f64;
+            let mut sum2 = 0.0f64;
+            for _ in 0..count {
+                let l = uniform_hemisphere(n, rng.f32(), rng.f32());
+                let value = (2.0 * PI as f64) * pdf(v, l) as f64;
+                sum += value;
+                sum2 += value * value;
+            }
+            let integral = sum / count as f64;
+            let se = ((sum2 / count as f64 - integral * integral) / count as f64).sqrt();
+            let accepted = (0..count)
+                .filter(|_| {
+                    let h = sample_ggx_vndf_aniso(
+                        n,
+                        t,
+                        b,
+                        v,
+                        ax,
+                        ay,
+                        rng.f32(),
+                        rng.f32(),
+                    );
+                    ((-v).reflect(h)).z > 0.0
+                })
+                .count() as f64
+                / count as f64;
+            assert!(
+                (integral - accepted).abs() < 5.0 * se + 1e-3,
+                "{v:?} a {a} asp {asp}: integral {integral} vs accepted {accepted} (se {se})"
             );
         }
     }
