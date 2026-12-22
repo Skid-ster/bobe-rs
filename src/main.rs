@@ -61,7 +61,7 @@ shapes      box(w, d=w, h=d, z0=, at=, rot=)   centred in X/Y; z0= sets the bott
             thread(r_minor, r_major=1.15*r_minor, pitch=0.3*r_minor, turns=4, segs=28)
                                           screw thread, also spelled helix
             plane(sx=1, sy=sx, t=0.001)    thin slab
-            load(path, yup=false)          an OBJ or STL mesh from disk; also import
+            load(path, yup=false)          an OBJ, STL, GLB or 3MF mesh from disk; also import
             arc_tube(center, rx, rz=rx, start=-90, end=90, r=0.08, segs=)
                                           a tube along an elliptical arc
             terrain(sx=10, sy=sx, height=sx*0.2, res=128, seed=, octaves=6,
@@ -181,7 +181,7 @@ cli         bobers eval script.pipe                    build and print part chec
             bobers eval script.pipe --out-dir out --variant "w=2"   out/script_0.glb
             bobers render script.pipe --out out.png   eval that needs a picture output
             print(...) clearance(a, b)                write to the JSON "log"
-            bobers inspect file.obj|file.stl           load a mesh and print its checks
+            bobers inspect file.obj|file.stl|file.glb|file.3mf   load a mesh and print its checks
             bobers spec [topic]                        this text, or one section
 "##;
 
@@ -216,15 +216,17 @@ fn run(args: &[String]) -> Result<(), String> {
             let Some(path) = args.get(1) else {
                 return Err("inspect needs a file".into());
             };
-            let geometry = bobe_rs::import::load_mesh(path)?;
-            let part = Part {
-                name: Some(path.clone()),
-                geometry,
-                material: Material::default(),
-                group: None,
-                shared: None,
-            };
-            println!("{}", part_summary(&part, 0));
+            let imported = bobe_rs::import::load_parts(path)?;
+            for (index, imported) in imported.into_iter().enumerate() {
+                let part = Part {
+                    name: Some(imported.name),
+                    geometry: imported.geometry,
+                    material: imported.material,
+                    group: None,
+                    shared: None,
+                };
+                println!("{}", part_summary(&part, index));
+            }
             Ok(())
         }
         "help" | "-h" | "--help" => {
@@ -245,7 +247,7 @@ fn print_help() {
     println!("usage:");
     println!("  bobers eval <script.pipe>... [options]");
     println!("  bobers render <script.pipe>... --out out.png [options]");
-    println!("  bobers inspect <file.obj|file.stl>   load a mesh and print its checks");
+    println!("  bobers inspect <file.obj|file.stl|file.glb|file.3mf>   load a mesh and print its checks");
     println!("  bobers spec [topic]   print the supported subset grammar");
     println!("  bobers help           this text");
     println!();
@@ -1302,6 +1304,31 @@ mod tests {
         assert!(run(&args).is_err());
         let args = ["inspect".to_string()];
         assert!(run(&args).is_err());
+    }
+
+    #[test]
+    fn inspect_reads_a_glb_and_refuses_step_with_the_reason() {
+        let dir = std::env::temp_dir().join(format!("bobe-inspect-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = Part {
+            name: Some("box".into()),
+            geometry: bobe_rs::geom::box_mesh(1.0, 1.0, 1.0, None),
+            material: Material::default(),
+            group: None,
+            shared: None,
+        };
+        let glb = dir.join("box.glb");
+        std::fs::write(&glb, bobe_rs::export::glb::export_glb(&[part])).unwrap();
+        let args = ["inspect".to_string(), glb.to_string_lossy().into_owned()];
+        assert!(run(&args).is_ok());
+
+        // STEP is refused with the reason, not a generic format error.
+        let step = dir.join("part.step");
+        std::fs::write(&step, "ISO-10303-21;").unwrap();
+        let args = ["inspect".to_string(), step.to_string_lossy().into_owned()];
+        let error = run(&args).unwrap_err();
+        assert!(error.contains("CAD kernel"), "{error}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

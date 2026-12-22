@@ -1184,7 +1184,7 @@ impl Evaluator {
                 self.placed(geom::box_mesh(sx, sy, t, None), &map, call.span)
             }
             "load" | "import" => {
-                // Bob's load("file.obj|.stl", yup=): an OBJ or STL mesh from disk.
+                // Bob's load("file.obj|.stl", yup=), also reading GLB and 3MF.
                 let map = bind(call, &["path"], &["path", "file", "yup", "z0", "at", "rot"])?;
                 let Some((expr, span)) = map.get("path").or_else(|| map.get("file")) else {
                     return Err(EvalError::new("load: missing path string", call.span));
@@ -1199,12 +1199,9 @@ impl Evaluator {
                         ))
                     }
                 };
-                let mut geometry =
-                    crate::import::load_mesh(&path).map_err(|error| EvalError::new(error, *span))?;
-                if self.bool_optional(&map, "yup")?.unwrap_or(false) {
-                    // Y-up to Z-up as Bob's load(yup=true) does: (x, y, z) -> (x, -z, y).
-                    geometry.transform(Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2));
-                }
+                let yup = self.bool_optional(&map, "yup")?.unwrap_or(false);
+                let geometry = crate::import::load_mesh_yup(&path, yup)
+                    .map_err(|error| EvalError::new(error, *span))?;
                 self.placed(geometry, &map, call.span)
             }
             "terrain" => {
@@ -6413,6 +6410,24 @@ mod tests {
         // Placement keywords apply as they do to every shape.
         let out = eval_src(&format!("m = load(\"{script_path}\", z0=2)")).unwrap();
         assert_eq!(out.parts[0].geometry.bounds().unwrap().0.z, 2.0);
+        // A GLB loads too: its Y-up is already turned to Z-up, so yup= does
+        // not turn it a second time.
+        let glb_path = dir.join("box.glb");
+        let part = Part {
+            name: Some("box".into()),
+            geometry: crate::geom::box_mesh(1.0, 2.0, 3.0, Some(0.0)),
+            material: Material::default(),
+            group: None,
+            shared: None,
+        };
+        std::fs::write(&glb_path, crate::export::glb::export_glb(&[part])).unwrap();
+        let glb_path = glb_path.to_string_lossy().replace('\\', "/");
+        let out = eval_src(&format!("m = load(\"{glb_path}\")")).unwrap();
+        let (min, max) = out.parts[0].geometry.bounds().unwrap();
+        assert_eq!((min, max), (Vec3::new(-0.5, -1.0, 0.0), Vec3::new(0.5, 1.0, 3.0)));
+        let out = eval_src(&format!("m = load(\"{glb_path}\", yup=true)")).unwrap();
+        let (min, _) = out.parts[0].geometry.bounds().unwrap();
+        assert_eq!(min, Vec3::new(-0.5, -1.0, 0.0));
         // A path that is not a string, and a file that is not there.
         let err = eval_src("m = load(1)").unwrap_err();
         assert!(err.to_string().contains("path must be a string"), "{err}");

@@ -8,8 +8,8 @@ primitives (box, cylinder, cone, sphere, icosphere, torus, tube, revolve), mesh
 transforms/concatenation/materials, boolean operations (union, cut, intersect), edge bevels on
 convex solids, the sheet operations (shell, solidify, Catmull-Clark subsurf), mirror/array/radial
 patterns, align/on placement, the math builtins, splines and shading controls, the runtime names
-(`units`, `del`, `t`/`frame`/`frames`/`fps`), `--set`/`--variant` splicing, OBJ + STL import
-and OBJ + GLB export
+(`units`, `del`, `t`/`frame`/`frames`/`fps`), `--set`/`--variant` splicing, OBJ + STL + GLB +
+3MF import and OBJ + GLB export
 (with `group()` producing a real glTF node hierarchy), a CPU path tracer with a BVH, lights,
 camera, world and PNG output, plus a Roblox animation surface: R6/R15 rigs, joint posing with
 Roblox easing, KeyframeSequence JSON export and multi-frame rendering (numbered PNGs, GIF,
@@ -27,7 +27,8 @@ y4m), with the geometry checks Bob-style tools report.
   `text3d`, `gear`, `thread`, `plane`, `arc_tube` and `terrain`, with Bob's defaults,
   `axis=x|y|z`, `z0=`, `at=` and `rot=`. Sculta's shape names work too: `cube`, `uvsphere`,
   `lathe`, `ngon`, `tube_cyl`, `prism`, `text`, `helix`. `load("file.obj")` (alias `import`)
-  reads an OBJ or STL mesh from disk, `yup=true` rotating Y-up into Z-up.
+  reads an OBJ, STL, GLB or 3MF mesh from disk, `yup=true` rotating a Y-up OBJ/STL into Z-up
+  (a GLB is already turned from glTF's Y-up; a 3MF is Z-up).
 - Operations: `move`, `rot`, `scale`, `add` (boolean union), `union`, `cut`,
   `intersect` (true booleans, all taking `at=`), `join` (plain merge), `bevel` (and `fillet`,
   the same cut with a rounded default), `shell`/`solidify`, `offset`, `deform` (bend, twist,
@@ -56,9 +57,10 @@ y4m), with the geometry checks Bob-style tools report.
   `sun`, `camera`, `world`/`sky`, `ground` and `render` (size, samples, bounces,
   clamp, exposure, seed, threads, tonemap). `group(...)` tags the parts
   it names and builds a real glTF node hierarchy in the GLB.
-- Export: OBJ with normals, binary glTF 2.0 (GLB) with metallic-roughness materials,
-  group nodes and shared instance meshes, Roblox `KeyframeSequence` JSON for a pose clip,
-  and PNG/GIF/y4m renders of the scene.
+- Export: OBJ with normals, binary glTF 2.0 (GLB) with metallic-roughness materials (alpha,
+  emission, transmission/ior, clearcoat and sheen as glTF extensions), embedded colour,
+  roughness and normal maps, group nodes and shared instance meshes, Roblox
+  `KeyframeSequence` JSON for a pose clip, and PNG/GIF/y4m renders of the scene.
 - Per-part checks printed on every build: welded vertex/triangle counts, watertightness,
   boundary and non-manifold edges, shell count, bounding box, volume and genus. Edges are
   paired by direction, so a closed but inconsistently wound mesh is not watertight.
@@ -143,7 +145,7 @@ shapes      box(w, d=w, h=d, z0=, at=, rot=)   centred in X/Y; z0= sets the bott
             thread(r_minor, r_major=1.15*r_minor, pitch=0.3*r_minor, turns=4, segs=28)
                                           screw thread, also spelled helix
             plane(sx=1, sy=sx, t=0.001)    thin slab
-            load(path, yup=false)          an OBJ or STL mesh from disk; also import
+            load(path, yup=false)          an OBJ, STL, GLB or 3MF mesh from disk; also import
             arc_tube(center, rx, rz=rx, start=-90, end=90, r=0.08, segs=)
                                           a tube along an elliptical arc
             terrain(sx=10, sy=sx, height=sx*0.2, res=128, seed=, octaves=6,
@@ -378,14 +380,14 @@ child of its group node.
 ## Test output
 
 ```
-running 372 tests
+running 382 tests
 ...
-test result: ok. 363 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out
+test result: ok. 373 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out
 
 Running unittests src\main.rs
-running 12 tests
-............
-test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+running 13 tests
+.............
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
 Running tests\cli.rs
 running 13 tests
@@ -430,7 +432,8 @@ the depth guard, comprehension variables, def forms, error positions), every pri
 (vertex/triangle counts, closedness, volume, crease normals), transforms and appends,evaluation (variables, arithmetic and Bob's list/string operators, short-circuiting,
 ternaries, indexing, `def` defaults/recursion/shadowing, comprehensions, both recursion
 guards, materials, all error classes), both exporters (OBJ face offsets; GLB header/chunks,
-Y-up conversion, material dedupe, sRGB-to-linear), booleans: a `Geometry` <-> `MeshGL`
+Y-up conversion, material dedupe, sRGB-to-linear, the material extensions, and the packed
+roughness/normal maps), booleans: a `Geometry` <-> `MeshGL`
 round trip, hand-checked cut/union/intersect volumes, a drilled box and a mug with a unioned
 handle (both genus 1), a cut that splits into two shells, disjoint union/intersection, unit
 normals after a boolean, and a deterministic property test over random box pairs asserting
@@ -454,7 +457,13 @@ and `extrude2d` holes through the evaluator. Import has its own tests: an OBJ bo
 quads, negative indices and `v/vt/vn` tokens, our own OBJ export round-tripped, a concave
 ngon ear-clipped, ASCII and binary STL, the weld tolerance scaling with the model, and the
 errors (a missing file, an unknown extension, a face past the vertex list, a non-finite
-coordinate); the evaluator checks `load`/`import` with `yup=` and `z0=`. The strict outline
+coordinate). The GLB/3MF readers are pinned too: our own GLB export round-tripped exactly
+(positions, normals, faces and the material fields), group-node placement, a foreign GLB
+with TRS nodes, a strip and a material, the material extensions round-tripped, a 3MF build
+tree with components, units and basematerials, and the container errors (a truncated GLB,
+an external buffer, a non-zip 3MF, a missing model part) plus the STEP refusal; the
+evaluator checks `load`/`import` with `yup=`, `z0=` and a GLB (where `yup=` does not turn it
+twice). The strict outline
 check is tested on a bowtie outline (an error, or built with a warning under `--no-strict`),
 a crossing hole, a crossing revolve profile joined to the axis, and clean rings, with the
 CLI flag itself driven end to end. The geometry queries are checked too: `volume`/`bbox`,
@@ -984,7 +993,7 @@ bobe-rs/
   src/bevel.rs        edge selection, the convex chamfer/round cut and the general
                       boolean-cutter path
   src/eval.rs         evaluator, argument binding, materials, scene commands
-  src/import.rs       OBJ and STL mesh readers (`load()`, `bobers inspect`)
+  src/import.rs       OBJ, STL, GLB and 3MF mesh readers (`load()`, `bobers inspect`)
   src/export/obj.rs   OBJ writer
   src/export/glb.rs   GLB (binary glTF 2.0) writer
   src/export/gif.rs   GIF89a writer for rendered frames
@@ -1017,7 +1026,8 @@ bobe-rs/
   tests/e2e.rs        end-to-end tests
 ```
 
-Dependencies: `glam` for vector math, `serde_json` for the GLB JSON, `manifold-rust`
+Dependencies: `glam` for vector math, `serde_json` for the GLB JSON, `zip` (deflate only)
+for 3MF's zip container, `manifold-rust`
 0.19.10 for boolean geometry, `rayon` + `png` for the renderer, `sobol_burley` for the QMC
 sampler, and `oidn` for `--denoise` (Intel Open Image Denoise is Apache-2.0; the crate is
 MIT and pinned to its 2.5.1 git tag because the crates.io package is missing files its
@@ -1054,7 +1064,10 @@ The project itself is MIT licensed.
   part casts a soft, half-strength shadow instead of an opaque one. Opaque surfaces still
   block exactly, and transmissive ones now pass what their interface does not reflect
   (tinted by the material colour on entry, Bob's `pass_through`).
-  The maps are renderer inputs: GLB still embeds only the colour map.
+  GLB carries all three maps: the colour map as `baseColorTexture`, the roughness map
+  packed into a `metallicRoughnessTexture`'s G channel (the factor becomes 1, as the
+  renderer lets the map replace the roughness), and the bump map as a tangent-space
+  `normalTexture` whose scale is `bump=`.
 - Procedural shaders (`part | shader("checker", color2=, scale=, bump=)` or `mat(shader=)`) are
   Bob's patterns, ported from his source: checker, noise, marble, wood, gradient, brick,
   voronoi, wave, stripes, alpine, windows and ripple, in the part's object space, with his
@@ -1172,9 +1185,16 @@ The project itself is MIT licensed.
   box-projected per vertex (the dominant normal axis picks the plane), so a boolean that
   rebuilds a mesh loses the channel and it is regenerated. Group
   nodes and inst sharing are GLB-only (OBJ writes flat objects).
+  GLB import reads the binary container's embedded buffer, triangle primitives (lists,
+  strips, fans) and the material fields above; a `.gltf` with external buffers and sparse
+  accessors are refused with a message. 3MF import reads the core model: mesh objects,
+  components, build items with transforms, the unit (converted to metres) and
+  basematerials colours; the production/material extensions (per-triangle colours,
+  texture coordinates, beams) are not carried.
 - CLI parity is partial. A `--variant` with `--out` keeps bobeRS's numbered
-  outputs instead of Bob's batch error, and `inspect` reads OBJ and STL only
-  (no GLB/3MF/STEP).
+  outputs instead of Bob's batch error. `inspect` and `load(...)` read OBJ, STL, GLB and
+  3MF; STEP is refused with the reason (its trimmed B-rep surfaces need a CAD kernel, and
+  Bob's own `load()` reads OBJ/STL only too).
   The JSON carries the material name (`material`) plus bobeRS's `surface` object of
   colour/metallic/roughness (bobeRS's own field, kept exact); Bob's numbers use
   his compact rounding (4 significant digits, written as briefly as they read
@@ -1196,5 +1216,6 @@ The project itself is MIT licensed.
    markers are best effort, and the Animator itself still only evaluates the track in
    Run/Play mode. IK and physics have no Bob counterpart to port (his animation is the
    `@anim` frame sweep), so they are not planned as parity work.
-4. **CLI parity, remaining**: `inspect` for the formats
-   Bob reads beyond OBJ/STL (GLB/3MF/STEP), and strict outline validation.
+4. **CLI parity, remaining**: Bob's `faces` is the polygon count while bobeRS reports
+   triangles (the parity harness flags it), and the textual JSON edges (exponent
+   notation, key order).
