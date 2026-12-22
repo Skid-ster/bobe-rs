@@ -8,8 +8,8 @@ primitives (box, cylinder, cone, sphere, icosphere, torus, tube, revolve), mesh
 transforms/concatenation/materials, boolean operations (union, cut, intersect), edge bevels on
 convex solids, the sheet operations (shell, solidify, Catmull-Clark subsurf), mirror/array/radial
 patterns, align/on placement, the math builtins, splines and shading controls, the runtime names
-(`units`, `del`, `t`/`frame`/`frames`/`fps`), `--set`/`--variant` splicing, OBJ + STL import
-and OBJ + GLB export
+(`units`, `del`, `t`/`frame`/`frames`/`fps`), `--set`/`--variant` splicing, OBJ + STL + GLB +
+3MF import and OBJ + GLB export
 (with `group()` producing a real glTF node hierarchy), a CPU path tracer with a BVH, lights,
 camera, world and PNG output, plus a Roblox animation surface: R6/R15 rigs, joint posing with
 Roblox easing, KeyframeSequence JSON export and multi-frame rendering (numbered PNGs, GIF,
@@ -27,7 +27,8 @@ y4m), with the geometry checks Bob-style tools report.
   `text3d`, `gear`, `thread`, `plane`, `arc_tube` and `terrain`, with Bob's defaults,
   `axis=x|y|z`, `z0=`, `at=` and `rot=`. Sculta's shape names work too: `cube`, `uvsphere`,
   `lathe`, `ngon`, `tube_cyl`, `prism`, `text`, `helix`. `load("file.obj")` (alias `import`)
-  reads an OBJ or STL mesh from disk, `yup=true` rotating Y-up into Z-up.
+  reads an OBJ, STL, GLB or 3MF mesh from disk, `yup=true` rotating a Y-up OBJ/STL into Z-up
+  (a GLB is already turned from glTF's Y-up; a 3MF is Z-up).
 - Operations: `move`, `rot`, `scale`, `add` (boolean union), `union`, `cut`,
   `intersect` (true booleans, all taking `at=`), `join` (plain merge), `bevel` (and `fillet`,
   the same cut with a rounded default), `shell`/`solidify`, `offset`, `deform` (bend, twist,
@@ -143,7 +144,7 @@ shapes      box(w, d=w, h=d, z0=, at=, rot=)   centred in X/Y; z0= sets the bott
             thread(r_minor, r_major=1.15*r_minor, pitch=0.3*r_minor, turns=4, segs=28)
                                           screw thread, also spelled helix
             plane(sx=1, sy=sx, t=0.001)    thin slab
-            load(path, yup=false)          an OBJ or STL mesh from disk; also import
+            load(path, yup=false)          an OBJ, STL, GLB or 3MF mesh from disk; also import
             arc_tube(center, rx, rz=rx, start=-90, end=90, r=0.08, segs=)
                                           a tube along an elliptical arc
             terrain(sx=10, sy=sx, height=sx*0.2, res=128, seed=, octaves=6,
@@ -981,7 +982,7 @@ bobe-rs/
   src/bevel.rs        edge selection, the convex chamfer/round cut and the general
                       boolean-cutter path
   src/eval.rs         evaluator, argument binding, materials, scene commands
-  src/import.rs       OBJ and STL mesh readers (`load()`, `bobers inspect`)
+  src/import.rs       OBJ, STL, GLB and 3MF mesh readers (`load()`, `bobers inspect`)
   src/export/obj.rs   OBJ writer
   src/export/glb.rs   GLB (binary glTF 2.0) writer
   src/export/gif.rs   GIF89a writer for rendered frames
@@ -1014,7 +1015,8 @@ bobe-rs/
   tests/e2e.rs        end-to-end tests
 ```
 
-Dependencies: `glam` for vector math, `serde_json` for the GLB JSON, `manifold-rust`
+Dependencies: `glam` for vector math, `serde_json` for the GLB JSON, `zip` (deflate only)
+for 3MF's zip container, `manifold-rust`
 0.19.10 for boolean geometry, `rayon` + `png` for the renderer, `sobol_burley` for the QMC
 sampler, and `oidn` for `--denoise` (Intel Open Image Denoise is Apache-2.0; the crate is
 MIT and pinned to its 2.5.1 git tag because the crates.io package is missing files its
@@ -1167,8 +1169,9 @@ The project itself is MIT licensed.
   rebuilds a mesh loses the channel and it is regenerated. Group
   nodes and inst sharing are GLB-only (OBJ writes flat objects).
 - CLI parity is partial. A `--variant` with `--out` keeps bobeRS's numbered
-  outputs instead of Bob's batch error, and `inspect` reads OBJ and STL only
-  (no GLB/3MF/STEP).
+  outputs instead of Bob's batch error. `inspect` and `load(...)` read OBJ, STL, GLB and
+  3MF; STEP is refused with the reason (its trimmed B-rep surfaces need a CAD kernel, and
+  Bob's own `load()` reads OBJ/STL only too).
   The JSON carries the material name (`material`) plus bobeRS's `surface` object of
   colour/metallic/roughness (bobeRS's own field, kept exact); Bob's numbers use
   his compact rounding (4 significant digits, written as briefly as they read
@@ -1188,5 +1191,5 @@ The project itself is MIT licensed.
    `KeyframeSequence` representation for them, and its Animator only runs in Run/Play mode.
    IK and physics have no Bob counterpart to port (his animation is the `@anim` frame
    sweep), so they are not planned as parity work.
-4. **CLI parity, remaining**: `inspect` for the formats
-   Bob reads beyond OBJ/STL (GLB/3MF/STEP), and strict outline validation.
+4. **CLI parity, remaining**: `inspect` now reads GLB and 3MF (and refuses STEP with the
+   reason); the rest is the last CLI corners.
