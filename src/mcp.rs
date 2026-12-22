@@ -22,7 +22,7 @@ use rmcp::{schemars, tool, tool_router, transport::stdio, ServiceExt};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::anim::{self, Clip, CurveKind, Easing, EasingDirection, EasingStyle, Rig};
+use crate::anim::{self, Clip, CurveKind, Easing, EasingDirection, EasingStyle, Keyframe, Rig};
 use crate::export::glb;
 use crate::{eval, lexer, parser};
 
@@ -551,7 +551,10 @@ pub fn pose_clip(args: &ClipArgs) -> Result<String, String> {
     let clip = build_clip(args)?;
     let text = clip.to_json();
     if let Some(bridge) = bridge() {
-        bridge.publish(&text);
+        // The plugin gets a baked copy: a KeyframeSequence cannot carry
+        // CurveAnimation curves, so they are sampled into its keyframes.
+        let rig = rig_of(&args.rig)?;
+        bridge.publish(&studio_clip_json(&clip, &rig));
     }
     match &args.path {
         Some(path) => {
@@ -568,9 +571,102 @@ pub fn pose_clip(args: &ClipArgs) -> Result<String, String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Studio baking: what the plugin receives
+// ---------------------------------------------------------------------------
+
+/// The longest clip the bridge bakes (seconds): a stray marker far past the
+/// animation must not turn into minutes of dense keyframes.
+const MAX_BAKE_SECONDS: f64 = 120.0;
+
+/// The fps the Studio bridge bakes at: the clip's own rate, clamped to a
+/// sane 1..120 (the default when the field is missing or invalid is 30).
+fn bake_rate(clip: &Clip) -> f64 {
+    if clip.fps.is_finite() && (1.0..=120.0).contains(&clip.fps) {
+        clip.fps
+    } else {
+        30.0
+    }
+}
+
+/// The last time any channel of the clip has a value, capped at
+/// [`MAX_BAKE_SECONDS`].
+fn clip_end(clip: &Clip) -> f64 {
+    let mut end = 0.0f64;
+    for key in &clip.keys {
+        end = end.max(key.time);
+    }
+    for curve in clip.curves.iter().chain(&clip.face_tracks) {
+        for key in &curve.keys {
+            end = end.max(key.time);
+        }
+    }
+    for marker in &clip.markers {
+        end = end.max(marker.time);
+    }
+    end.max(0.0).min(MAX_BAKE_SECONDS)
+}
+
+/// Whether a clip has anything a `KeyframeSequence` can play.
+fn has_animation_channels(clip: &Clip) -> bool {
+    !clip.keys.is_empty() || clip.curves.iter().any(|curve| !curve.keys.is_empty())
+}
+
+/// Bake a clip into dense linear keyframes: every part is sampled at a fixed
+/// fps through the same interpolation [`Clip::sample_quat`] and
+/// [`Clip::sample_position`] use (pose keys with their easing, curve overrides
+/// on top), so a `KeyframeSequence` - which cannot carry curves - still plays
+/// them. The curves are dropped from the result (they are in the keys now);
+/// markers and face tracks stay, since Roblox animations cannot key face
+/// controls and the Studio plugin drives `FaceControls` itself.
+pub fn bake_for_studio(clip: &Clip, rig: &Rig) -> Clip {
+    let rate = bake_rate(clip);
+    let end = clip_end(clip);
+    let step = 1.0 / rate;
+    let mut times = Vec::new();
+    let mut t = 0.0;
+    while t < end - 1e-9 {
+        times.push(t);
+        t += step;
+    }
+    times.push(end);
+
+    let mut baked = clip.clone();
+    baked.keys.clear();
+    baked.curves.clear();
+    baked.notes = Some(format!(
+        "baked for the Studio bridge at {rate} fps: pose keys and curves sampled into {} keyframes; face tracks stay JSON-only",
+        times.len()
+    ));
+    for (index, time) in times.iter().enumerate() {
+        let mut root = rig.pose_tree();
+        let mut names = Vec::new();
+        root.walk(&mut |node| names.push(node.name.clone()));
+        for name in &names {
+            if let Some(node) = root.find_mut(name) {
+                let rotation = clip.sample_quat(name, *time);
+                let position = clip.sample_position(name, *time);
+                node.set_pose(anim::quat_to_euler(rotation), position, Easing::LINEAR);
+            }
+        }
+        baked.keys.push(Keyframe { time: *time, name: format!("Bake{index}"), root });
+    }
+    baked
+}
+
+/// The JSON the Studio plugin receives: a clip with animation channels baked
+/// into dense keyframes; a clip with nothing to bake (markers or face tracks
+/// only) is served as authored.
+pub fn studio_clip_json(clip: &Clip, rig: &Rig) -> String {
+    if has_animation_channels(clip) {
+        bake_for_studio(clip, rig).to_json()
+    } else {
+        clip.to_json()
+    }
+}
+
 /// The rig as a skinned GLB with smooth weights, for Blender.
-pub fn export_rig_glb(args: &RigGlbArgs) -> Result<String, String> {
-    let rig = rig_of(&args.rig)?;
+pub fn export_rig_glb(args: &RigGlbArgs) -> Result<String, String> {    let rig = rig_of(&args.rig)?;
     if let Some(scale) = args.part_scale {
         if !scale.is_finite() || scale <= 0.0 {
             return Err("part_scale must be above 0".into());
@@ -744,6 +840,91 @@ mod tests {
             dir: None,
         });
         assert!(build_clip(&args).unwrap_err().contains("no joint `Nope`"));
+    }
+
+    #[test]
+    fn the_bridge_clip_bakes_curves_and_easing_into_keyframes() {
+        let rig = Rig::r6();
+        let mut clip = Clip::new();
+        clip.rig = Some("R6".into());
+        clip.fps = 30.0;
+        clip.length = 1.0;
+        clip.looped = true;
+        clip.key_part(0.0, "Right Arm", [0.0, 0.0, 0.0], None, Easing::LINEAR, Some(rig.pose_tree()));
+        clip.key_part(
+            1.0,
+            "Right Arm",
+            [80.0, 0.0, 0.0],
+            None,
+            Easing { style: EasingStyle::Quad, direction: EasingDirection::In },
+            Some(rig.pose_tree()),
+        );
+        clip.curve_mut("Head", CurveKind::Rotation).key_mut(0.0).value = vec![0.0, 0.0, 0.0, 1.0];
+        clip.curve_mut("Head", CurveKind::Rotation).key_mut(0.5).value =
+            vec![0.0, 0.0, 0.382_683_43, 0.923_879_5];
+        clip.curve_mut("Torso", CurveKind::Position).key_mut(0.0).value = vec![0.0, 0.0, 0.0];
+        clip.curve_mut("Torso", CurveKind::Position).key_mut(1.0).value = vec![0.0, 1.0, 0.0];
+        clip.face_mut("JawDrop").key_mut(0.0).value = vec![0.0];
+        clip.face_mut("JawDrop").key_mut(1.0).value = vec![1.0];
+        clip.add_marker(0.5, "footstep", 2.0);
+
+        let baked = bake_for_studio(&clip, &rig);
+        assert!(baked.curves.is_empty(), "curves are sampled into the keys");
+        assert_eq!(baked.face_tracks.len(), 1, "face tracks cannot be keyed: kept for the plugin");
+        assert_eq!(baked.markers.len(), 1);
+        assert!(baked.looped);
+        assert_eq!(baked.rig.as_deref(), Some("R6"));
+        assert_eq!(baked.fps, 30.0);
+        assert_eq!(baked.keys.len(), 31, "0..=1 s at 30 fps");
+        assert_eq!(baked.keys[0].time, 0.0);
+        assert_eq!(baked.keys[30].time, 1.0);
+        for key in &baked.keys {
+            let mut nodes = 0;
+            key.root.walk(&mut |node| {
+                nodes += 1;
+                assert_eq!(node.easing, Easing::LINEAR, "baked keys interpolate linearly");
+            });
+            assert_eq!(nodes, 7, "a full R6 tree per key");
+        }
+        // The dense keys reproduce the source sampling: the eased pose and
+        // the curve overrides.
+        for t in [0.1, 0.25, 0.5, 0.75, 0.95] {
+            let expected = clip.sample_quat("Right Arm", t);
+            let got = baked.sample_quat("Right Arm", t);
+            assert!(expected.angle_between(got) < 0.02, "arm at {t}: {expected:?} vs {got:?}");
+            let expected = clip.sample_quat("Head", t);
+            let got = baked.sample_quat("Head", t);
+            assert!(expected.angle_between(got) < 0.02, "head at {t}: {expected:?} vs {got:?}");
+            let expected = clip.sample_position("Torso", t);
+            let got = baked.sample_position("Torso", t);
+            for axis in 0..3 {
+                assert!(
+                    (expected[axis] - got[axis]).abs() < 0.02,
+                    "torso at {t}: {expected:?} vs {got:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_clips_with_animation_channels_are_baked_for_the_bridge() {
+        let rig = Rig::r6();
+        // A marker-only clip stays as authored: there is nothing to bake.
+        let mut markers = Clip::new();
+        markers.add_marker(0.5, "event", 1.0);
+        assert_eq!(studio_clip_json(&markers, &rig), markers.to_json());
+        // A pose clip is baked: dense linear keys at the clip's own fps.
+        let mut clip = Clip::new();
+        clip.fps = 10.0;
+        clip.key_part(0.0, "Head", [0.0, 0.0, 0.0], None, Easing::LINEAR, Some(rig.pose_tree()));
+        clip.key_part(0.3, "Head", [30.0, 0.0, 0.0], None, Easing::LINEAR, Some(rig.pose_tree()));
+        let text = studio_clip_json(&clip, &rig);
+        let parsed = Clip::from_json(&text).expect("the baked JSON still parses");
+        assert_eq!(parsed.keys.len(), 4, "0, 0.1, 0.2 and 0.3 s at 10 fps");
+        for key in &parsed.keys {
+            assert!(key.root.find("Head").is_some(), "every part is keyed at every tick");
+        }
+        assert!(parsed.notes.unwrap().contains("baked"), "the bake is documented in the notes");
     }
 
     /// One HTTP/1.1 exchange with the bridge: (status line and headers, body).
