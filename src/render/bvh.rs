@@ -268,20 +268,31 @@ impl Bvh {
         best
     }
 
-    /// Whether anything blocks the ray before `t_max` (shadow rays).
+    /// The transmittance along the ray up to `t_max`: every triangle it crosses
+    /// multiplies in `through` (a blended or transmissive surface passes part
+    /// of a shadow ray), and the walk stops once a surface returns zero
+    /// (opaque) or the product is negligible. The product commutes, so the
+    /// traversal order does not matter.
     #[inline]
-    pub fn occluded(&self, origin: Vec3, dir: Vec3, t_max: f32) -> bool {
+    pub fn transmit(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        t_max: f32,
+        mut through: impl FnMut(&Triangle) -> Vec3,
+    ) -> Vec3 {
         if self.nodes.is_empty() {
-            return false;
+            return Vec3::ONE;
         }
         let origin = Vec3A::from(origin);
         let dir = Vec3A::from(dir);
         let inv = dir.recip();
+        let mut transmittance = Vec3::ONE;
         let mut stack = [StackEntry { node: 0, t: 0.0 }; STACK];
         let mut depth = 1;
         match slab(&self.nodes[0], origin, inv, t_max) {
             Some(t) => stack[0] = StackEntry { node: 0, t },
-            None => return false,
+            None => return transmittance,
         }
         while depth > 0 {
             depth -= 1;
@@ -290,11 +301,12 @@ impl Bvh {
             if node.count > 0 {
                 let start = node.left as usize;
                 for &slot in &self.order[start..start + node.count as usize] {
-                    if self.triangles[slot as usize]
-                        .intersect_a(origin, dir, 1e-4, t_max)
-                        .is_some()
-                    {
-                        return true;
+                    let triangle = &self.triangles[slot as usize];
+                    if triangle.intersect_a(origin, dir, 1e-4, t_max).is_some() {
+                        transmittance *= through(triangle);
+                        if transmittance.max_element() < 1e-3 {
+                            return transmittance;
+                        }
                     }
                 }
             } else {
@@ -323,7 +335,7 @@ impl Bvh {
                 }
             }
         }
-        false
+        transmittance
     }
 }
 
@@ -516,11 +528,24 @@ mod tests {
     }
 
     #[test]
-    fn occluded_stops_at_any_hit() {
+    fn transmit_multiplies_every_surface_crossed() {
+        // Two triangles in the ray's way, each passing half: the product is a
+        // quarter (the order of the traversal does not matter).
         let bvh = Bvh::new(quad());
-        assert!(bvh.occluded(Vec3::new(0.0, 0.0, 2.0), -Vec3::Z, f32::INFINITY));
-        assert!(!bvh.occluded(Vec3::new(0.0, 0.0, 2.0), -Vec3::Z, 1.0));
-        assert!(!bvh.occluded(Vec3::new(3.0, 0.0, 2.0), -Vec3::Z, f32::INFINITY));
+        let origin = Vec3::new(0.0, 0.0, 2.0);
+        let half = bvh.transmit(origin, -Vec3::Z, f32::INFINITY, |_| Vec3::splat(0.5));
+        assert_eq!(half, Vec3::splat(0.25));
+        // An opaque surface ends the walk at zero.
+        let blocked = bvh.transmit(origin, -Vec3::Z, f32::INFINITY, |triangle| {
+            if triangle.material == 0 { Vec3::splat(0.5) } else { Vec3::ZERO }
+        });
+        assert_eq!(blocked, Vec3::ZERO);
+        // A ray that misses passes everything.
+        let miss = bvh.transmit(Vec3::new(3.0, 0.0, 2.0), -Vec3::Z, f32::INFINITY, |_| Vec3::ZERO);
+        assert_eq!(miss, Vec3::ONE);
+        // Out of range is not crossed.
+        let short = bvh.transmit(origin, -Vec3::Z, 1.0, |_| Vec3::ZERO);
+        assert_eq!(short, Vec3::ONE);
     }
 
     #[test]

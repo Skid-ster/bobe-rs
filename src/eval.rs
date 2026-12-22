@@ -69,6 +69,26 @@ pub struct Material {
     pub snow: f32,
     /// Rounded-edge shading radius (0 = sharp edges).
     pub round: f32,
+    /// Use marks 0..1: smudges dull the gloss and tone in patches, with a fine
+    /// grain that tilts the normal (Bob's `wear=`).
+    pub wear: f32,
+    /// Uneven gloss 0..1: patches of higher roughness from smooth noise
+    /// (Bob's `rough_var=`).
+    pub rough_var: f32,
+    /// Brushed metal 0..1 (Bob's `aniso=`) and the groove direction
+    /// (`brush=`): 0 along the height, 1 spun round the vertical axis,
+    /// 2 sunburst out from it.
+    pub aniso: f32,
+    pub brush: u8,
+    /// Grime 0..1 in crevices and corners, from a short occlusion ray
+    /// (Bob's `dirt=`).
+    pub dirt: f32,
+    /// Subsurface scattering: the weight 0..1 of the random walk that
+    /// replaces part of the diffuse lobe, the mean free path per channel in
+    /// metres, and the walk's colour (zero = the material colour).
+    pub subsurface: f32,
+    pub sss_radius: [f32; 3],
+    pub sss_color: [f32; 3],
 }
 
 impl Default for Material {
@@ -103,6 +123,14 @@ impl Default for Material {
             shader_scale: 4.0,
             lit: 0.0,
             snow: 0.0,
+            wear: 0.0,
+            rough_var: 0.0,
+            aniso: 0.0,
+            brush: 0,
+            dirt: 0.0,
+            subsurface: 0.0,
+            sss_radius: [0.003, 0.0015, 0.001],
+            sss_color: [0.0, 0.0, 0.0],
         }
     }
 }
@@ -2223,6 +2251,10 @@ impl Evaluator {
                         "texture", "rough_tex", "bump_tex", "tscale", // stored: the maps and their tile size
                         "bump", "shader", "color2", "scale", "lit", "snow", // stored: the shader
                         "round", // stored: rounded-edge shading radius
+                        "wear", "rough_var", // stored: surface finish
+                        "aniso", "brush", // stored: brushed-metal grooves
+                        "dirt", // stored: grime in crevices
+                        "subsurface", "sss_radius", "sss_color", // stored: the random walk
                         "depth", "faces", // checked, not stored
                     ],
                 )?;
@@ -2264,6 +2296,25 @@ impl Evaluator {
                             mesh.material.name = name.clone();
                         }
                         other => mesh.material.color = parse_color(other, *span)?,
+                    }
+                }
+                // Bob's shader preset (lang.rt `apply_material`): a shader= naming
+                // the alpine or windows pattern applies that shader's named preset
+                // first, so its colours, scale, bump and glow are set. Explicit
+                // arguments below still override it. A non-string is ignored, as
+                // Bob ignores it.
+                let shader_name = match map.get("shader") {
+                    Some((expr, _)) => match self.eval_expr(expr)? {
+                        Value::Str(name) | Value::Sym(name) => Some(name),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                if let Some(name) = &shader_name {
+                    if matches!(name.as_str(), "alpine" | "windows") {
+                        if let Some(preset) = material_preset(name) {
+                            mesh.material = preset;
+                        }
                     }
                 }
                 if let Some((expr, span)) = map.get("color") {
@@ -2358,11 +2409,8 @@ impl Evaluator {
                 if let Some(tscale) = self.num_optional(&map, "tscale")? {
                     mesh.material.tscale = tscale.max(1e-3) as f32;
                 }
-                if let Some((expr, _)) = map.get("shader") {
-                    match self.eval_expr(expr)? {
-                        Value::Str(name) | Value::Sym(name) => mesh.material.shader = name,
-                        _ => {}
-                    }
+                if let Some(name) = shader_name {
+                    mesh.material.shader = name;
                 }
                 if let Some((expr, span)) = map.get("color2") {
                     let value = self.eval_expr(expr)?;
@@ -2379,6 +2427,63 @@ impl Evaluator {
                 }
                 if let Some(round) = self.num_optional(&map, "round")? {
                     mesh.material.round = round.max(0.0) as f32;
+                }
+                if let Some(wear) = self.num_optional(&map, "wear")? {
+                    mesh.material.wear = wear.clamp(0.0, 1.0) as f32;
+                }
+                if let Some(rough_var) = self.num_optional(&map, "rough_var")? {
+                    mesh.material.rough_var = rough_var.clamp(0.0, 1.0) as f32;
+                }
+                if let Some(aniso) = self.num_optional(&map, "aniso")? {
+                    mesh.material.aniso = aniso.clamp(0.0, 1.0) as f32;
+                }
+                if let Some(dirt) = self.num_optional(&map, "dirt")? {
+                    mesh.material.dirt = dirt.clamp(0.0, 1.0) as f32;
+                }
+                if let Some(subsurface) = self.num_optional(&map, "subsurface")? {
+                    mesh.material.subsurface = subsurface.clamp(0.0, 1.0) as f32;
+                }
+                if let Some((expr, span)) = map.get("sss_radius") {
+                    // A length, not a colour: one number is grey, a tuple is per channel.
+                    mesh.material.sss_radius = match self.eval_expr(expr)? {
+                        Value::Num(r) => [(r as f32).max(0.0); 3],
+                        Value::Tuple(items) | Value::List(items) if items.len() == 3 => {
+                            let mut radius = [0.0f32; 3];
+                            for (slot, item) in radius.iter_mut().zip(&items) {
+                                let Value::Num(r) = item else {
+                                    return Err(EvalError::new(
+                                        "sss_radius components must be numbers".to_string(),
+                                        *span,
+                                    ));
+                                };
+                                *slot = (*r as f32).max(0.0);
+                            }
+                            radius
+                        }
+                        other => {
+                            return Err(EvalError::new(
+                                format!(
+                                    "sss_radius= must be a number or (r,g,b), found {}",
+                                    other.type_name()
+                                ),
+                                *span,
+                            ));
+                        }
+                    };
+                }
+                if let Some((expr, span)) = map.get("sss_color") {
+                    let value = self.eval_expr(expr)?;
+                    mesh.material.sss_color = parse_color(&value, *span)?;
+                }
+                if let Some((expr, _)) = map.get("brush") {
+                    if let Value::Str(word) | Value::Sym(word) = self.eval_expr(expr)? {
+                        // Bob's words, exactly: anything else is the default frame.
+                        mesh.material.brush = match word.as_str() {
+                            "spun" => 1,
+                            "sunburst" => 2,
+                            _ => 0,
+                        };
+                    }
                 }
                 // Bob warns when a material name resolved to nothing and no
                 // keyword argument gave the material anything: it will look plain.
@@ -3756,6 +3861,8 @@ const SELECTOR_WORDS: &[&str] = &[
     "top", "bottom", "up", "down", "vertical", "horizontal", "top_rim", "bottom_rim",
     "outer_rim", "rim", "rims", "sharp", "convex", "concave", "all", "iso",
     "bend", "twist", "taper", "lattice", "curve",
+    // mat(brush=): the groove directions of a brushed metal.
+    "spun", "sunburst",
 ];
 
 /// Unit names `units(...)` accepts, in any case (Bob's `UNITS` list).
@@ -4000,6 +4107,7 @@ fn material_preset(name: &str) -> Option<Material> {
         let aluminium = has("aluminum") || has("aluminium");
         material.metallic = 1.0;
         material.roughness = if has("brushed") {
+            material.aniso = 0.8;
             0.35
         } else if has("chrome") {
             0.05
@@ -4033,6 +4141,9 @@ fn material_preset(name: &str) -> Option<Material> {
     } else if has("ceramic") || has("porcelain") {
         material.roughness = 0.15;
         material.color = [0.92, 0.91, 0.88];
+        // Porcelain lets light a millimetre or two in (Bob's preset).
+        material.subsurface = 1.0;
+        material.sss_radius = [0.002, 0.0013, 0.0009];
     } else if has("wood") || has("oak") || has("walnut") {
         material.roughness = 0.55;
         material.color =
@@ -4045,6 +4156,10 @@ fn material_preset(name: &str) -> Option<Material> {
         material.color = [0.93, 0.92, 0.9];
         material.shader = "marble".to_string();
         material.color2 = crate::render::sampling::linear_to_srgb(Vec3::new(0.35, 0.36, 0.4));
+        // Light goes a millimetre or so in: cast shadows stay crisp, their
+        // edges soften (Bob's preset).
+        material.subsurface = 0.6;
+        material.sss_radius = [0.0015, 0.0013, 0.0011];
     } else if has("concrete") || has("stone") {
         material.roughness = 0.85;
         material.color = [0.55, 0.54, 0.52];
@@ -5394,6 +5509,90 @@ mod tests {
         let out =
             eval_src("box(1, 1, 1) | mat(texture=\"a.png\", color=(0, 0, 1))").unwrap();
         assert_eq!(out.parts[0].material.color, [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn mat_shader_alpine_or_windows_loads_its_preset() {
+        // Bob (lang.rt `apply_material`): a shader= naming the alpine or windows
+        // pattern applies that preset first, so its colours, scale, bump and
+        // glow are set, and explicit arguments still override them.
+        let preset = |name: &str| {
+            eval_src(&format!("box(1, 1, 1) | mat(\"{name}\")")).unwrap().parts[0].material.clone()
+        };
+        for name in ["alpine", "windows"] {
+            let out = eval_src(&format!("box(1, 1, 1) | mat(shader=\"{name}\")")).unwrap();
+            let mut expected = preset(name);
+            expected.name = "default".to_string();
+            assert_eq!(out.parts[0].material, expected, "mat(shader=\"{name}\")");
+        }
+        // An explicit colour wins over the preset's (Bob applies the preset
+        // before color=).
+        let out =
+            eval_src("box(1, 1, 1) | mat(shader=\"alpine\", color=(1, 0, 0))").unwrap();
+        assert_eq!(out.parts[0].material.color, [1.0, 0.0, 0.0]);
+        // Any other shader name leaves the material settings alone.
+        let out = eval_src("box(1, 1, 1) | mat(shader=\"checker\")").unwrap();
+        let material = &out.parts[0].material;
+        assert_eq!(material.shader, "checker");
+        assert_eq!(material.roughness, 0.5);
+        assert_eq!(material.emission, 0.0);
+    }
+
+    #[test]
+    fn mat_carries_the_surface_finish() {
+        let out = eval_src("box(1, 1, 1) | mat(wear=0.4, rough_var=0.7, dirt=0.2)").unwrap();
+        let material = &out.parts[0].material;
+        assert!((material.wear - 0.4).abs() < 1e-6);
+        assert!((material.rough_var - 0.7).abs() < 1e-6);
+        assert!((material.dirt - 0.2).abs() < 1e-6);
+        // Defaults: no finish, and out-of-range values are clamped.
+        let out = eval_src("box(1, 1, 1) | mat(color=(1, 0, 0))").unwrap();
+        assert_eq!(out.parts[0].material.wear, 0.0);
+        assert_eq!(out.parts[0].material.rough_var, 0.0);
+        assert_eq!(out.parts[0].material.dirt, 0.0);
+        let out = eval_src("box(1, 1, 1) | mat(wear=2, rough_var=-1, dirt=3)").unwrap();
+        assert_eq!(out.parts[0].material.wear, 1.0);
+        assert_eq!(out.parts[0].material.rough_var, 0.0);
+        assert_eq!(out.parts[0].material.dirt, 1.0);
+    }
+
+    #[test]
+    fn mat_carries_the_brushed_finish() {
+        let out = eval_src("box(1, 1, 1) | mat(aniso=0.7, brush=spun)").unwrap();
+        let material = &out.parts[0].material;
+        assert!((material.aniso - 0.7).abs() < 1e-6);
+        assert_eq!(material.brush, 1);
+        let out = eval_src("box(1, 1, 1) | mat(brush=\"sunburst\")").unwrap();
+        assert_eq!(out.parts[0].material.brush, 2);
+        // Any other word is the default frame, as in Bob.
+        let out = eval_src("box(1, 1, 1) | mat(brush=\"diagonal\")").unwrap();
+        assert_eq!(out.parts[0].material.brush, 0);
+        // Bob's brushed-steel preset is anisotropic.
+        let out = eval_src("box(1, 1, 1) | mat(\"brushed steel\")").unwrap();
+        assert!(out.parts[0].material.aniso > 0.0);
+    }
+
+    #[test]
+    fn mat_carries_the_subsurface_fields() {
+        let out = eval_src(
+            "box(1, 1, 1) | mat(subsurface=0.5, sss_radius=0.01, sss_color=(1, 0.5, 0))",
+        )
+        .unwrap();
+        let material = &out.parts[0].material;
+        assert!((material.subsurface - 0.5).abs() < 1e-6);
+        assert_eq!(material.sss_radius, [0.01, 0.01, 0.01]);
+        assert_eq!(material.sss_color, [1.0, 0.5, 0.0]);
+        let out = eval_src("box(1, 1, 1) | mat(sss_radius=(0.002, 0.001, 0.0005))").unwrap();
+        assert_eq!(out.parts[0].material.sss_radius, [0.002, 0.001, 0.0005]);
+        // The porcelain and marble presets scatter light, as Bob's do.
+        let out = eval_src("box(1, 1, 1) | mat(\"ceramic\")").unwrap();
+        assert_eq!(out.parts[0].material.subsurface, 1.0);
+        let out = eval_src("box(1, 1, 1) | mat(\"marble\")").unwrap();
+        assert!(out.parts[0].material.subsurface > 0.0);
+        assert!(out.parts[0].material.subsurface < 1.0);
+        // Default: none.
+        let out = eval_src("box(1, 1, 1)").unwrap();
+        assert_eq!(out.parts[0].material.subsurface, 0.0);
     }
 
     #[test]

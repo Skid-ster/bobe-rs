@@ -34,6 +34,9 @@ use texture::Texture;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Surface {
     pub color: [f32; 3],
+    /// Opacity 0..1 (Bob's `alpha`): below one the surface is a stochastic
+    /// cutout/blend - a ray passes through with probability `1 - alpha`.
+    pub alpha: f32,
     pub metallic: f32,
     pub roughness: f32,
     pub emission: [f32; 3],
@@ -41,7 +44,11 @@ pub struct Surface {
     pub transmission: f32,
     pub ior: f32,
     pub clearcoat: f32,
+    /// The coat lobe's own roughness, and the sheen lobe's roughness and tint.
+    pub clearcoat_roughness: f32,
     pub sheen: f32,
+    pub sheen_roughness: f32,
+    pub sheen_color: [f32; 3],
     /// Image textures (PNG paths) modulating the colour, the roughness and
     /// the normal (a height map), and how many metres one tile covers.
     pub texture: Option<String>,
@@ -54,12 +61,31 @@ pub struct Surface {
     pub shader: Option<Shader>,
     /// Round the shading normal near hard edges as if they had this radius.
     pub round: f32,
+    /// Use marks 0..1: smudges dull the gloss, tone in patches and a fine
+    /// grain tilts the normal (Bob's `wear=`).
+    pub wear: f32,
+    /// Uneven gloss 0..1: patches of higher roughness from smooth noise
+    /// (Bob's `rough_var=`).
+    pub rough_var: f32,
+    /// Brushed metal 0..1 (Bob's `aniso=`) and the groove direction
+    /// (`brush=`: 0 along the height, 1 spun, 2 sunburst).
+    pub aniso: f32,
+    pub brush: u8,
+    /// Grime 0..1 in crevices (Bob's `dirt=`).
+    pub dirt: f32,
+    /// Subsurface scattering: weight 0..1, mean free path per channel (m)
+    /// and colour (sRGB; zero = the material colour), Bob's `subsurface=`,
+    /// `sss_radius=` and `sss_color=`.
+    pub subsurface: f32,
+    pub sss_radius: [f32; 3],
+    pub sss_color: [f32; 3],
 }
 
 impl Default for Surface {
     fn default() -> Self {
         Self {
             color: [0.8, 0.8, 0.8],
+            alpha: 1.0,
             metallic: 0.0,
             roughness: 0.5,
             emission: [0.0, 0.0, 0.0],
@@ -67,7 +93,10 @@ impl Default for Surface {
             transmission: 0.0,
             ior: 1.5,
             clearcoat: 0.0,
+            clearcoat_roughness: 0.03,
             sheen: 0.0,
+            sheen_roughness: 0.5,
+            sheen_color: [1.0, 1.0, 1.0],
             texture: None,
             rough_texture: None,
             bump_texture: None,
@@ -75,6 +104,14 @@ impl Default for Surface {
             bump: 0.0,
             shader: None,
             round: 0.0,
+            wear: 0.0,
+            rough_var: 0.0,
+            aniso: 0.0,
+            brush: 0,
+            dirt: 0.0,
+            subsurface: 0.0,
+            sss_radius: [0.003, 0.0015, 0.001],
+            sss_color: [0.0, 0.0, 0.0],
         }
     }
 }
@@ -517,6 +554,8 @@ fn alpha_of(roughness: f32) -> f32 {
 #[derive(Clone, Copy)]
 struct Material {
     albedo: Vec3,
+    /// Opacity 0..1: a ray passes through with probability `1 - opacity`.
+    opacity: f32,
     metallic: f32,
     /// `alpha_of(roughness)`, the GGX alpha.
     alpha: f32,
@@ -543,6 +582,11 @@ struct Material {
     bump: f32,
     /// The clearcoat share, kept so a roughness map can re-derive the alpha.
     clearcoat: f32,
+    /// The coat lobe's own GGX alpha (from `clearcoat_roughness=`).
+    coat_alpha: f32,
+    /// The sheen lobe's tint (linear) and roughness.
+    sheen_color: Vec3,
+    sheen_roughness: f32,
     /// The perceptual roughness, kept so the shaders can jitter it.
     roughness: f32,
     /// The procedural pattern, its second colour (linear) and the parameters
@@ -558,6 +602,24 @@ struct Material {
     half_height: f32,
     /// Rounded-edge shading radius (0 = sharp).
     round: f32,
+    /// Use marks and uneven gloss (0 = none), Bob's `wear=` and `rough_var=`.
+    wear: f32,
+    rough_var: f32,
+    /// Anisotropy: alpha along the brush frame's `t` is `a / asp`, along `b`
+    /// `a * asp` (1 = isotropic), the brush kind and the hit's brush direction.
+    asp: f32,
+    brush: u8,
+    bt: Vec3,
+    /// Grime in crevices 0..1 (Bob's `dirt=`).
+    dirt: f32,
+    /// Subsurface: weight 0..1, mean free path per channel, walk colour
+    /// (linear; zero = the albedo).
+    sss: f32,
+    sss_radius: Vec3,
+    sss_color: Vec3,
+    /// Plain Lambert only: the surface a subsurface walk leaves through
+    /// (Bob's `lam`), which has no specular lobe.
+    lambert: bool,
 }
 
 impl Material {
@@ -569,12 +631,9 @@ impl Material {
         let clearcoat = surface.clearcoat.clamp(0.0, 1.0);
         let emissive = sampling::srgb_to_linear(surface.emission);
         let emission_strength = surface.emission_strength.max(0.0);
-        // A clearcoat is a glossy dielectric layer: it sharpens the specular
-        // lobe and adds its own 4% Fresnel reflection over the base (an
-        // approximation of a real coat lobe, which would need a third sampled
-        // lobe).
-        let f0 = Vec3::splat(0.04).lerp(albedo, metallic)
-            + Vec3::splat(0.04) * (clearcoat * (1.0 - metallic));
+        // The coat is its own lobe over the base (Bob's coat): F0 is the
+        // base's only, the coat has a 4% Fresnel of its own.
+        let f0 = Vec3::splat(0.04).lerp(albedo, metallic);
         let slot = |path: &Option<String>| {
             path.as_ref()
                 .and_then(|path| textures.iter().position(|known| known == path))
@@ -583,10 +642,8 @@ impl Material {
         Self {
             albedo,
             metallic,
-            alpha: {
-                let base = alpha_of(roughness);
-                base + (alpha_of(0.03) - base) * clearcoat
-            },
+            alpha: alpha_of(roughness),
+            opacity: surface.alpha.clamp(0.0, 1.0),
             f0,
             // The opaque share of a partly transmissive surface.
             diffuse: (1.0 - metallic) / PI * (1.0 - transmission),
@@ -600,6 +657,9 @@ impl Material {
             uv_scale: 1.0 / surface.tscale.max(1e-3),
             bump: surface.bump,
             clearcoat,
+            coat_alpha: alpha_of(surface.clearcoat_roughness),
+            sheen_color: sampling::srgb_to_linear(surface.sheen_color),
+            sheen_roughness: surface.sheen_roughness.clamp(0.0, 1.0),
             roughness,
             shader: surface.shader,
             emissive,
@@ -607,6 +667,19 @@ impl Material {
             origin: Vec3::ZERO,
             half_height: 1.0,
             round: surface.round.max(0.0),
+            wear: surface.wear.clamp(0.0, 1.0),
+            rough_var: surface.rough_var.clamp(0.0, 1.0),
+            asp: {
+                let aniso = surface.aniso.clamp(0.0, 1.0);
+                if aniso <= 0.0 { 1.0 } else { (1.0 - 0.9 * aniso).sqrt() }
+            },
+            brush: surface.brush,
+            bt: Vec3::ZERO,
+            dirt: surface.dirt.clamp(0.0, 1.0),
+            sss: surface.subsurface.clamp(0.0, 1.0),
+            sss_radius: Vec3::from(surface.sss_radius).max(Vec3::splat(1e-7)),
+            sss_color: sampling::srgb_to_linear(surface.sss_color),
+            lambert: false,
         }
     }
 
@@ -617,10 +690,20 @@ impl Material {
         self.half_height = half_height.max(1e-6);
     }
 
-    /// The GGX alpha for `roughness`, with the clearcoat's sharp lobe mixed in.
+    /// The GGX alpha for `roughness` (the base lobe's).
     fn alpha_for(&self, roughness: f32) -> f32 {
-        let base = alpha_of(roughness);
-        base + (alpha_of(0.03) - base) * self.clearcoat
+        alpha_of(roughness)
+    }
+
+    /// The specular lobe's D(h) and G1(v) at `v`: isotropic GGX, or the
+    /// anisotropic one along the brush frame (Bob's `aniso_dg`, which uses the
+    /// plain squared roughness rather than the clearcoat-mixed alpha).
+    fn spec_dg(&self, n: Vec3, h: Vec3, v: Vec3) -> (f32, f32) {
+        if self.asp < 1.0 {
+            sampling::aniso_dg(n, h, v, self.roughness * self.roughness, self.asp, self.bt)
+        } else {
+            (sampling::ggx_d(n.dot(h), self.alpha), sampling::smith_g1(n.dot(v), self.alpha))
+        }
     }
 
     /// This material with its procedural shader and its colour, roughness and
@@ -665,6 +748,39 @@ impl Material {
             shaded.alpha = self.alpha_for(out.roughness);
             n = out.normal;
         }
+        // Bob's surface finish, after the pattern and before the photo maps:
+        // use marks, then uneven gloss.
+        let local = p - self.origin;
+        if self.wear > 0.0 {
+            let smudge = shader::fbm(local * 25.0 + Vec3::new(3.1, 7.7, 1.3), 4);
+            let gradient = shader::turn_gradient(shader::fbm_d(shader::turn(local) * 250.0, 3).1);
+            let tangent = gradient - n * gradient.dot(n);
+            // The fine grain fades once a pixel covers it (no moire far away).
+            let fade = (1.0 - footprint * 500.0).clamp(0.0, 1.0);
+            shaded.albedo *= 1.0 - 0.12 * self.wear * smudge;
+            shaded.roughness += self.wear * 0.25 * shader::smooth_range(0.4, 0.8, smudge);
+            n = (n - tangent * (self.wear * 0.02 * fade)).normalize_or(n);
+        }
+        if self.rough_var > 0.0 {
+            // Smudges a few cm across with finer streaks inside, on a lattice
+            // off the axes.
+            shaded.roughness += self.rough_var
+                * 0.3
+                * shader::smooth_range(0.3, 0.85, shader::fbm(shader::turn(local) * 30.0, 5));
+        }
+        if self.wear > 0.0 || self.rough_var > 0.0 {
+            shaded.alpha = self.alpha_for(shaded.roughness);
+        }
+        if self.asp < 1.0 {
+            // Spun grooves run round the part's vertical axis, sunburst out
+            // from it; the default frame runs up vertical faces.
+            let radial = Vec3::new(local.x, local.y, 0.0);
+            shaded.bt = match self.brush {
+                1 => radial,
+                2 => Vec3::Z.cross(radial),
+                _ => Vec3::ZERO,
+            };
+        }
         let uv = uv * self.uv_scale;
         if let Some(slot) = self.texture {
             shaded.albedo *= textures[slot as usize].sample(uv);
@@ -689,75 +805,131 @@ impl Material {
             }
         }
         // The albedo changed: the metal's F0 and the diffuse share follow it.
-        shaded.f0 = Vec3::splat(0.04).lerp(shaded.albedo, shaded.metallic)
-            + Vec3::splat(0.04) * (self.clearcoat * (1.0 - shaded.metallic));
-        shaded.diffuse = (1.0 - shaded.metallic) / PI * (1.0 - shaded.transmission);
+        shaded.sync();
         (shaded, n)
     }
 
-    /// The probability of picking the specular lobe when scattering at
-    /// `nv = n.v`: the two lobes' energies, the Fresnel reflectance versus the
-    /// (metalness-weighted) diffuse albedo. A metal is all specular, a
-    /// dielectric mostly diffuse at normal incidence and up to half specular
-    /// at grazing.
-    fn spec_probability(&self, nv: f32) -> f32 {
-        let specular = sampling::schlick(self.f0, nv).max_element();
-        let diffuse =
-            if self.metallic < 1.0 { self.albedo.max_element() * (1.0 - self.metallic) } else { 0.0 };
-        let total = specular + diffuse;
-        if total > 1e-8 { (specular / total).clamp(0.0, 1.0) } else { 1.0 }
+    /// Re-derive the dependent material values after the albedo or roughness
+    /// changed: the metal's F0, the diffuse share and the base GGX alpha.
+    fn sync(&mut self) {
+        self.f0 = Vec3::splat(0.04).lerp(self.albedo, self.metallic);
+        self.diffuse = (1.0 - self.metallic) / PI * (1.0 - self.transmission);
+        self.alpha = self.alpha_for(self.roughness);
     }
 
-    /// The solid-angle density of the combined BSDF at `l`: the lobe mixture
-    /// (GGX VNDF + cosine diffuse) weighted by the selection probabilities.
-    /// `l` must be above the shading normal.
+    /// The selection probabilities of the three lobes (diffuse, base
+    /// specular, coat) at `nv = n.v`, from their energies (Bob's
+    /// `lobe_probs`): a metal is mostly specular, a dielectric mostly diffuse
+    /// at normal incidence and up to half specular at grazing, and a coat
+    /// takes its own Fresnel-weighted share.
+    fn lobe_probabilities(&self, nv: f32) -> (f32, f32, f32) {
+        if self.lambert {
+            return (1.0, 0.0, 0.0);
+        }
+        let f0 = luminance(self.f0);
+        let fw = (1.0 - nv.clamp(0.0, 1.0)).powi(5);
+        let ws = f0 + (1.0 - f0) * fw;
+        let wd = (1.0 - self.metallic) * luminance(self.albedo);
+        let wc = self.clearcoat * (0.04 + 0.96 * fw);
+        let total = ws + wd + wc + 1e-6;
+        let ps = (ws / total).clamp(0.1, 0.95);
+        let pc = if self.clearcoat > 0.0 { (wc / total).clamp(0.05, 0.5) } else { 0.0 };
+        let pd = (1.0 - ps - pc).max(0.0);
+        (pd, ps, pc)
+    }
+
+    /// The solid-angle density of the specular lobe at `h` (the half vector of
+    /// `v` and the sampled direction), Bob's `ggx_pdf` with the anisotropic D
+    /// and G1 when brushed.
+    fn spec_pdf(&self, n: Vec3, h: Vec3, v: Vec3) -> f32 {
+        let nv = n.dot(v);
+        if nv <= 0.0 || n.dot(h) <= 0.0 || v.dot(h) <= 0.0 {
+            return 0.0;
+        }
+        let (d, g1) = self.spec_dg(n, h, v);
+        d * g1 / (4.0 * nv)
+    }
+
+    /// The coat lobe's solid-angle density at `h`: the same visible-normal
+    /// form with the coat's own alpha.
+    fn coat_pdf(&self, n: Vec3, h: Vec3, v: Vec3) -> f32 {
+        let nv = n.dot(v);
+        if nv <= 0.0 || n.dot(h) <= 0.0 || v.dot(h) <= 0.0 {
+            return 0.0;
+        }
+        sampling::ggx_d(n.dot(h), self.coat_alpha) * sampling::smith_g1(nv, self.coat_alpha)
+            / (4.0 * nv)
+    }
+
+    /// The solid-angle density of the combined BSDF at `l`: the three-lobe
+    /// mixture weighted by the selection probabilities. `l` must be above the
+    /// shading normal.
     fn bsdf_pdf(&self, n: Vec3, v: Vec3, l: Vec3) -> f32 {
         let nl = n.dot(l);
         if nl <= 0.0 {
             return 0.0;
         }
         let nv = n.dot(v).max(1e-4);
-        let p_spec = self.spec_probability(nv);
-        let mut pdf = 0.0;
-        if p_spec > 0.0 {
-            let h = (v + l).normalize_or_zero();
-            if h != Vec3::ZERO {
-                pdf += p_spec * sampling::ggx_vndf_pdf(n, v, h, l, self.alpha);
-            }
+        let (pd, ps, pc) = self.lobe_probabilities(nv);
+        let h = (v + l).normalize_or_zero();
+        if h == Vec3::ZERO {
+            return 0.0;
         }
-        if p_spec < 1.0 {
-            pdf += (1.0 - p_spec) * (nl / PI);
+        let mut pdf = pd * (nl / PI);
+        if ps > 0.0 {
+            pdf += ps * self.spec_pdf(n, h, v);
+        }
+        if pc > 0.0 {
+            pdf += pc * self.coat_pdf(n, h, v);
         }
         // The transmissive share is a delta lobe: at a finite direction only
         // the opaque share has density.
         pdf * (1.0 - self.transmission)
     }
 
-    /// The BSDF value at `l` (no cosine): the Lambertian lobe plus the GGX
-    /// microfacet lobe.
+    /// The BSDF value at `l` (no cosine): the Lambertian lobe, the GGX
+    /// microfacet lobe and the coat over them.
     fn eval(&self, n: Vec3, v: Vec3, l: Vec3) -> Vec3 {
         let opaque = 1.0 - self.transmission;
+        if self.lambert {
+            // The surface a subsurface walk leaves through: plain Lambert.
+            return self.albedo * (1.0 / PI);
+        }
+        let nv = n.dot(v).max(1e-4);
+        let nl = n.dot(l).max(1e-4);
+        let h = (v + l).normalize_or_zero();
+        let vh = if h == Vec3::ZERO { 0.0 } else { v.dot(h).max(0.0) };
         let mut brdf = Vec3::ZERO;
         if self.metallic < 1.0 {
             brdf += self.albedo * self.diffuse;
-            if self.sheen > 0.0 {
-                // A fabric sheen: a grazing lobe on top of the diffuse one.
-                // The cosine sampler covers it, so the estimator stays
-                // unbiased; only its variance sees the extra term.
-                let nv = n.dot(v).max(0.0);
-                brdf += self.albedo * (self.sheen * (1.0 - nv).powi(5) / PI);
-            }
         }
-        let h = (v + l).normalize_or_zero();
+        if self.sheen > 0.0 && h != Vec3::ZERO {
+            // A fabric sheen: Charlie's distribution with the sheen's own
+            // roughness and colour (bobeRS's extra fields; Bob's sheen is
+            // the plain (1 - v.h)^5 add).
+            let d = sampling::charlie_d(n.dot(h).max(1e-4), self.sheen_roughness);
+            brdf += self.sheen_color * (self.sheen * d * sampling::charlie_vis(nv, nl));
+        }
         if h != Vec3::ZERO {
-            let nv = n.dot(v).max(1e-4);
-            let nl = n.dot(l).max(1e-4);
-            let nh = n.dot(h).max(1e-4);
-            let vh = v.dot(h).max(0.0);
             let fresnel = sampling::schlick(self.f0, vh);
-            let d = sampling::ggx_d(nh, self.alpha);
-            let g = sampling::smith_g2(nv, nl, self.alpha);
+            let (d, g1v) = self.spec_dg(n, h, v);
+            let g = if self.asp < 1.0 {
+                g1v * self.spec_dg(n, h, l).1
+            } else {
+                sampling::smith_g2(nv, nl, self.alpha)
+            };
             brdf += fresnel * (d * g / (4.0 * nv * nl)) * opaque;
+            if self.clearcoat > 0.0 {
+                // The coat: a glossy dielectric layer over everything. It
+                // takes part of the light below it and adds its own 4%
+                // Fresnel reflection (Bob's coat lobe).
+                let fc = 0.04 + 0.96 * (1.0 - vh).powi(5);
+                let dc = sampling::ggx_d(n.dot(h), self.coat_alpha);
+                let gc = sampling::smith_g1(nv, self.coat_alpha)
+                    * sampling::smith_g1(nl, self.coat_alpha);
+                brdf = brdf * (1.0 - fc * self.clearcoat)
+                    + Vec3::splat(self.clearcoat * fc * dc * gc / (4.0 * nv * nl)) * opaque;
+            }
         }
         brdf
     }
@@ -781,30 +953,53 @@ impl Material {
         u2: f32,
     ) -> Option<(Vec3, Vec3, f32)> {
         let nv = n.dot(v).max(1e-4);
-        let p_spec = self.spec_probability(nv);
-        if p_spec > 0.0 && u_lobe < p_spec {
-            let h = sampling::sample_ggx_vndf(n, v, self.alpha, u1, u2);
+        let (pd, ps, pc) = self.lobe_probabilities(nv);
+        let l = if u_lobe < pd {
+            sampling::cosine_hemisphere(n, u1, u2)
+        } else if u_lobe < pd + ps {
+            let h = if self.asp < 1.0 {
+                let a = self.roughness * self.roughness;
+                let (t, b) = sampling::brush_frame(n, self.bt);
+                sampling::sample_ggx_vndf_aniso(
+                    n,
+                    t,
+                    b,
+                    v,
+                    (a / self.asp).min(1.0),
+                    a * self.asp,
+                    u1,
+                    u2,
+                )
+            } else {
+                sampling::sample_ggx_vndf(n, v, self.alpha, u1, u2)
+            };
             let l = (-v).reflect(h);
-            let nl = n.dot(l);
-            if nl <= 0.0 {
+            if n.dot(l) <= 0.0 {
                 return None;
             }
-            let pdf_spec = sampling::ggx_vndf_pdf(n, v, h, l, self.alpha);
-            let pdf = (p_spec * pdf_spec + (1.0 - p_spec) * (nl / PI)).max(1e-8);
-            Some((l, self.eval(n, v, l) * (nl / pdf), pdf))
+            l
         } else {
-            let l = sampling::cosine_hemisphere(n, u1, u2);
-            let nl = n.dot(l).max(1e-6);
-            let pdf_diffuse = nl / PI;
-            let h = (v + l).normalize_or_zero();
-            let pdf_spec = if p_spec > 0.0 {
-                sampling::ggx_vndf_pdf(n, v, h, l, self.alpha)
-            } else {
-                0.0
-            };
-            let pdf = ((1.0 - p_spec) * pdf_diffuse + p_spec * pdf_spec).max(1e-8);
-            Some((l, self.eval(n, v, l) * (nl / pdf), pdf))
+            let h = sampling::sample_ggx_vndf(n, v, self.coat_alpha, u1, u2);
+            let l = (-v).reflect(h);
+            if n.dot(l) <= 0.0 {
+                return None;
+            }
+            l
+        };
+        let nl = n.dot(l);
+        if nl <= 0.0 {
+            return None;
         }
+        let h = (v + l).normalize_or_zero();
+        let mut pdf = pd * (nl / PI);
+        if ps > 0.0 && h != Vec3::ZERO {
+            pdf += ps * self.spec_pdf(n, h, v);
+        }
+        if pc > 0.0 && h != Vec3::ZERO {
+            pdf += pc * self.coat_pdf(n, h, v);
+        }
+        let pdf = pdf.max(1e-8);
+        Some((l, self.eval(n, v, l) * (nl / pdf), pdf))
     }
 
     /// One sample of the smooth dielectric interface: Fresnel chooses between
@@ -1008,6 +1203,9 @@ struct PreparedLight {
     /// disk's emitted radiance (zero for a delta).
     cos_max: f32,
     le: Vec3,
+    /// Visible to camera rays: the world sun's disk is drawn (Bob's `camera`
+    /// flag), while a `light("sun")` is only sampled as a light.
+    camera_visible: bool,
 }
 
 fn prepare_light(light: &Light) -> PreparedLight {
@@ -1063,6 +1261,7 @@ fn prepare_light(light: &Light) -> PreparedLight {
         weight: light.power.max(0.0) * color.max_element().max(1e-6),
         cos_max,
         le,
+        camera_visible: false,
     }
 }
 
@@ -1472,6 +1671,102 @@ impl Prepared {
         1e-4 * (1.0 + p.length())
     }
 
+    /// The share of a shadow ray a surface passes: Bob's `pass_through`.
+    /// Opaque surfaces stop it (zero), a blend passes `1 - alpha`, and a
+    /// transmissive one passes what its interface does not reflect, tinted by
+    /// the material's colour as the light enters it.
+    fn shadow_through(&self, triangle: &Triangle, dir: Vec3) -> Vec3 {
+        let material = &self.materials[triangle.material as usize];
+        let alpha = material.opacity.clamp(0.0, 1.0);
+        let transmission = material.transmission.clamp(0.0, 1.0);
+        let metallic = material.metallic.clamp(0.0, 1.0);
+        let blend = alpha * transmission * (1.0 - metallic);
+        let clear = Vec3::splat(1.0 - alpha);
+        if blend <= 0.0 {
+            return clear;
+        }
+        let cos = triangle.face_normal().dot(dir);
+        let front = cos < 0.0;
+        let ior = material.ior.max(1.0001);
+        // bobeRS's Fresnel takes eta = eta_i / eta_t (Bob's convention is the
+        // inverse), so the front face is 1 / ior here.
+        let eta = if front { 1.0 / ior } else { ior };
+        let fresnel = sampling::fresnel_dielectric(cos.abs(), eta);
+        let tint = if front { material.albedo } else { Vec3::ONE };
+        clear + tint * (blend * (1.0 - fresnel))
+    }
+
+    /// Bob's random-walk subsurface scattering into the material under `p`:
+    /// enters through the surface (geometric normal `ng`, shading normal `n`,
+    /// viewer `wo`), scatters isotropically inside with the albedo inversion of
+    /// Chiang et al. 2016 (the walk's total albedo matches the material's),
+    /// one channel's distance chosen per step and weighted over all three. The
+    /// mean free path is `sss_radius`. Returns the exit point, its outward
+    /// geometric and shading normals, and the path weight; `None` if the walk
+    /// never leaves (absorbed).
+    fn walk<S: SampleSource>(
+        &self,
+        material: &Material,
+        p: Vec3,
+        ng: Vec3,
+        n: Vec3,
+        wo: Vec3,
+        sampler: &mut S,
+    ) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
+        let albedo = (if material.sss_color.max_element() > 0.0 {
+            material.sss_color
+        } else {
+            material.albedo
+        })
+        .clamp(Vec3::ZERO, Vec3::splat(0.999));
+        // Per channel: the extinction 1/radius and the scattering that makes
+        // the walk's albedo match (Chiang's fit).
+        let mut sigma_t = Vec3::ZERO;
+        let mut sigma_s = Vec3::ZERO;
+        for k in 0..3 {
+            let a = albedo[k];
+            let t = 1.0 / material.sss_radius[k].max(1e-7);
+            sigma_t[k] = t;
+            sigma_s[k] = t * (1.0 - (a * (-5.09406 + a * (2.61188 - a * 4.31805))).exp());
+        }
+        let ior = material.ior.max(1.0001);
+        // Diffuse light refracted in stays inside the critical cone, so it
+        // cannot skim along a curved surface and out again; the walk then
+        // returns about 1 - 0.2 (1 - albedo) of the albedo.
+        let mut weight = (Vec3::ONE
+            - Vec3::splat(sampling::fresnel_dielectric(n.dot(wo).max(0.0), ior)))
+            / (Vec3::splat(0.8) + Vec3::splat(0.2) * albedo.clamp(Vec3::ZERO, Vec3::ONE));
+        let (r1, r2) = sampler.pair();
+        let mut dir = sampling::cosine_hemisphere(-ng, r2 / (ior * ior), r1);
+        let mut origin = p - ng * (1e-5 * (1.0 + p.length()));
+        for _ in 0..256 {
+            let k = ((sampler.next() * 3.0) as usize).min(2);
+            let distance = -(1.0 - sampler.next()).ln() / sigma_t[k].max(1e-7);
+            let hit = self.bvh.intersect(origin, dir, distance);
+            let travelled = hit.as_ref().map_or(distance, |hit| hit.t);
+            let transmittance = (-sigma_t * travelled).exp();
+            let total = (transmittance.x + transmittance.y + transmittance.z).max(1e-30);
+            if let Some(hit) = hit {
+                let triangle = &self.bvh.triangles()[hit.triangle as usize];
+                let point = origin + dir * hit.t;
+                return Some((
+                    point,
+                    -hit.geometric_normal(triangle),
+                    -hit.normal(triangle, dir),
+                    weight * transmittance * (3.0 / total),
+                ));
+            }
+            let density = sigma_t * transmittance;
+            weight *= sigma_s * transmittance
+                * (3.0 / (density.x + density.y + density.z + 1e-300));
+            origin += dir * distance;
+            let z = 1.0 - 2.0 * sampler.next();
+            let (r, phi) = ((1.0 - z * z).max(0.0).sqrt(), TAU * sampler.next());
+            dir = Vec3::new(r * phi.cos(), r * phi.sin(), z);
+        }
+        None
+    }
+
     /// The shading normal of a hit, rounded near hard edges: within `radius`
     /// of an edge it turns toward the neighbouring face's normal, reaching the
     /// mean of the two on the edge itself (Bob's rounded edges).
@@ -1691,7 +1986,11 @@ impl Prepared {
         };
         // Distance travelled along the path, for the shaders' pixel footprint.
         let mut travel = 0.0f32;
-        for depth in 0..bounces {
+        // Consecutive alpha pass-throughs (Bob's guard): a stack of blended
+        // surfaces is not allowed to keep a path alive forever.
+        let mut passes = 0usize;
+        let mut depth = 0usize;
+        while depth < bounces {
             let geometry = self.bvh.intersect(ray.origin, ray.dir, 1e30);
             // Distance fog: attenuate the segment and add the in-scattered
             // colour (Bob's homogeneous or height fog). It is applied before
@@ -1737,6 +2036,21 @@ impl Prepared {
                 }
             }
             let Some(hit) = geometry else {
+                // The world sun's disk, drawn to the camera (Bob's `camera`
+                // flag): only at the first vertex, where no BSDF strategy
+                // could have sampled it, so its weight is one. It sits at
+                // infinity, on top of the sky.
+                if depth == 0 {
+                    for light in &self.lights {
+                        if light.camera_visible
+                            && matches!(light.kind, PreparedLightKind::Sun)
+                            && light.cos_max < 1.0
+                            && ray.dir.dot(light.dir) > light.cos_max
+                        {
+                            radiance += throughput * light.le;
+                        }
+                    }
+                }
                 // MIS against sky NEE (the same table density), except the
                 // camera ray, which is not part of any MIS pair.
                 let mut weight = 1.0;
@@ -1748,21 +2062,38 @@ impl Prepared {
                 break;
             };
             let triangle = &self.bvh.triangles()[hit.triangle as usize];
+            let base = &self.materials[triangle.material as usize];
+            let mut p = ray.at(hit.t);
+            travel += hit.t;
+            // Alpha cutout / blend (Bob's rule): with probability
+            // `1 - alpha` the surface is passed straight through. That is not
+            // a bounce, and it leaves emission and the denoiser guides for
+            // the surface behind it.
+            if base.opacity < 1.0 {
+                let passes_through =
+                    if base.opacity <= 0.0 { true } else { sampler.next() >= base.opacity };
+                if passes_through {
+                    if passes >= 64 {
+                        break;
+                    }
+                    passes += 1;
+                    ray = Ray { origin: p + ray.dir * self.bias(p), dir: ray.dir };
+                    continue;
+                }
+            }
+            passes = 0;
             if depth == 0 {
                 covered = true;
             }
-            let base = &self.materials[triangle.material as usize];
             let uv = hit.uv(triangle);
-            let p = ray.at(hit.t);
             last_p = p;
-            travel += hit.t;
             let n = self.rounded_normal(
                 triangle,
                 &hit,
                 hit.normal(triangle, ray.dir),
                 base.round,
             );
-            let ng = hit.geometric_normal(triangle);
+            let mut ng = hit.geometric_normal(triangle);
             if n.length_squared() < 0.5 {
                 break;
             }
@@ -1770,9 +2101,24 @@ impl Prepared {
             // roughness and normal they produce are the surface's.
             let footprint =
                 travel * self.camera.tan_half * 2.0 / self.height.max(1) as f32;
-            let (material, n) =
+            let (mut material, mut n) =
                 base.shade(&self.textures, uv, p, n, ray.dir, footprint);
-            let material = &material;
+            let mut v = -ray.dir;
+            let bias = self.bias(p);
+            // Dirt settles where the surface is hemmed in (Bob's dirt=): one
+            // short occlusion ray darkens and dulls crevices and corners.
+            if material.dirt > 0.0 && depth < 2 {
+                let reach = (material.half_height * 0.5).clamp(0.005, 0.2);
+                let (u1, u2) = sampler.pair();
+                let toward = sampling::cosine_hemisphere(n, u1, u2);
+                if let Some(block) = self.bvh.intersect(p + ng * bias, toward, reach) {
+                    let k = (material.dirt * 2.0 * (1.0 - block.t / reach)).min(1.0);
+                    material.albedo =
+                        material.albedo.lerp(material.albedo * Vec3::new(0.3, 0.26, 0.2), k);
+                    material.roughness += (1.0 - material.roughness) * k;
+                    material.sync();
+                }
+            }
             if first_hit {
                 // The denoiser's guides: the surface colour the camera sees
                 // (diffuse albedo, or F0 for metals) and the shading normal.
@@ -1785,8 +2131,6 @@ impl Prepared {
                 };
                 first_hit = false;
             }
-            let v = -ray.dir;
-            let bias = self.bias(p);
             if material.emission.max_element() > 0.0 {
                 // MIS against the emitter-sampling strategy at the previous
                 // vertex: a camera ray (depth 0) sees the emission as is.
@@ -1802,9 +2146,46 @@ impl Prepared {
                 }
                 radiance += clamp(throughput * material.emission * weight, depth);
             }
+            // Subsurface scattering (Bob's sss): a share of the diffuse
+            // energy enters the surface and random-walks to an exit point,
+            // where the path continues as a plain Lambert surface.
+            if material.sss > 0.0 && hit.front {
+                let share = (material.sss * (1.0 - material.metallic)).clamp(0.0, 1.0);
+                if sampler.next() < 0.5 * share {
+                    match self.walk(&material, p, ng, n, v, sampler) {
+                        Some((exit, exit_ng, exit_n, weight)) => {
+                            // Half the time it walks: weight two, so the
+                            // estimator is unbiased.
+                            throughput *= weight * 2.0;
+                            p = exit;
+                            ng = exit_ng;
+                            n = exit_n;
+                            v = exit_n;
+                            material.albedo = Vec3::ONE;
+                            material.metallic = 0.0;
+                            material.roughness = 1.0;
+                            material.transmission = 0.0;
+                            material.clearcoat = 0.0;
+                            material.sheen = 0.0;
+                            material.emission = Vec3::ZERO;
+                            material.lambert = true;
+                            material.sync();
+                        }
+                        None => break,
+                    }
+                } else {
+                    // What did not go in keeps only the gloss and the
+                    // non-subsurface share of the diffuse.
+                    material.albedo *= 1.0 - share;
+                    throughput *= 1.0 / (1.0 - 0.5 * share);
+                    material.sync();
+                }
+            }
+            last_p = p;
+            let bias = self.bias(p);
             if material.transmission < 1.0 {
                 radiance +=
-                    clamp(throughput * self.direct(p, n, v, material, bias, sampler), depth);
+                    clamp(throughput * self.direct(p, n, v, &material, bias, sampler), depth);
             } else {
                 // Keep the dimension slots aligned: the light sample is drawn
                 // and unused (a pure glass surface has no NEE).
@@ -1821,7 +2202,11 @@ impl Prepared {
             let u_lobe = sampler.next();
             let (u1, u2) = sampler.pair();
             let transmission = material.transmission;
-            let (next, weight, pdf, delta) = if transmission > 0.0 && u_lobe < transmission {
+            let (next, weight, pdf, delta) = if material.lambert {
+                // The walk's exit: a plain cosine-sampled Lambert surface.
+                let next = sampling::cosine_hemisphere(n, u1, u2);
+                (next, Vec3::ONE, n.dot(next).max(1e-6) / PI, false)
+            } else if transmission > 0.0 && u_lobe < transmission {
                 // The dielectric interface: smooth, so its pdf is a delta.
                 let (next, weight) = material.sample_glass(ng, ray.dir, hit.front, u1);
                 (next, weight / transmission, 0.0, true)
@@ -1866,6 +2251,7 @@ impl Prepared {
                 }
                 throughput /= q;
             }
+            depth += 1;
         }
         (radiance, covered)
     }
@@ -2021,16 +2407,19 @@ impl Prepared {
             return Vec3::ZERO;
         }
         let origin = p + n * bias;
-        let blocked = if distance.is_finite() {
-            self.bvh.occluded(origin, wi, distance - bias * 2.0)
+        let transmittance = if distance.is_finite() {
+            self.bvh.transmit(origin, wi, distance - bias * 2.0, |triangle| {
+                self.shadow_through(triangle, wi)
+            })
         } else {
-            self.bvh.occluded(origin, wi, 1e30)
+            self.bvh.transmit(origin, wi, 1e30, |triangle| self.shadow_through(triangle, wi))
         };
-        if blocked {
+        if transmittance.max_element() <= 0.0 {
             return Vec3::ZERO;
         }
 
         let mut contribution = material.eval(n, v, wi) * li * cos_surface / select;
+        contribution *= transmittance;
         if light_pdf > 0.0 {
             // MIS against the BSDF strategy, which samples the same light at
             // `wi` with the mixture density below.
@@ -2379,7 +2768,15 @@ fn prepare_scene(scene: &Scene, meshes: &[MeshSource<'_>]) -> Prepared {
             // scatters in, and it sets below the horizon.
             sun.color *= sky_transmittance(sky.physical, sky.sun_dir.z, 1.0)
                 * smooth_range(-0.03, 0.01, sky.sun_dir.z);
+            // The drawn disk is the same radiance the light samples: keep it
+            // in step with the tint.
+            let omega = TAU * (1.0 - sun.cos_max);
+            if omega > 1e-9 {
+                sun.le = sun.color * (sun.power / omega);
+            }
         }
+        // Only the world sun is drawn in camera rays, as in Bob.
+        sun.camera_visible = true;
         lights.push(sun);
     }
     // Bob's studio rig: on request, or when nothing lights the scene and the
@@ -2608,6 +3005,168 @@ mod tests {
             ..Light::default()
         });
         scene
+    }
+
+    #[test]
+    fn wear_and_rough_variation_shade_the_surface() {
+        let textures: [Texture; 0] = [];
+        let base = Surface { color: [0.6, 0.5, 0.4], roughness: 0.3, ..Surface::default() };
+        let plain = Material::prepare(&base, &[]);
+        let (unshaded, normal) =
+            plain.shade(&textures, Vec2::ZERO, Vec3::new(0.3, 0.2, 0.1), Vec3::Z, Vec3::NEG_Z, 0.0);
+        assert_eq!(unshaded.roughness, 0.3);
+        assert_eq!(normal, Vec3::Z);
+        // Wear dulls the gloss, tones the colour and tilts the normal.
+        let worn = Material::prepare(&Surface { wear: 1.0, ..base.clone() }, &[]);
+        let (shaded, tilted) =
+            worn.shade(&textures, Vec2::ZERO, Vec3::new(0.3, 0.2, 0.1), Vec3::Z, Vec3::NEG_Z, 0.0);
+        assert!(shaded.roughness > 0.3, "{}", shaded.roughness);
+        assert!(shaded.albedo.max_element() <= 0.6 + 1e-6, "{:?}", shaded.albedo);
+        assert!(tilted.dot(Vec3::Z) > 0.9 && tilted.length() > 0.999, "{tilted:?}");
+        assert_ne!(tilted, Vec3::Z, "the grain tilts the normal");
+        // The grain fades once a pixel covers it.
+        let (_, far) =
+            worn.shade(&textures, Vec2::ZERO, Vec3::new(0.3, 0.2, 0.1), Vec3::Z, Vec3::NEG_Z, 0.1);
+        assert_eq!(far, Vec3::Z, "a large footprint sees no grain");
+        // Uneven gloss raises the roughness somewhere and the GGX alpha follows.
+        let uneven = Material::prepare(&Surface { rough_var: 1.0, ..base }, &[]);
+        let mut raised = false;
+        for i in 0..20 {
+            let p = Vec3::new(i as f32 * 0.037, 0.11, 0.05);
+            let (shaded, _) =
+                uneven.shade(&textures, Vec2::ZERO, p, Vec3::Z, Vec3::NEG_Z, 0.0);
+            assert!((shaded.alpha - uneven.alpha_for(shaded.roughness)).abs() < 1e-6);
+            assert!(shaded.roughness >= 0.3);
+            raised |= shaded.roughness > 0.31;
+        }
+        assert!(raised, "the smudges must raise the roughness somewhere");
+    }
+
+    #[test]
+    fn anisotropy_stretches_the_metal_highlight() {
+        let scene = simple_scene();
+        let sphere = geom::sphere_mesh_rings(0.5, 24, 16);
+        let render = |aniso: f32| {
+            let surface = Surface {
+                color: [0.9, 0.9, 0.9],
+                metallic: 1.0,
+                roughness: 0.25,
+                aniso,
+                ..Surface::default()
+            };
+            render_scene(&scene, &[MeshSource { geometry: &sphere, surface }])
+        };
+        let plain = render(0.0);
+        let brushed = render(1.0);
+        let mean = |image: &Image| image.luma_stats().2;
+        assert!(
+            (mean(&plain) - mean(&brushed)).abs() < 0.1 * mean(&plain).max(0.05),
+            "energy is roughly kept: {} vs {}",
+            mean(&plain),
+            mean(&brushed)
+        );
+        assert!(
+            plain
+                .pixels
+                .iter()
+                .zip(&brushed.pixels)
+                .any(|(a, b)| (*a - *b).abs().max_element() > 0.05),
+            "the highlight changes shape"
+        );
+    }
+
+    #[test]
+    fn dirt_darkens_where_the_surface_is_hemmed_in() {
+        // An invisible (alpha 0) shell around the sphere still blocks its dirt
+        // rays from every side, so the whole surface is hemmed in: the grime
+        // darkens it and dulls the gloss.
+        let scene = simple_scene();
+        let mut scene = scene;
+        scene.camera = Camera {
+            eye: Vec3::new(1.2, -1.2, 0.8),
+            look: Vec3::ZERO,
+            fov: 40.0,
+            set: true,
+            ..Camera::default()
+        };
+        let shell = geom::box_mesh(1.06, 1.06, 1.06, Some(-0.53));
+        let sphere = geom::sphere_mesh_rings(0.5, 24, 16);
+        let render = |dirt: f32| {
+            render_scene(
+                &scene,
+                &[
+                    MeshSource {
+                        geometry: &shell,
+                        surface: Surface { alpha: 0.0, ..Surface::default() },
+                    },
+                    MeshSource {
+                        geometry: &sphere,
+                        surface: Surface {
+                            color: [0.8, 0.7, 0.6],
+                            roughness: 0.5,
+                            dirt,
+                            ..Surface::default()
+                        },
+                    },
+                ],
+            )
+        };
+        let clean = render(0.0);
+        let grimy = render(1.0);
+        let mean = |image: &Image| image.luma_stats().2;
+        assert!(
+            mean(&grimy) < 0.95 * mean(&clean),
+            "dirt darkens the enclosed surface: {} vs {}",
+            mean(&grimy),
+            mean(&clean)
+        );
+    }
+
+    #[test]
+    fn subsurface_carries_light_through_a_thin_part() {
+        // A sun behind a thin plate, the camera in front: without subsurface
+        // the front face is dark (the sun is behind it, its NEE is culled),
+        // with it the walk exits the back and gathers the sun there.
+        let mut scene = Scene::default();
+        scene.settings.width = 24;
+        scene.settings.height = 24;
+        scene.settings.spp = 8;
+        scene.settings.bounces = 3;
+        scene.settings.ground = false;
+        scene.world.strength = 0.0;
+        scene.world.set = true;
+        scene.world.sun_dir = -Vec3::Z; // the sun is behind the plate
+        scene.world.sun_strength = 3.0;
+        scene.world.sun_size = 0.0;
+        scene.camera = Camera {
+            eye: Vec3::new(0.0, 0.0, 3.0),
+            look: Vec3::ZERO,
+            fov: 40.0,
+            set: true,
+            ..Camera::default()
+        };
+        let plate = geom::box_mesh(2.0, 2.0, 0.02, Some(-0.01));
+        let render = |subsurface: f32| {
+            let surface = Surface {
+                color: [0.9, 0.9, 0.9],
+                roughness: 0.6,
+                subsurface,
+                sss_radius: [0.005; 3],
+                ..Surface::default()
+            };
+            render_scene(&scene, &[MeshSource { geometry: &plate, surface }])
+        };
+        let mean = |image: &Image| image.luma_stats().2;
+        let dark = render(0.0);
+        let glowing = render(1.0);
+        assert!(
+            mean(&glowing) > 3.0 * mean(&dark).max(1e-5),
+            "the walk lets light through: {} vs {}",
+            mean(&glowing),
+            mean(&dark)
+        );
+        // The walk is sampled from the same sequence: still deterministic.
+        assert_eq!(glowing.pixels, render(1.0).pixels);
     }
 
     #[test]
@@ -2939,6 +3498,189 @@ mod tests {
         assert!(inside.is_some(), "the disk is hit down its axis");
         let outside = prepared.intersect_lights(Vec3::ZERO, Vec3::X, 1e-4);
         assert!(outside.is_none(), "outside the cone there is nothing");
+    }
+
+    #[test]
+    fn a_camera_ray_draws_the_world_suns_disk() {
+        // Bob (render.rt): the world sun is a light with `camera` set, so a
+        // camera ray that misses geometry and points into its cone adds the
+        // disk's radiance on top of the sky. An explicit sun light is not
+        // camera-visible.
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.settings.width = 32;
+        scene.settings.height = 32;
+        scene.settings.spp = 2;
+        scene.world.strength = 0.0; // black sky: the disk is the only light
+        scene.world.sun_dir = Vec3::Z;
+        scene.world.sun_strength = 5.0;
+        scene.world.sun_size = 10.0;
+        scene.camera = Camera { eye: Vec3::ZERO, look: Vec3::Z, fov: 60.0, set: true, ..Camera::default() };
+        let prepared = prepare_scene(&scene, &[]);
+        let sun = prepared
+            .lights
+            .iter()
+            .find(|light| matches!(light.kind, PreparedLightKind::Sun))
+            .expect("the world sun is a light");
+        assert!(sun.camera_visible);
+        assert!(sun.le.max_element() > 1.0, "the disk has real radiance: {:?}", sun.le);
+        let image = prepared.render();
+        let at = |x: usize, y: usize| image.pixels[y * 32 + x];
+        let centre = at(16, 16);
+        assert!(
+            (centre - sun.le).abs().max_element() < sun.le.max_element() * 1e-3,
+            "the centre sees the disk: {centre:?} vs {:?}",
+            sun.le
+        );
+        let corner = at(0, 0);
+        assert!(corner.max_element() < 1e-4, "outside the cone the sky is black: {corner:?}");
+
+        // A `light("sun")` is not the world sun: the camera does not see it.
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.settings.width = 8;
+        scene.settings.height = 8;
+        scene.settings.spp = 4;
+        scene.world.strength = 0.0;
+        scene.camera = Camera { eye: Vec3::ZERO, look: Vec3::Z, fov: 60.0, set: true, ..Camera::default() };
+        scene.lights.push(Light {
+            kind: LightKind::Sun,
+            dir: Vec3::Z,
+            power: 50.0,
+            radius: 40.0,
+            ..Light::default()
+        });
+        let prepared = prepare_scene(&scene, &[]);
+        let image = prepared.render();
+        assert!(
+            image.pixels.iter().all(|p| p.max_element() < 1e-4),
+            "an explicit sun is not drawn in camera rays"
+        );
+    }
+
+    #[test]
+    fn alpha_zero_passes_the_camera_ray_through() {
+        // A fully transparent part is not there: alpha 0 always passes, so the
+        // image is the one without the part (up to the bias restart).
+        let mut scene = simple_scene();
+        // No auto ground: it sits under the lowest part, so the sphere would
+        // move it.
+        scene.settings.ground = false;
+        let sphere = geom::sphere_mesh_rings(0.5, 16, 12);
+        let plane = geom::box_mesh(6.0, 6.0, 0.05, Some(-0.05));
+        let plane_surface = Surface { color: [0.7, 0.7, 0.72], roughness: 0.8, ..Surface::default() };
+        let alone = render_scene(
+            &scene,
+            &[MeshSource { geometry: &plane, surface: plane_surface.clone() }],
+        );
+        let hidden = render_scene(
+            &scene,
+            &[
+                MeshSource {
+                    geometry: &sphere,
+                    surface: Surface { color: [0.9, 0.2, 0.2], roughness: 0.4, alpha: 0.0, ..Surface::default() },
+                },
+                MeshSource { geometry: &plane, surface: plane_surface.clone() },
+            ],
+        );
+        // Not bit-exact: the ray restarts one bias off the passed surface,
+        // which glossy shading can amplify per pixel - the means must agree.
+        let mean = |image: &Image| image.luma_stats().2;
+        assert!(
+            (mean(&alone) - mean(&hidden)).abs() < 1e-3 * mean(&alone),
+            "{} vs {}",
+            mean(&alone),
+            mean(&hidden)
+        );
+        // Opaque, the same sphere does block the plane.
+        let opaque = render_scene(
+            &scene,
+            &[
+                MeshSource {
+                    geometry: &sphere,
+                    surface: Surface { color: [0.9, 0.2, 0.2], roughness: 0.4, ..Surface::default() },
+                },
+                MeshSource { geometry: &plane, surface: plane_surface },
+            ],
+        );
+        assert!(
+            opaque.pixels.iter().zip(&alone.pixels).any(|(a, b)| (*a - *b).abs().max_element() > 0.05),
+            "the opaque sphere must change the image"
+        );
+    }
+
+    #[test]
+    fn blended_alpha_is_the_expected_mixture() {
+        // A wall that emits E around a black world: a camera ray either stops
+        // on it and sees E, or passes and sees nothing. So each pixel's mean
+        // is exactly alpha * E (the 64-point net stratifies the decision in
+        // 64ths), a zero-variance check of the blend weight.
+        let mut scene = Scene::default();
+        scene.settings.ground = false;
+        scene.settings.width = 8;
+        scene.settings.height = 8;
+        scene.settings.spp = 64;
+        scene.settings.bounces = 1;
+        scene.world.strength = 0.0;
+        // As if world() had been called: no studio rig in the dark scene.
+        scene.world.set = true;
+        // The camera sits inside the sphere so every ray crosses one surface.
+        scene.camera =
+            Camera { eye: Vec3::ZERO, look: Vec3::Z, fov: 60.0, set: true, ..Camera::default() };
+        let sphere = geom::sphere_mesh_rings(2.0, 24, 16);
+        let mean = |alpha: f32| {
+            let surface = Surface {
+                alpha,
+                emission: [1.0, 1.0, 1.0],
+                emission_strength: 2.0,
+                ..Surface::default()
+            };
+            render_scene(&scene, &[MeshSource { geometry: &sphere, surface }]).luma_stats().2
+        };
+        let full = mean(1.0);
+        assert!(full > 1.0, "the wall emits: {full}");
+        for alpha in [0.0, 0.25, 0.5, 0.75] {
+            let got = mean(alpha);
+            assert!(
+                (got - alpha * full).abs() < 1e-3 * full,
+                "alpha {alpha}: {got} vs {}",
+                alpha * full
+            );
+        }
+    }
+
+    #[test]
+    fn alpha_attenuates_shadow_rays() {
+        // A closed slab between the shading point and the light is crossed
+        // twice by the shadow ray, so a blend of alpha passes (1 - alpha)
+        // each time, as Bob's `pass_through` does.
+        let slab = geom::box_mesh(4.0, 4.0, 0.02, Some(1.0));
+        let lit = |alpha: f32| {
+            let mut scene = Scene::default();
+            scene.settings.ground = false;
+            scene.world.strength = 0.0;
+            scene.lights.push(Light {
+                kind: LightKind::Area,
+                at: Vec3::new(0.0, 0.0, 3.0),
+                dir: -Vec3::Z,
+                power: 100.0,
+                size: (1.0, 0.0),
+                ..Light::default()
+            });
+            let meshes = [MeshSource { geometry: &slab, surface: Surface { alpha, ..Surface::default() } }];
+            let prepared = prepare_scene(&scene, &meshes);
+            let material = Material::prepare(&Surface::default(), &[]);
+            let mut rng = Rng::new(7);
+            prepared.direct(Vec3::ZERO, Vec3::Z, Vec3::Z, &material, 1e-4, &mut rng)
+        };
+        let clear = lit(0.0);
+        assert!(clear.max_element() > 0.0, "the light reaches the point");
+        assert_eq!(lit(1.0), Vec3::ZERO, "an opaque surface blocks it");
+        let half = lit(0.5);
+        assert!(
+            (half - clear * 0.25).abs().max_element() < 1e-4,
+            "{half:?} vs a quarter of {clear:?}"
+        );
     }
 
     #[test]
@@ -3720,6 +4462,29 @@ mod tests {
                 geometry: &sphere,
                 surface: Surface { transmission: 1.0, ior, ..Surface::default() },
             }];
+            let image = render_scene(&scene, &mesh);
+            let mean = image.pixels.iter().map(|p| luminance(*p)).sum::<f32>()
+                / image.pixels.len() as f32;
+            assert!((mean - 1.0).abs() < tolerance, "{label}: furnace mean {mean}");
+        }
+        // The coat and the subsurface walk are energy-conserving layers too:
+        // the coat takes its Fresnel share and gives it back, the walk's
+        // albedo inversion returns the material's albedo.
+        for (label, surface, tolerance) in [
+            (
+                "coat",
+                Surface { color: [1.0; 3], clearcoat: 1.0, clearcoat_roughness: 0.2, ..Surface::default() },
+                0.05f32,
+            ),
+            (
+                "subsurface",
+                Surface { color: [1.0; 3], roughness: 1.0, subsurface: 1.0, sss_radius: [0.2; 3], ..Surface::default() },
+                // About 9% short: the walk's Fresnel entry and the specular
+                // half of the mixture, as Bob's approximate model has it.
+                0.1,
+            ),
+        ] {
+            let mesh = [MeshSource { geometry: &sphere, surface }];
             let image = render_scene(&scene, &mesh);
             let mean = image.pixels.iter().map(|p| luminance(*p)).sum::<f32>()
                 / image.pixels.len() as f32;
@@ -4936,10 +5701,10 @@ mod tests {
         assert_eq!(power_heuristic(0.0, 0.0), 0.0);
     }
 
-    /// The mixture density the BSDF strategy samples from is a pdf up to the
-    /// specular lobe's below-horizon rejection: its hemisphere integral is
-    /// `p_spec * P(accept) + (1 - p_spec)`. A wrong lobe probability or a
-    /// missing lobe term would move it.
+    /// The mixture density the BSDF strategy samples from is a pdf up to each
+    /// lobe's below-horizon rejection: its hemisphere integral is
+    /// `pd + ps * P(accept spec) + pc * P(accept coat)`. A wrong lobe
+    /// probability or a missing lobe term would move it.
     #[test]
     fn the_bsdf_mixture_pdf_matches_its_lobes() {
         let n = Vec3::Z;
@@ -4949,6 +5714,15 @@ mod tests {
             Surface { color: [0.9, 0.7, 0.3], metallic: 1.0, roughness: 0.3, ..Surface::default() },
             Surface { color: [0.8, 0.8, 0.8], roughness: 0.8, ..Surface::default() },
             Surface { color: [0.9, 0.9, 0.9], metallic: 0.5, roughness: 0.15, ..Surface::default() },
+            // A coat and a sheen on top.
+            Surface {
+                color: [0.8, 0.3, 0.2],
+                roughness: 0.4,
+                clearcoat: 0.7,
+                clearcoat_roughness: 0.1,
+                sheen: 0.5,
+                ..Surface::default()
+            },
         ] {
             let material = Material::prepare(&surface, &[]);
             let mut rng = Rng::new(3);
@@ -4962,15 +5736,21 @@ mod tests {
             }
             let integral = sum / count as f64;
             let se = ((sum2 / count as f64 - integral * integral) / count as f64).sqrt();
-            // The specular lobe's acceptance fraction, from the sampler.
-            let p_spec = material.spec_probability(n.dot(v));
-            let accepted = (0..count)
-                .filter(|_| material.sample(n, v, 0.0, rng.f32(), rng.f32()).is_some())
-                .count() as f64
-                / count as f64;
-            let expected = p_spec as f64 * accepted + (1.0 - p_spec as f64);
+            // Each lobe's acceptance fraction, from its own sampler.
+            let (pd, ps, pc) = material.lobe_probabilities(n.dot(v));
+            let mut accepted = |u_lobe: f32| {
+                let count = 50_000;
+                let ok = (0..count)
+                    .filter(|_| material.sample(n, v, u_lobe, rng.f32(), rng.f32()).is_some())
+                    .count() as f64
+                    / count as f64;
+                ok
+            };
+            let spec = if ps > 0.0 { accepted(pd + ps * 0.5) } else { 0.0 };
+            let coat = if pc > 0.0 { accepted(pd + ps + pc * 0.5) } else { 0.0 };
+            let expected = pd as f64 + ps as f64 * spec + pc as f64 * coat;
             assert!(
-                (integral - expected).abs() < 5.0 * se + 1e-3,
+                (integral - expected).abs() < 5.0 * se + 2e-3,
                 "integral {integral} (se {se}) vs {expected} for {surface:?}"
             );
         }
@@ -5005,6 +5785,7 @@ mod tests {
     fn probe_surface(material: &crate::eval::Material) -> Surface {
         Surface {
             color: material.color,
+            alpha: material.alpha,
             metallic: material.metallic,
             roughness: material.roughness,
             emission: material.emissive,
@@ -5012,7 +5793,10 @@ mod tests {
             transmission: material.transmission,
             ior: material.ior,
             clearcoat: material.clearcoat,
+            clearcoat_roughness: material.clearcoat_roughness,
             sheen: material.sheen,
+            sheen_roughness: material.sheen_roughness,
+            sheen_color: material.sheen_color,
             texture: material.texture.clone(),
             rough_texture: material.rough_texture.clone(),
             bump_texture: material.bump_texture.clone(),
@@ -5026,6 +5810,14 @@ mod tests {
                 snow: material.snow,
             }),
             round: material.round,
+            wear: material.wear,
+            rough_var: material.rough_var,
+            aniso: material.aniso,
+            brush: material.brush,
+            dirt: material.dirt,
+            subsurface: material.subsurface,
+            sss_radius: material.sss_radius,
+            sss_color: material.sss_color,
         }
     }
 
@@ -5097,6 +5889,58 @@ mod tests {
         }
         mask
     }
+
+    #[test]
+    fn a_coat_adds_its_own_fresnel_lobe() {
+        let n = Vec3::Z;
+        let v = Vec3::new(0.6, 0.0, 0.8).normalize();
+        let base = Surface { color: [0.6, 0.4, 0.2], roughness: 0.4, ..Surface::default() };
+        let bare = Material::prepare(&base, &[]);
+        let coated =
+            Material::prepare(&Surface { clearcoat: 1.0, ..base.clone() }, &[]);
+        // Three lobes that sum to one; the coat exists only with a coat.
+        let (pd, ps, pc) = coated.lobe_probabilities(n.dot(v));
+        assert!((pd + ps + pc - 1.0).abs() < 1e-5, "{pd} {ps} {pc}");
+        assert!(pc > 0.0);
+        assert_eq!(bare.lobe_probabilities(n.dot(v)).2, 0.0);
+        // The coat reflects at the mirror direction, over the bare surface.
+        // At the coat's peak (h = n, seen head on) its GGX lobe is huge.
+        assert!(
+            (coated.eval(n, n, n) - bare.eval(n, n, n)).max_element() > 0.0,
+            "the coat adds a reflection: {:?} vs {:?}",
+            coated.eval(n, n, n),
+            bare.eval(n, n, n)
+        );
+        // Its roughness is the coat's own: a sharp coat has a taller peak.
+        let broad = Material::prepare(
+            &Surface { clearcoat: 1.0, clearcoat_roughness: 0.5, ..base },
+            &[],
+        );
+        assert!(coated.coat_pdf(n, n, v) > broad.coat_pdf(n, n, v));
+    }
+
+    #[test]
+    fn sheen_uses_its_colour_and_roughness() {
+        let n = Vec3::Z;
+        let v = Vec3::new(0.5, 0.0, 0.866).normalize();
+        // Symmetric around a 45 degree half vector, where Charlie's lobe lives.
+        let l = Vec3::new(0.866, 0.0, 0.5).normalize();
+        let surface = |roughness: f32, color: [f32; 3]| Surface {
+            sheen: 1.0,
+            sheen_roughness: roughness,
+            sheen_color: color,
+            ..Surface::default()
+        };
+        let red = Material::prepare(&surface(0.5, [1.0, 0.0, 0.0]), &[]);
+        let green = Material::prepare(&surface(0.5, [0.0, 1.0, 0.0]), &[]);
+        let (a, b) = (red.eval(n, v, l), green.eval(n, v, l));
+        assert!(a.x > b.x && b.y > a.y, "the sheen takes its colour: {a:?} {b:?}");
+        // The sheen's roughness changes how it shades.
+        let smooth = Material::prepare(&surface(0.2, [1.0, 1.0, 1.0]), &[]);
+        let rough = Material::prepare(&surface(0.8, [1.0, 1.0, 1.0]), &[]);
+        assert_ne!(smooth.eval(n, v, l), rough.eval(n, v, l));
+    }
+
 
     /// The example scene the sampling probe renders: `BOBE_SCENE` names any
     /// file in `examples/`, default `materials.pipe`.

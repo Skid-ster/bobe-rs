@@ -151,7 +151,7 @@ fn value_noise(p: Vec3) -> (f32, Vec3) {
 }
 
 /// Fractal noise in [0, 1] and its gradient.
-fn fbm_d(p: Vec3, octaves: usize) -> (f32, Vec3) {
+pub(crate) fn fbm_d(p: Vec3, octaves: usize) -> (f32, Vec3) {
     let mut sum = 0.0;
     let mut gradient = Vec3::ZERO;
     let mut amplitude = 0.5;
@@ -170,7 +170,7 @@ fn fbm_d(p: Vec3, octaves: usize) -> (f32, Vec3) {
 }
 
 /// Fractal noise in [0, 1].
-fn fbm(p: Vec3, octaves: usize) -> f32 {
+pub(crate) fn fbm(p: Vec3, octaves: usize) -> f32 {
     let mut sum = 0.0;
     let mut amplitude = 0.5;
     let mut q = p;
@@ -276,9 +276,29 @@ fn planks(p: Vec3, w: f32, footprint: f32) -> (Vec3, f32, f32) {
     )
 }
 
-fn smooth_range(a: f32, b: f32, x: f32) -> f32 {
+pub(crate) fn smooth_range(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// `q` turned by a fixed rotation, so noise lattices run off the axes of flat
+/// faces (Bob's `turn`).
+pub(crate) fn turn(q: Vec3) -> Vec3 {
+    Vec3::new(
+        0.8 * q.y + 0.6 * q.z,
+        0.36 * q.y - 0.8 * q.x - 0.48 * q.z,
+        0.64 * q.z - 0.6 * q.x - 0.48 * q.y,
+    )
+}
+
+/// The transpose of [`turn`]: the chain rule for the gradient of a function
+/// of `turn(q)`.
+pub(crate) fn turn_gradient(g: Vec3) -> Vec3 {
+    Vec3::new(
+        -0.8 * g.y - 0.6 * g.z,
+        0.8 * g.x + 0.36 * g.y - 0.48 * g.z,
+        0.6 * g.x - 0.48 * g.y + 0.64 * g.z,
+    )
 }
 
 /// Shade one hit with its procedural shader, Bob's `eval_material`.

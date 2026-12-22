@@ -99,7 +99,9 @@ operations  move(x, y, z)                  translate
             mat(name|color=, metallic=, roughness=, emissive=, emission=,
                 transmission=, ior=, clearcoat=, clearcoat_roughness=, sheen=,
                 sheen_roughness=, sheen_color=, texture=, rough_tex=, bump_tex=,
-                tscale=, bump=, shader=, color2=, scale=, lit=, snow=, round=)
+                tscale=, bump=, shader=, color2=, scale=, lit=, snow=, round=,
+                alpha=, wear=, rough_var=, aniso=, brush=, dirt=,
+                subsurface=, sss_radius=, sss_color=)
             color(r, g, b, alpha=)          set only the colour (a tuple or "#rrggbb")
             shader(kind, color2=, scale=, bump=)   a procedural pattern (checker noise
                                           marble wood gradient brick voronoi wave
@@ -898,6 +900,7 @@ fn frame_path(path: &str, frame: usize) -> String {
 fn surface(material: &Material) -> render::Surface {
     render::Surface {
         color: material.color,
+        alpha: material.alpha,
         metallic: material.metallic,
         roughness: material.roughness,
         emission: material.emissive,
@@ -905,7 +908,10 @@ fn surface(material: &Material) -> render::Surface {
         transmission: material.transmission,
         ior: material.ior,
         clearcoat: material.clearcoat,
+        clearcoat_roughness: material.clearcoat_roughness,
         sheen: material.sheen,
+        sheen_roughness: material.sheen_roughness,
+        sheen_color: material.sheen_color,
         texture: material.texture.clone(),
         rough_texture: material.rough_texture.clone(),
         bump_texture: material.bump_texture.clone(),
@@ -919,6 +925,14 @@ fn surface(material: &Material) -> render::Surface {
             snow: material.snow,
         }),
         round: material.round,
+        wear: material.wear,
+        rough_var: material.rough_var,
+        aniso: material.aniso,
+        brush: material.brush,
+        dirt: material.dirt,
+        subsurface: material.subsurface,
+        sss_radius: material.sss_radius,
+        sss_color: material.sss_color,
     }
 }
 
