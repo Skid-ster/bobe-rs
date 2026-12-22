@@ -902,13 +902,13 @@ impl Material {
         let mut brdf = Vec3::ZERO;
         if self.metallic < 1.0 {
             brdf += self.albedo * self.diffuse;
-            if self.sheen > 0.0 && h != Vec3::ZERO {
-                // A fabric sheen: Charlie's distribution with the sheen's own
-                // roughness and colour (bobeRS's extra fields; Bob's sheen is
-                // the plain (1 - v.h)^5 add).
-                let d = sampling::charlie_d(n.dot(h).max(1e-4), self.sheen_roughness);
-                brdf += self.sheen_color * (self.sheen * d * sampling::charlie_vis(nv, nl));
-            }
+        }
+        if self.sheen > 0.0 && h != Vec3::ZERO {
+            // A fabric sheen: Charlie's distribution with the sheen's own
+            // roughness and colour (bobeRS's extra fields; Bob's sheen is
+            // the plain (1 - v.h)^5 add).
+            let d = sampling::charlie_d(n.dot(h).max(1e-4), self.sheen_roughness);
+            brdf += self.sheen_color * (self.sheen * d * sampling::charlie_vis(nv, nl));
         }
         if h != Vec3::ZERO {
             let fresnel = sampling::schlick(self.f0, vh);
