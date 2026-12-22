@@ -255,16 +255,21 @@ cargo run -- eval examples\base.pipe --out examples\base.glb --scene
 cargo run -- eval examples\boolean.pipe --out examples\boolean.glb --scene
 cargo run -- eval examples\bevel.pipe --out examples\bevel.glb --scene
 cargo run -- eval examples\ops.pipe --out examples\ops.glb --scene
-cargo run -- eval examples\character.pipe --render proof\character_render.png
-cargo run -- eval examples\materials.pipe --render proof\materials_render.png
-cargo run -- eval examples\character.pipe --render preview.png --preview
-cargo run -- eval examples\character.pipe --render proof\character_render.png --size 720x1280 --spp 64
-cargo run -- eval examples\character.pipe --render proof\character_denoised.png --size 720x1280 --spp 64 --denoise
+cargo run --release -- eval examples\character.pipe --render proof\character_render.png
+cargo run --release -- eval examples\materials.pipe --render proof\materials_render.png
+cargo run --release -- eval examples\glass.pipe --render proof\glass_render.png
+cargo run --release -- eval examples\character.pipe --render proof\character_denoised.png --denoise
+cargo run --release -- eval proof\denoise_script.pipe --render proof\denoise_script.png
+cargo run --release -- eval examples\character.pipe --render preview.png --preview
 cargo run -- eval examples\r6_anim.pipe
 cargo run -- eval examples\r6_anim.pipe --out proof\r6_wave_walk_idle.json
-cargo run -- eval examples\r6_anim.pipe --render proof\r6_anim_bob\frame.png
-cargo run -- eval examples\r6_anim.pipe --render proof\r6_anim_bob.gif
+cargo run --release -- eval examples\r6_anim.pipe --render proof\r6_anim_bob\frame.png
+cargo run --release -- eval examples\r6_anim.pipe --render proof\r6_anim_bob.gif
 cargo run -- eval examples\r6_rig.pipe --out proof\r6_rig.glb --scene
+python proof\make_hdri.py
+cargo run --release -- eval proof\hdri.pipe --render proof\hdri_render.png
+cargo run --release -- eval proof\shader.pipe --render proof\shader_render.png
+python proof\image_diff.py old.png new.png
 cargo run -- eval examples\base.pipe --set outer=0.3
 cargo run -- eval examples\base.pipe --variant "outer=0.3" --variant "outer=0.5"
 cargo run -- eval examples\base.pipe examples\boolean.pipe --out-dir proof\batch
@@ -378,9 +383,9 @@ child of its group node.
 ## Test output
 
 ```
-running 369 tests
+running 370 tests
 ...
-test result: ok. 360 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out
+test result: ok. 361 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out
 
 Running unittests src\main.rs
 running 12 tests
@@ -749,8 +754,11 @@ is a demo sender with no MCP client, and `studio_bridge/demo_rig.luau` builds th
 ## Path tracer proof
 
 The built-in CPU path tracer rendered two scenes at 720x1280 with 64 samples per pixel
-(16 threads on an i5-13400): `examples/character.pipe` in 13.3 s and `examples/materials.pipe`
-in 21.4 s.
+(16 threads on an i5-13400, release build, idle machine on the Ultimate Performance plan,
+median of three runs): `examples/character.pipe` in 23.5 s and `examples/materials.pipe`
+in 53.6 s. The earlier 13.3 s / 21.4 s were recorded before the QMC sampler, MIS, the
+material extras and the sky/environment work landed and do not reproduce on the current
+build; they are kept here as history only.
 
 ### Path tracer performance
 
@@ -769,6 +777,22 @@ Each render is one frame, so seconds per frame equals the render time. Against t
 pre-change renders: 99.99 dB (character), 97.11 dB (materials) and bit-identical for the
 preview.
 
+That table records one optimisation and is not reproducible now (its "before" build no
+longer exists). Re-measured on the current build, same machine and settings (median of
+three runs):
+
+| Scene | Current build |
+|---|---|
+| `examples/character.pipe` (720x1280, 64 spp) | 23.54 s |
+| `examples/materials.pipe` (720x1280, 64 spp) | 53.65 s |
+| `character.pipe --preview` (400x711, 8 spp) | 1.32 s |
+
+The current build is slower than the optimised numbers: many per-sample features landed
+after that measurement (the QMC sampler, MIS and the light-selection schemes, the
+material extras, the sky and environment tables), so the rows are not comparable. The
+preview row also changed resolution - `--preview` is 400 px wide at the script's aspect
+(400x711 for character.pipe), not the 225x400 of the old row.
+
 What changed: thin LTO with one codegen unit; the BVH's nodes, triangles and test vectors
 in SSE-backed `Vec3A` (the same floats, four lanes at a time); triangle edges and the face
 normal precomputed at build time; children slab-tested once and visited front-to-back so a
@@ -786,29 +810,34 @@ Two further changes cut the grain itself:
   or not, so the samples stay a net as paths diverge. Samples are consumed in 64-sample
   blocks, which also keeps the index below the sequence's 2^16 limit. Counts above one block
   are rounded down to whole blocks with a warning: a partial block on top of full ones
-  measured *worse* (96 spp: 27.09 dB vs 64 spp: 31.20 dB).
+  measured *worse* (96 spp: 27.09 dB vs 64 spp: 31.20 dB - measured before the guard landed;
+  the guard now renders exactly the 64-spp image for 96, as its test asserts).
 - **OIDN denoising** (`--denoise`, `render(denoise=true)`): the first hit's albedo and
   world-space shading normal are averaged per pixel as guides, and Intel's `RT` filter runs
   on the linear HDR frame before the tone curve. It uses the CUDA device when one is present
   and the CPU otherwise.
 
 Measured with the sampler and denoise measurement tests
-(`cargo test --release --lib -- --ignored --nocapture`), on a 128x96 sphere-on-plane scene
+(`cargo test --release --lib -- --ignored --nocapture --test-threads=1`, one test at a time
+so the timings are clean), on a 128x96 sphere-on-plane scene
 with an area light and a sun, 64 spp, seed 1, against a 1024-spp reference (seed 999),
 PSNR on the ACES + sRGB image:
 
 | 64 spp | PSNR | flat-region RMS | time (1 thread) |
 |---|---|---|---|
-| iid PCG32 (before) | 20.19 dB | 0.1022 | 213 ms |
-| Owen-scrambled Sobol | 35.29 dB | 0.0171 | 270 ms |
-| Sobol + OIDN (high) | 42.39 dB | 0.0060 | +64 ms CPU |
+| iid PCG32 | 25.64 dB | 0.0540 | 0.84 s |
+| Owen-scrambled Sobol | 35.89 dB | 0.0149 | 1.07 s |
+| Sobol + OIDN (high) | 42.39 dB | 0.0043 | +0.68 s CPU / +0.34 s CUDA |
 
-The sampler costs about 27% more time on this small scene (the research measured 41-44% on
-an even smaller one) and buys 15 dB; the denoiser then adds 7 dB more. Denoise time at the
-default 720x1280 frame, warm: **394 ms on the CPU** and **131 ms on the RTX 5060 Ti's CUDA
-device**. Renders stay deterministic per seed and identical across thread counts (QMC);
-OIDN makes no determinism guarantee, so denoising is a separate step and `denoise` stays
-out of the determinism test.
+The earlier rows (iid 20.19 dB / 0.1022 / 213 ms, Sobol 35.29 dB / 0.0171 / 270 ms,
+OIDN +64 ms CPU) were measured before the later estimator and material work and no longer
+reproduce - the denoised PSNR is the one that still matches exactly. The sampler costs
+about 26% more time on this small scene (the research measured 41-44% on an even smaller
+one) and buys 10.3 dB; the denoiser then adds 6.5 dB more. Denoise time at the
+default 720x1280 frame, warm: **2.63 s on the CPU** and **249 ms on the RTX 5060 Ti's CUDA
+device** (the earlier 394 ms / 131 ms no longer reproduce). Renders stay deterministic per
+seed and identical across thread counts (QMC); OIDN makes no determinism guarantee, so
+denoising is a separate step and `denoise` stays out of the determinism test.
 
 ### Lobes and MIS
 
@@ -837,22 +866,27 @@ Two more sampling changes, from the research folder's roadmap:
 
 Measured on `examples/materials.pipe` at 360x640 with the two probe tests
 (`sampling_probe` dumps raw linear frames, `sampling_compare` scores them), 64 spp seed 1
-against a 1024-spp reference seed 999. With `clamp=0`, where neither estimator is
-truncated, the noise is the RMS of two seeds' half-difference and the mean is the 1024-spp one:
+against a 1024-spp reference seed 999. The probe is driven by environment variables:
+`BOBE_SCENE=materials.pipe BOBE_PHASE=mis BOBE_CLAMP=0 BOBE_REF_SPP=1024 cargo test
+--release --lib sampling_probe -- --ignored --nocapture`, then the same with
+`sampling_compare` (clear `target/sampling-proof` between scenes - the dumps carry no scene
+tag). With `clamp=0`, where neither estimator is truncated, the noise is the RMS of two
+seeds' half-difference and the mean is the 1024-spp one:
 
 | clamp off | metal RMS | rest RMS | mean at 1024 spp |
 |---|---|---|---|
-| NEE only, no MIS (before) | 1.836 | 0.253 | 0.62211 |
-| MIS (after) | 0.157 | 0.051 | 0.62086 |
+| NEE only, no MIS (recorded at the time) | 1.836 | 0.253 | 0.62211 |
+| MIS (recorded at the time) | 0.157 | 0.051 | 0.62086 |
+| current build, re-measured | 0.2517 | 0.2193 | 0.64369 |
 
-The metal noise drops **12x** and the rest **5x**, and the converged mean is preserved to
-0.2%: the MIS pair is unbiased, not a different image. At the default clamp (10) the mean
-moves +4.8% (0.5690 -> 0.5965) because the clamp used to truncate the now-correct specular
-highlights - the same clamp hides most of the old estimator's spikes, which is why the old
-64-spp frame looks smooth. The chrome/metal flat-region RMS at the default clamp is
-0.0146 (before) vs 0.0199 (after) on the ACES-tonemapped image: the clamped old frame is
-smoother but biased, the new one is saltier because it now shows the lights reflected in
-the metals. The property is pinned by unit tests instead:
+The metal noise dropped **12x** and the rest **5x** at the time, and the converged mean was
+preserved to 0.2%: the MIS pair is unbiased, not a different image. Those two rows predate
+the material extras, so they no longer reproduce; the current row does, its mean within
+0.03% of the 1024-spp reference (0.64351). At the default clamp (10) the current build
+measures mean 0.61683 (reference 0.61663), metal two-seed RMS 0.1245 and chrome/metal
+flat-region RMS 0.0269, against mean 0.64369, metal RMS 0.2517 and flat RMS 0.0281 with the
+clamp off: the clamp still trades a little mean for smoothness (the old
+0.0146 before / 0.0199 after flat RMS no longer reproduce). The property is pinned by unit tests instead:
 `mis_strategies_agree_with_a_brute_force_direct_light` (both strategies against a
 quadrature of the direct light, for four material/view pairs) and
 `power_heuristic_weights_sum_to_one`.
@@ -861,7 +895,9 @@ With the material extras in (alpha cutout/blend, a real coat, the sheen, wear, d
 anisotropy, roughness variation and the random-walk subsurface), the same probe on
 `materials.pipe` at 64 spp (clamp off, seed 1 against a 1024-spp reference) measures a
 two-seed noise RMS of 0.252 (metal) and 0.219 (rest), 45.25 dB PSNR against the reference,
-with the mean preserved to 0.03% (0.64369 vs 0.64351). The row above was recorded before the
+with the mean preserved to 0.03% (0.64369 vs 0.64351). Re-measured on the current build:
+metal 0.2517, rest 0.2193, 45.25 dB, mean 0.64369 vs 0.64351 - it reproduces exactly. The
+row above was recorded before the
 texture, shader and material work, so its noise cannot be attributed to any one change; the
 mean check is the unbiasedness one. The extras cost noise, the random walk most: at the same
 settings a white-furnace sphere returns 0.91 of the incoming light through the subsurface
@@ -872,19 +908,25 @@ test with `BOBE_SCENE=emissive.pipe`, 360x640, 64 spp, seeds 1 and 2, reference 
 
 | 64 spp, emissive.pipe | two-seed noise RMS | PSNR vs reference | mean luma |
 |---|---|---|---|
-| before (BSDF hits only) | 0.0687 | 42.92 dB | 1.30365 |
-| after (emitter NEE + MIS) | 0.0149 | 47.01 dB | 1.30878 |
-| after, clamp=0 | 0.0179 | - | 2.53925 |
-| before, clamp=0 | 0.0788 | - | 2.53970 |
+| before (BSDF hits only, recorded at the time) | 0.0687 | 42.92 dB | 1.30365 |
+| after (emitter NEE + MIS, recorded at the time) | 0.0149 | 47.01 dB | 1.30878 |
+| after, clamp=0 (recorded at the time) | 0.0179 | - | 2.53925 |
+| before, clamp=0 (recorded at the time) | 0.0788 | - | 2.53970 |
+| current build, clamp=10 (re-measured) | 0.0686 | 53.50 dB | 2.53925 |
+| current build, clamp=0 (re-measured) | 0.0695 | 53.04 dB | 2.54146 |
 
-The noise drops **4.6x** and PSNR gains **+4.1 dB**. At `clamp=0` the mean is preserved
-(2.53925 vs 2.53970, -0.018%); at the default clamp it moves +0.4% because the old
-estimator's emitter spikes were being truncated. On `materials.pipe` the change is
-noise-neutral (metal RMS 0.0545 -> 0.0548): its one glow ball carries 0.25% of the light
-power, so there is almost nothing for emitter sampling to win there. The property is pinned
-by `emitter_mis_strategies_agree_with_a_brute_force_emitter` (both strategies against a
-quadrature of one triangle's emission, for three material/view pairs) and
-`emitter_cdf_is_power_weighted`.
+The first four rows predate the indirect clamp/Russian roulette and the material extras and
+no longer reproduce; the current rows do. The two-seed RMS no longer shows the 4.6x gain the
+table recorded at the time (later estimator changes raised the noise of both), but the mean
+check still holds: at clamp=0 the current mean is 2.54146 against the reference's 2.54152,
+and 2.53925 at the default clamp - the clamp now keeps 99.9% of the mean, where the old
+per-channel clamp kept 51.5% (1.30878 of 2.53925). PSNR is not comparable across the clamp
+change (the reference's peak scales with the unclamped image). On `materials.pipe` the change
+was noise-neutral at the time (metal RMS 0.0545 -> 0.0548): its one glow ball carries 0.25%
+of the light power, so there is almost nothing for emitter sampling to win there. The
+property is pinned by `emitter_mis_strategies_agree_with_a_brute_force_emitter` (both
+strategies against a quadrature of one triangle's emission, for three material/view pairs)
+and `emitter_cdf_is_power_weighted`.
 
 - **Sky NEE**: the gradient sky joins the same selection CDF, with a 64-bin
   luminance table over `z` (uniform azimuth) as its direction pdf, so a vertex
@@ -894,10 +936,13 @@ quadrature of one triangle's emission, for three material/view pairs) and
   `examples/sky.pipe` (a plaza where the sky is the only light): two-seed noise
   RMS 0.0058 -> 0.0044 (**1.32x**) and PSNR against a 1024-spp reference 35.53
   -> 37.70 dB (**+2.2 dB**) at 64 spp, mean luma preserved (0.16299 -> 0.16304).
-  On `character.pipe`, where the sun and the area lights dominate, it is
-  neutral (0.1203 -> 0.1214 at clamp=0, within the measurement's own spread),
-  and giving the sky a 16x larger share of the picks made it worse (0.1453), so
-  the selection weight stays conservative.
+  Re-measured on the current build: RMS 0.0043, PSNR 38.18 dB, mean luma 0.16302
+  (reference 0.16303), so the after row still holds. On `character.pipe`, where
+  the sun and the area lights dominate, it is neutral (0.1203 -> 0.1214 at
+  clamp=0, within the measurement's own spread - the current build measures
+  whole-image RMS 0.0123, mean 0.29844, 48.59 dB), and giving the sky a 16x
+  larger share of the picks made it worse (0.1453), so the selection weight
+  stays conservative.
 
 - **Indirect-only clamp + Russian roulette**: the radiance clamp now applies
   only to indirect contributions (the second vertex onward) and by luminance
@@ -906,10 +951,12 @@ quadrature of one triangle's emission, for three material/view pairs) and
   `q = min(1, max(throughput))`, so bright paths are never killed and the
   default 4-bounce render is untouched. On `emissive.pipe` the old whole-path
   per-channel clamp kept only 51.5% of the mean (1.30878 vs 2.53925 with the
-  clamp off); the new one keeps 99.97% (2.53842). On `materials.pipe` it is a
-  documented bias trade in the other direction: the mean rises 1.5%
-  (0.59646 -> 0.60570) and the metal two-seed RMS 39% (0.0551 -> 0.0764),
-  because the old clamp was buying smoothness by truncating the tail. Pinned by
+  clamp off); the new one keeps 99.9% (2.53925 of 2.54146, re-measured). On
+  `materials.pipe` it is a documented bias trade in the other direction: the
+  mean drops 4.2% (0.64369 -> 0.61683) and the metal two-seed RMS halves
+  (0.2517 -> 0.1245), because the clamp is buying smoothness by truncating the
+  tail. (Recorded at the time: mean +1.5%, 0.59646 -> 0.60570, metal RMS +39%,
+  0.0551 -> 0.0764 - those no longer reproduce.) Pinned by
   `the_indirect_clamp_caps_luminance_and_keeps_hue` and
   `the_clamp_only_touches_indirect_light`.
 
@@ -931,6 +978,10 @@ quadrature of one triangle's emission, for three material/view pairs) and
   the gradient. `env_distribution_is_a_pdf_and_the_sampler_matches_it` checks the pdf
   integrates to one and reproduces the map's radiance integral, and
   `an_hdri_world_replaces_the_gradient_sky` renders a flat red map end to end.
+  The proof render `proof/hdri_render.png` (`proof/hdri.pipe` over the synthetic
+  sunset map `proof/hdri_sky.hdr`, written by `proof/make_hdri.py`) shows the
+  map as the only sky: the sunset band, the sun disk reflected in the mirror
+  ball and the matte ball lit by the environment.
 - **Bloom and lens**: `render(bloom=, lens=)` post-processes the linear frame
   before the tone curve: bloom blurs everything above 1.0 with a separable
   Gaussian (sigma 4 px) and adds it back at the given strength, and the lens
@@ -967,6 +1018,15 @@ glass sphere must stay at 1.0; at `ior=1` the sphere is invisible).
 end-to-end test: a red ball and a gold cube on a grey floor. The test checks the PNG exists with
 its requested size, that every pixel is finite and non-negative, that the frame is neither black
 nor blown out, and that it has real variation.
+
+`proof/shader_render.png`: `proof/shader.pipe` - twelve tiles, one per procedural shader
+(checker, noise, marble, wood, gradient, brick, voronoi, wave, stripes, alpine, windows,
+ripple), each shaded in its part's object space.
+
+`proof/character_denoised.png` is the same character frame as `proof/character_render.png`
+with `--denoise` (OIDN over the linear frame, guided by albedo and shading normal), and
+`proof/denoise_script.png` is `proof/denoise_script.pipe` - the `render(denoise=true)`
+wiring without the CLI flag, at 64x48.
 
 ## Layout
 
@@ -1008,6 +1068,10 @@ bobe-rs/
   proof/ops_proof.py     Blender import/render proof with hierarchy checks
   proof/r6_rig_proof.py   Blender proof of the rig GLB's skinned armature (bones, pivots, skin)
   proof/r6_anim_proof.py  Blender proof of the exported clip through the R6 bridge
+  proof/hdri.pipe        HDRI proof scene (world(hdri=) is the only sky)
+  proof/shader.pipe      one tile per procedural shader
+  proof/make_hdri.py     writes the synthetic equirect map proof/hdri_sky.hdr
+  proof/image_diff.py    compares two PNG renders (mean |diff|, PSNR)
   tests/corpus.rs     upstream corpus parse/eval tests
   tests/corpus/       real Bob .pipe files (MANIFEST.md has URLs + sha256)
   tests/fixtures/clip_wave_walk_idle.json  the real Studio R6 export (round trip)
