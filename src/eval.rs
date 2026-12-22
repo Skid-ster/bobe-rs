@@ -2256,6 +2256,7 @@ impl Evaluator {
                         "name", "color", "alpha", "metallic", "roughness", // stored
                         "emission", "emissive", "transmission", "ior", "clearcoat", "sheen",
                         "clearcoat_roughness", "sheen_roughness", "sheen_color", "edge",
+                        "depth",
                         "texture", "rough_tex", "bump_tex", "tscale", // stored: the maps and their tile size
                         "bump", "shader", "color2", "scale", "lit", "snow", // stored: the shader
                         "round", // stored: rounded-edge shading radius
@@ -5331,6 +5332,17 @@ mod tests {
         assert_eq!(material.metallic, 0.0);
         assert_eq!(material.color, [0.5, 0.6, 0.3]);
         assert!((material.roughness - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mat_carries_the_absorption_depth() {
+        let out = eval_src("box(1, 1, 1) | mat(depth=0.5, transmission=1)").unwrap();
+        assert!((out.parts[0].material.depth - 0.5).abs() < 1e-6);
+        // A negative depth is no medium.
+        let out = eval_src("box(1, 1, 1) | mat(depth=-2)").unwrap();
+        assert_eq!(out.parts[0].material.depth, 0.0);
+        let out = eval_src("box(1, 1, 1)").unwrap();
+        assert_eq!(out.parts[0].material.depth, 0.0);
     }
 
     #[test]

@@ -557,6 +557,17 @@ fn alpha_of(roughness: f32) -> f32 {
     (roughness.clamp(0.0, 1.0) * roughness.clamp(0.0, 1.0)).max(0.01)
 }
 
+/// Beer-Lambert transmittance over distance `t` of a medium `(colour,
+/// extinction)`: `colour^(t * extinction)` (Bob's `absorb`).
+fn absorb(medium: (Vec3, f32), t: f32) -> Vec3 {
+    let (colour, extinction) = medium;
+    if extinction <= 0.0 {
+        return Vec3::ONE;
+    }
+    let e = extinction * t;
+    Vec3::new(colour.x.powf(e), colour.y.powf(e), colour.z.powf(e))
+}
+
 /// Conductor Fresnel from reflectivity `r` and edge tint `g` (Gulbrandsen
 /// 2014, Bob's `fresnel_metal`): the complex IOR they map to, then the exact
 /// unpolarised Fresnel term at `c = cos(theta)`. At normal incidence this is
@@ -724,6 +735,22 @@ impl Material {
     fn place(&mut self, origin: Vec3, half_height: f32) {
         self.origin = origin;
         self.half_height = half_height.max(1e-6);
+    }
+
+    /// The absorption medium of this material: its colour (linear, floored
+    /// above zero) and extinction `1 / depth`, or zero when it has no depth
+    /// or no transmission (Bob's `medium`).
+    fn medium(&self) -> (Vec3, f32) {
+        if self.depth > 0.0 && self.transmission > 0.0 {
+            (self.albedo.max(Vec3::splat(1e-4)), 1.0 / self.depth)
+        } else {
+            (Vec3::ZERO, 0.0)
+        }
+    }
+
+    /// Beer-Lambert transmittance over `t` metres of this material's medium.
+    fn absorb_medium(&self, t: f32) -> Vec3 {
+        absorb(self.medium(), t)
     }
 
     /// The GGX alpha for `roughness` (the base lobe's).
@@ -1057,20 +1084,20 @@ impl Material {
     /// reflection and Snell refraction (total internal reflection always
     /// reflects). `n` is the geometric normal oriented against `dir` and
     /// `entering` says the ray crosses from the outside in. Returns the next
-    /// direction and the throughput factor; the choice is exact, so the
-    /// weight is only the radiance compression `(eta_i / eta_t)^2`, which
-    /// nets to one across a closed object.
-    fn sample_glass(&self, n: Vec3, dir: Vec3, entering: bool, u: f32) -> (Vec3, Vec3) {
+    /// direction, the throughput factor and whether it refracted; the choice
+    /// is exact, so the weight is only the radiance compression
+    /// `(eta_i / eta_t)^2`, which nets to one across a closed object.
+    fn sample_glass(&self, n: Vec3, dir: Vec3, entering: bool, u: f32) -> (Vec3, Vec3, bool) {
         let eta = if entering { 1.0 / self.ior } else { self.ior };
         let cos_i = (-dir).dot(n).max(1e-4);
         let fresnel = sampling::fresnel_dielectric(cos_i, eta);
         let reflected = dir - n * (2.0 * dir.dot(n));
         if u < fresnel {
-            (reflected, Vec3::ONE)
+            (reflected, Vec3::ONE, false)
         } else {
             match sampling::refract(dir, n, eta) {
-                Some(next) => (next, Vec3::splat(eta * eta)),
-                None => (reflected, Vec3::ONE),
+                Some(next) => (next, Vec3::splat(eta * eta), true),
+                None => (reflected, Vec3::ONE, false),
             }
         }
     }
@@ -1725,8 +1752,9 @@ impl Prepared {
     /// The share of a shadow ray a surface passes: Bob's `pass_through`.
     /// Opaque surfaces stop it (zero), a blend passes `1 - alpha`, and a
     /// transmissive one passes what its interface does not reflect, tinted by
-    /// the material's colour as the light enters it.
-    fn shadow_through(&self, triangle: &Triangle, dir: Vec3) -> Vec3 {
+    /// the material's colour as the light enters it - or, with an absorption
+    /// depth, by the medium over the distance to the surface on the way out.
+    fn shadow_through(&self, triangle: &Triangle, origin: Vec3, dir: Vec3) -> Vec3 {
         let material = &self.materials[triangle.material as usize];
         let alpha = material.opacity.clamp(0.0, 1.0);
         let transmission = material.transmission.clamp(0.0, 1.0);
@@ -1740,10 +1768,27 @@ impl Prepared {
         let front = cos < 0.0;
         let ior = material.ior.max(1.0001);
         // bobeRS's Fresnel takes eta = eta_i / eta_t (Bob's convention is the
-        // inverse), so the front face is 1 / ior here.
-        let eta = if front { 1.0 / ior } else { ior };
+        // inverse), so the front face is 1 / ior here. A depth surface is
+        // treated as if the ray started inside the medium it leaves (Bob),
+        // which uses the outside angle on both sides.
+        let eta = if front || material.depth > 0.0 { 1.0 / ior } else { ior };
         let fresnel = sampling::fresnel_dielectric(cos.abs(), eta);
-        let tint = if front { material.albedo } else { Vec3::ONE };
+        let tint = if material.depth > 0.0 {
+            if front {
+                Vec3::ONE
+            } else {
+                // The ray is taken to start inside the medium: absorb over
+                // its whole travel to this surface (Bob's `pass_through`).
+                let t = triangle
+                    .intersect(origin, dir, 1e-4, f32::INFINITY)
+                    .map_or(0.0, |(t, _, _, _)| t);
+                material.absorb_medium(t)
+            }
+        } else if front {
+            material.albedo
+        } else {
+            Vec3::ONE
+        };
         clear + tint * (blend * (1.0 - fresnel))
     }
 
@@ -2040,9 +2085,19 @@ impl Prepared {
         // Consecutive alpha pass-throughs (Bob's guard): a stack of blended
         // surfaces is not allowed to keep a path alive forever.
         let mut passes = 0usize;
+        // The absorption medium the ray is in: colour (linear) and extinction
+        // (1 / depth), zero in air (Bob's `sig`).
+        let mut medium = (Vec3::ZERO, 0.0f32);
         let mut depth = 0usize;
         while depth < bounces {
             let geometry = self.bvh.intersect(ray.origin, ray.dir, 1e30);
+            // The medium absorbs the segment before anything at its end is
+            // shaded (Bob's `sig`): light inside water dims with distance,
+            // and a ray that escapes without a hit is absorbed entirely.
+            if medium.1 > 0.0 {
+                let tmax = geometry.as_ref().map_or(1e30, |hit| hit.t);
+                throughput *= absorb(medium, tmax);
+            }
             // Distance fog: attenuate the segment and add the in-scattered
             // colour (Bob's homogeneous or height fog). It is applied before
             // the intersection is shaded, so everything behind it dims.
@@ -2259,7 +2314,13 @@ impl Prepared {
                 (next, Vec3::ONE, n.dot(next).max(1e-6) / PI, false)
             } else if transmission > 0.0 && u_lobe < transmission {
                 // The dielectric interface: smooth, so its pdf is a delta.
-                let (next, weight) = material.sample_glass(ng, ray.dir, hit.front, u1);
+                let (next, weight, refracted) =
+                    material.sample_glass(ng, ray.dir, hit.front, u1);
+                if refracted {
+                    // Entering a medium starts absorption, leaving clears it
+                    // (Bob's one-medium `sig`, from the unshaded material).
+                    medium = if hit.front { base.medium() } else { (Vec3::ZERO, 0.0) };
+                }
                 (next, weight / transmission, 0.0, true)
             } else {
                 let u_lobe = if transmission > 0.0 {
@@ -2460,10 +2521,12 @@ impl Prepared {
         let origin = p + n * bias;
         let transmittance = if distance.is_finite() {
             self.bvh.transmit(origin, wi, distance - bias * 2.0, |triangle| {
-                self.shadow_through(triangle, wi)
+                self.shadow_through(triangle, origin, wi)
             })
         } else {
-            self.bvh.transmit(origin, wi, 1e30, |triangle| self.shadow_through(triangle, wi))
+            self.bvh.transmit(origin, wi, 1e30, |triangle| {
+                self.shadow_through(triangle, origin, wi)
+            })
         };
         if transmittance.max_element() <= 0.0 {
             return Vec3::ZERO;
@@ -5970,6 +6033,137 @@ mod tests {
             &[],
         );
         assert!(coated.coat_pdf(n, n, v) > broad.coat_pdf(n, n, v));
+    }
+
+    #[test]
+    fn depth_medium_absorbs_by_beer_lambert() {
+        let surface = Surface {
+            color: [0.5, 0.5, 0.5],
+            transmission: 1.0,
+            depth: 1.0,
+            ..Surface::default()
+        };
+        let material = Material::prepare(&surface, &[]);
+        let colour = material.albedo; // linear light
+        let (c, k) = material.medium();
+        assert_eq!(c, colour);
+        assert!((k - 1.0).abs() < 1e-6, "{k}");
+        // One depth of the medium lets the colour through; two, its square.
+        let one = material.absorb_medium(1.0);
+        assert!((one - colour).length() < 1e-5, "{one:?} vs {colour:?}");
+        let two = material.absorb_medium(2.0);
+        assert!((two - colour * colour).length() < 1e-5, "{two:?}");
+        // No depth, or no transmission: no medium.
+        for surface in [
+            Surface { color: [0.5; 3], transmission: 1.0, depth: 0.0, ..Surface::default() },
+            Surface { color: [0.5; 3], transmission: 0.0, depth: 1.0, ..Surface::default() },
+        ] {
+            let material = Material::prepare(&surface, &[]);
+            assert_eq!(material.absorb_medium(3.0), Vec3::ONE);
+        }
+        // The colour floor keeps a black medium above zero.
+        let black = Material::prepare(
+            &Surface { color: [0.0; 3], transmission: 1.0, depth: 0.5, ..Surface::default() },
+            &[],
+        );
+        let through = black.absorb_medium(1.0);
+        assert!(through.min_element() > 0.0 && through.max_element() < 1e-6, "{through:?}");
+    }
+
+    #[test]
+    fn a_depth_medium_tints_the_shadow_ray() {
+        // A 20 cm slab of water: a shadow ray leaving the floor below it
+        // upward crosses the slab's top face from inside and is absorbed over
+        // the distance it travelled in the medium (Bob's `pass_through`).
+        let mut scene = Scene::default();
+        scene.settings.width = 8;
+        scene.settings.height = 8;
+        scene.settings.ground = false;
+        let slab = geom::box_mesh(2.0, 2.0, 0.2, Some(0.0));
+        let water = Surface {
+            color: [0.5, 0.5, 0.5],
+            transmission: 1.0,
+            ior: 1.33,
+            depth: 1.0,
+            ..Surface::default()
+        };
+        let prepared = prepare_scene(&scene, &[MeshSource { geometry: &slab, surface: water }]);
+        let top = prepared
+            .bvh
+            .triangles()
+            .iter()
+            .find(|t| t.face_normal().z > 0.9)
+            .expect("the slab has a top face");
+        let origin = Vec3::new(0.0, 0.0, -0.5);
+        let through = prepared.shadow_through(top, origin, Vec3::Z);
+        let material = &prepared.materials[top.material as usize];
+        // The top face is 0.7 m away; from inside, Fresnel is at the outside
+        // angle (Bob passes ior for a depth surface, 1/ior in bobeRS's
+        // convention), then the medium absorbs.
+        let fresnel = sampling::fresnel_dielectric(1.0, 1.0 / 1.33);
+        let expected = material.absorb_medium(0.7) * (1.0 - fresnel);
+        assert!((through - expected).length() < 1e-4, "{through:?} vs {expected:?}");
+        assert!(through.x < 0.7, "a metre of the medium absorbs: {through:?}");
+        // The same surface without a depth passes untinted on the way out.
+        let clear = prepare_scene(
+            &scene,
+            &[MeshSource {
+                geometry: &slab,
+                surface: Surface { color: [0.5; 3], transmission: 1.0, ior: 1.0, ..Surface::default() },
+            }],
+        );
+        let top = clear.bvh.triangles().iter().find(|t| t.face_normal().z > 0.9).unwrap();
+        let passed = clear.shadow_through(top, origin, Vec3::Z);
+        assert!((passed - Vec3::ONE).length() < 1e-4, "{passed:?}");
+    }
+
+    #[test]
+    fn a_depth_medium_absorbs_the_camera_path() {
+        let mut scene = Scene::default();
+        scene.settings.width = 16;
+        scene.settings.height = 12;
+        scene.settings.spp = 192;
+        scene.settings.bounces = 12;
+        scene.settings.ground = false;
+        scene.settings.clamp = 0.0;
+        scene.world.top = [1.0; 3];
+        scene.world.horizon = [1.0; 3];
+        scene.world.bottom = [1.0; 3];
+        scene.world.strength = 1.0;
+        scene.lights.push(Light { kind: LightKind::Point, power: 0.0, ..Light::default() });
+        let sphere = geom::sphere_mesh_rings(0.5, 24, 16);
+        let render = |surface: Surface| {
+            render_scene(&scene, &[MeshSource { geometry: &sphere, surface }])
+        };
+        let mean = |image: &Image| {
+            image.pixels.iter().map(|p| luminance(*p)).sum::<f32>() / image.pixels.len() as f32
+        };
+        // Clear glass in a white furnace stays one; a medium absorbs.
+        let clear = mean(&render(Surface { transmission: 1.0, ..Surface::default() }));
+        assert!((clear - 1.0).abs() < 0.02, "clear furnace mean {clear}");
+        let grey = mean(&render(Surface {
+            color: [0.5, 0.5, 0.5],
+            transmission: 1.0,
+            depth: 1.0,
+            ..Surface::default()
+        }));
+        assert!(grey < 0.95 && grey > 0.1, "the medium absorbs: {grey}");
+        // A red medium lets more red through than green.
+        let red = render(Surface {
+            color: [1.0, 0.2, 0.2],
+            transmission: 1.0,
+            depth: 1.0,
+            ..Surface::default()
+        });
+        let mean = |channel: fn(&Vec3) -> f32| {
+            red.pixels.iter().map(channel).sum::<f32>() / red.pixels.len() as f32
+        };
+        assert!(
+            mean(|p| p.x) - mean(|p| p.y) > 0.05,
+            "the medium tints: {} vs {}",
+            mean(|p| p.x),
+            mean(|p| p.y)
+        );
     }
 
     #[test]
