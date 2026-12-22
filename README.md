@@ -378,9 +378,9 @@ child of its group node.
 ## Test output
 
 ```
-running 370 tests
+running 369 tests
 ...
-test result: ok. 361 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out
+test result: ok. 360 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out
 
 Running unittests src\main.rs
 running 12 tests

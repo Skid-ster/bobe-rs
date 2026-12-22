@@ -62,8 +62,8 @@ cmake involved. The project itself is MIT licensed.
 
 ## How it is checked
 
-- Unit and property tests plus end-to-end tests: 416 total (370 lib, 12 main, 13 cli,
-  2 corpus, 17 e2e, 2 mcp), 407 passing (9 lib tests are ignored), run by `cargo test`.
+- Unit and property tests plus end-to-end tests: 415 total (369 lib, 12 main, 13 cli,
+  2 corpus, 17 e2e, 2 mcp), 406 passing (9 lib tests are ignored), run by `cargo test`.
 - Corpus tests over real Bob scripts: eight upstream `.pipe` files checked in under
   `tests/corpus/` with their upstream paths, URLs and sha256 sums in `MANIFEST.md`. Two of
   them are recorded expected failures (a parser depth guard and an eval depth guard), so a

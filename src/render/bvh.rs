@@ -268,64 +268,6 @@ impl Bvh {
         best
     }
 
-    /// Whether anything blocks the ray before `t_max` (shadow rays).
-    #[inline]
-    pub fn occluded(&self, origin: Vec3, dir: Vec3, t_max: f32) -> bool {
-        if self.nodes.is_empty() {
-            return false;
-        }
-        let origin = Vec3A::from(origin);
-        let dir = Vec3A::from(dir);
-        let inv = dir.recip();
-        let mut stack = [StackEntry { node: 0, t: 0.0 }; STACK];
-        let mut depth = 1;
-        match slab(&self.nodes[0], origin, inv, t_max) {
-            Some(t) => stack[0] = StackEntry { node: 0, t },
-            None => return false,
-        }
-        while depth > 0 {
-            depth -= 1;
-            let entry = stack[depth];
-            let node = &self.nodes[entry.node as usize];
-            if node.count > 0 {
-                let start = node.left as usize;
-                for &slot in &self.order[start..start + node.count as usize] {
-                    if self.triangles[slot as usize]
-                        .intersect_a(origin, dir, 1e-4, t_max)
-                        .is_some()
-                    {
-                        return true;
-                    }
-                }
-            } else {
-                let left = slab(&self.nodes[node.left as usize], origin, inv, t_max);
-                let right = slab(&self.nodes[node.right as usize], origin, inv, t_max);
-                match (left, right) {
-                    (Some(tl), Some(tr)) => {
-                        if tl <= tr {
-                            stack[depth] = StackEntry { node: node.right, t: tr };
-                            stack[depth + 1] = StackEntry { node: node.left, t: tl };
-                        } else {
-                            stack[depth] = StackEntry { node: node.left, t: tl };
-                            stack[depth + 1] = StackEntry { node: node.right, t: tr };
-                        }
-                        depth += 2;
-                    }
-                    (Some(tl), None) => {
-                        stack[depth] = StackEntry { node: node.left, t: tl };
-                        depth += 1;
-                    }
-                    (None, Some(tr)) => {
-                        stack[depth] = StackEntry { node: node.right, t: tr };
-                        depth += 1;
-                    }
-                    (None, None) => {}
-                }
-            }
-        }
-        false
-    }
-
     /// The transmittance along the ray up to `t_max`: every triangle it crosses
     /// multiplies in `through` (a blended or transmissive surface passes part
     /// of a shadow ray), and the walk stops once a surface returns zero
@@ -583,14 +525,6 @@ mod tests {
         let bvh = Bvh::new(triangles);
         let hit = bvh.intersect(Vec3::new(0.0, 0.0, 2.0), -Vec3::Z, f32::INFINITY).unwrap();
         assert!((hit.t - 2.0).abs() < 1e-5, "{hit:?}");
-    }
-
-    #[test]
-    fn occluded_stops_at_any_hit() {
-        let bvh = Bvh::new(quad());
-        assert!(bvh.occluded(Vec3::new(0.0, 0.0, 2.0), -Vec3::Z, f32::INFINITY));
-        assert!(!bvh.occluded(Vec3::new(0.0, 0.0, 2.0), -Vec3::Z, 1.0));
-        assert!(!bvh.occluded(Vec3::new(3.0, 0.0, 2.0), -Vec3::Z, f32::INFINITY));
     }
 
     #[test]
