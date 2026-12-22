@@ -912,6 +912,8 @@ fn surface(material: &Material) -> render::Surface {
         sheen: material.sheen,
         sheen_roughness: material.sheen_roughness,
         sheen_color: material.sheen_color,
+        edge: material.edge,
+        depth: material.depth,
         texture: material.texture.clone(),
         rough_texture: material.rough_texture.clone(),
         bump_texture: material.bump_texture.clone(),

@@ -49,6 +49,12 @@ pub struct Surface {
     pub sheen: f32,
     pub sheen_roughness: f32,
     pub sheen_color: [f32; 3],
+    /// The metal grazing tint (Bob's `edge=`, sRGB): the complex-IOR edge
+    /// colour of a conductor's Fresnel. Zero = plain Schlick on F0.
+    pub edge: [f32; 3],
+    /// Absorption depth in metres (Bob's `depth=`): the material colour is
+    /// what one depth of the medium lets through. 0 = no medium.
+    pub depth: f32,
     /// Image textures (PNG paths) modulating the colour, the roughness and
     /// the normal (a height map), and how many metres one tile covers.
     pub texture: Option<String>,
@@ -97,6 +103,8 @@ impl Default for Surface {
             sheen: 0.0,
             sheen_roughness: 0.5,
             sheen_color: [1.0, 1.0, 1.0],
+            edge: [0.0, 0.0, 0.0],
+            depth: 0.0,
             texture: None,
             rough_texture: None,
             bump_texture: None,
@@ -549,6 +557,28 @@ fn alpha_of(roughness: f32) -> f32 {
     (roughness.clamp(0.0, 1.0) * roughness.clamp(0.0, 1.0)).max(0.01)
 }
 
+/// Conductor Fresnel from reflectivity `r` and edge tint `g` (Gulbrandsen
+/// 2014, Bob's `fresnel_metal`): the complex IOR they map to, then the exact
+/// unpolarised Fresnel term at `c = cos(theta)`. At normal incidence this is
+/// `r` whatever the tint; at grazing it goes to one.
+fn fresnel_metal(c: f32, r: f32, g: f32) -> f32 {
+    let r = r.clamp(0.0, 0.99);
+    let sr = r.sqrt();
+    let n = g * (1.0 - r) / (1.0 + r) + (1.0 - g) * (1.0 + sr) / (1.0 - sr);
+    let k2 = (((n + 1.0) * (n + 1.0) * r - (n - 1.0) * (n - 1.0)) / (1.0 - r)).max(0.0);
+    let c2 = c * c;
+    let s2 = 1.0 - c2;
+    let t0 = n * n - k2 - s2;
+    let ab = (t0 * t0 + 4.0 * n * n * k2).sqrt();
+    let a = (0.5 * (ab + t0)).max(0.0).sqrt();
+    let t1 = ab + c2;
+    let t2 = 2.0 * a * c;
+    let rs = (t1 - t2) / (t1 + t2);
+    let t3 = c2 * ab + s2 * s2;
+    let t4 = t2 * s2;
+    0.5 * rs * (1.0 + (t3 - t4) / (t3 + t4))
+}
+
 // ------------------------------------------------------------------ prepared
 
 #[derive(Clone, Copy)]
@@ -587,6 +617,10 @@ struct Material {
     /// The sheen lobe's tint (linear) and roughness.
     sheen_color: Vec3,
     sheen_roughness: f32,
+    /// The metal grazing tint (linear), Bob's `edge=`.
+    edge: Vec3,
+    /// The absorption medium's depth in metres (0 = none).
+    depth: f32,
     /// The perceptual roughness, kept so the shaders can jitter it.
     roughness: f32,
     /// The procedural pattern, its second colour (linear) and the parameters
@@ -660,6 +694,8 @@ impl Material {
             coat_alpha: alpha_of(surface.clearcoat_roughness),
             sheen_color: sampling::srgb_to_linear(surface.sheen_color),
             sheen_roughness: surface.sheen_roughness.clamp(0.0, 1.0),
+            edge: sampling::srgb_to_linear(surface.edge),
+            depth: surface.depth.max(0.0),
             roughness,
             shader: surface.shader,
             emissive,
@@ -911,7 +947,22 @@ impl Material {
             brdf += self.sheen_color * (self.sheen * d * sampling::charlie_vis(nv, nl));
         }
         if h != Vec3::ZERO {
-            let fresnel = sampling::schlick(self.f0, vh);
+            // The metal's Fresnel: a plain Schlick on F0, or - with Bob's
+            // `edge=` tint - his complex-IOR conductor curve blended in by the
+            // metalness.
+            let fresnel = if self.metallic > 0.0 && self.edge.max_element() > 0.0 {
+                let b = self.albedo;
+                sampling::schlick(Vec3::splat(0.04), vh).lerp(
+                    Vec3::new(
+                        fresnel_metal(vh, b.x, self.edge.x),
+                        fresnel_metal(vh, b.y, self.edge.y),
+                        fresnel_metal(vh, b.z, self.edge.z),
+                    ),
+                    self.metallic,
+                )
+            } else {
+                sampling::schlick(self.f0, vh)
+            };
             let (d, g1v) = self.spec_dg(n, h, v);
             let g = if self.asp < 1.0 {
                 g1v * self.spec_dg(n, h, l).1
@@ -5797,6 +5848,8 @@ mod tests {
             sheen: material.sheen,
             sheen_roughness: material.sheen_roughness,
             sheen_color: material.sheen_color,
+            edge: material.edge,
+            depth: material.depth,
             texture: material.texture.clone(),
             rough_texture: material.rough_texture.clone(),
             bump_texture: material.bump_texture.clone(),
@@ -5917,6 +5970,55 @@ mod tests {
             &[],
         );
         assert!(coated.coat_pdf(n, n, v) > broad.coat_pdf(n, n, v));
+    }
+
+    #[test]
+    fn metal_edge_tint_is_the_complex_ior_fresnel() {
+        // Gulbrandsen's parametrization: at normal incidence the conductor
+        // reflectance is the reflectivity itself, whatever the edge tint, and
+        // at grazing incidence every conductor goes to a mirror.
+        for (r, g) in [(0.98f32, 0.75f32), (0.75, 0.54), (0.95, 0.82)] {
+            assert!((fresnel_metal(1.0, r, g) - r).abs() < 1e-6, "r={r} g={g}");
+            assert!(
+                (fresnel_metal(1.0, r, 0.2) - r).abs() < 1e-6,
+                "the tint does not move normal incidence"
+            );
+            assert!((fresnel_metal(0.0, r, g) - 1.0).abs() < 1e-6);
+        }
+        // The tint shows at grazing angles: two edge tints differ mid-way.
+        assert!((fresnel_metal(0.3, 0.9, 0.2) - fresnel_metal(0.3, 0.9, 0.9)).abs() > 1e-3);
+        // A reflectivity of 1 is clamped under 1 so the n/k solve stays finite.
+        assert!(fresnel_metal(0.5, 1.0, 0.5).is_finite());
+    }
+
+    #[test]
+    fn the_edge_tint_tints_only_a_metal_fresnel() {
+        let n = Vec3::Z;
+        let v = Vec3::new(0.9, 0.0, 0.435).normalize();
+        let l = Vec3::new(-0.9, 0.0, 0.435).normalize();
+        let metal = |edge: [f32; 3], metallic: f32| {
+            Material::prepare(
+                &Surface {
+                    color: [0.9, 0.5, 0.2],
+                    metallic,
+                    roughness: 0.2,
+                    edge,
+                    ..Surface::default()
+                },
+                &[],
+            )
+        };
+        let warm = metal([0.9, 0.6, 0.2], 1.0).eval(n, v, l);
+        let cool = metal([0.2, 0.5, 0.9], 1.0).eval(n, v, l);
+        let plain = metal([0.0; 3], 1.0).eval(n, v, l);
+        assert!((warm - cool).abs().max_element() > 1e-3, "{warm:?} vs {cool:?}");
+        assert!((warm.x / warm.z) > (cool.x / cool.z), "the warm tint is redder: {warm:?} {cool:?}");
+        // Without an edge tint the Fresnel is Schlick on F0, exactly.
+        assert_eq!(plain, metal([0.0; 3], 1.0).eval(n, v, l));
+        // A dielectric ignores it (Bob gates the tint on metallic > 0).
+        let bare = metal([0.0; 3], 0.0).eval(n, v, l);
+        let tinted = metal([0.9, 0.2, 0.1], 0.0).eval(n, v, l);
+        assert_eq!(bare, tinted);
     }
 
     #[test]
