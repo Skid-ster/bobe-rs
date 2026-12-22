@@ -269,6 +269,8 @@ cargo run -- eval examples\r6_rig.pipe --out proof\r6_rig.glb --scene
 python proof\make_hdri.py
 cargo run --release -- eval proof\hdri.pipe --render proof\hdri_render.png
 cargo run --release -- eval proof\shader.pipe --render proof\shader_render.png
+cargo run --release -- eval examples\emissive.pipe --render proof\emissive_render.png
+cargo run --release -- eval examples\sky.pipe --render proof\sky_render.png
 python proof\image_diff.py old.png new.png
 cargo run -- eval examples\base.pipe --set outer=0.3
 cargo run -- eval examples\base.pipe --variant "outer=0.3" --variant "outer=0.5"
@@ -1022,6 +1024,12 @@ nor blown out, and that it has real variation.
 `proof/shader_render.png`: `proof/shader.pipe` - twelve tiles, one per procedural shader
 (checker, noise, marble, wood, gradient, brick, voronoi, wave, stripes, alpine, windows,
 ripple), each shaded in its part's object space.
+
+`proof/emissive_render.png` (`examples/emissive.pipe`, 720x1280, 64 spp, 96 s) is the
+emitter-lit gallery: the glowing bar is the only real light, the wall and the six balls are
+lit by it, and the chrome ball shows it reflected. `proof/sky_render.png`
+(`examples/sky.pipe`, same settings, 57 s) is the plaza under the gradient sky - the sky is
+the only light and the soft shadow is pure sky occlusion.
 
 `proof/character_denoised.png` is the same character frame as `proof/character_render.png`
 with `--denoise` (OIDN over the linear frame, guided by albedo and shading normal), and
