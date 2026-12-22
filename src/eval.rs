@@ -50,6 +50,12 @@ pub struct Material {
     /// The sheen lobe's roughness and tint (sRGB), for a true sheen BRDF.
     pub sheen_roughness: f32,
     pub sheen_color: [f32; 3],
+    /// The metal grazing tint (Bob's `edge=`), sRGB: a conductor's complex-IOR
+    /// edge colour for its Fresnel. Zero = plain Schlick on F0.
+    pub edge: [f32; 3],
+    /// Absorption depth in metres (Bob's `depth=`): the colour is what one
+    /// depth of the medium lets through. 0 = no medium.
+    pub depth: f32,
     /// Image textures (PNG paths) modulating the colour, the roughness and the
     /// normal (a height map), and how many metres one tile covers (larger tiles
     /// = smaller pattern).
@@ -110,6 +116,8 @@ impl Default for Material {
             sheen: 0.0,
             sheen_roughness: 0.5,
             sheen_color: [1.0, 1.0, 1.0],
+            edge: [0.0, 0.0, 0.0],
+            depth: 0.0,
             round: 0.0,
             texture: None,
             rough_texture: None,
@@ -2244,7 +2252,8 @@ impl Evaluator {
                     &[
                         "name", "color", "alpha", "metallic", "roughness", // stored
                         "emission", "emissive", "transmission", "ior", "clearcoat", "sheen",
-                        "clearcoat_roughness", "sheen_roughness", "sheen_color",
+                        "clearcoat_roughness", "sheen_roughness", "sheen_color", "edge",
+                        "depth",
                         "texture", "rough_tex", "bump_tex", "tscale", // stored: the maps and their tile size
                         "bump", "shader", "color2", "scale", "lit", "snow", // stored: the shader
                         "round", // stored: rounded-edge shading radius
@@ -2252,12 +2261,12 @@ impl Evaluator {
                         "aniso", "brush", // stored: brushed-metal grooves
                         "dirt", // stored: grime in crevices
                         "subsurface", "sss_radius", "sss_color", // stored: the random walk
-                        "depth", "faces", // checked, not stored
+                        "faces", // checked, not stored
                     ],
                 )?;
                 // These material fields are evaluated (so errors still surface)
                 // but have no effect yet.
-                for key in ["depth", "faces"] {
+                for key in ["faces"] {
                     if let Some((expr, _)) = map.get(key) {
                         let _ = self.eval_expr(expr)?;
                     }
@@ -2352,6 +2361,13 @@ impl Evaluator {
                 if let Some((expr, span)) = map.get("sheen_color") {
                     let value = self.eval_expr(expr)?;
                     mesh.material.sheen_color = parse_color(&value, *span)?;
+                }
+                if let Some((expr, span)) = map.get("edge") {
+                    let value = self.eval_expr(expr)?;
+                    mesh.material.edge = parse_color(&value, *span)?;
+                }
+                if let Some(depth) = self.num_optional(&map, "depth")? {
+                    mesh.material.depth = depth.max(0.0) as f32;
                 }
                 if let Some(alpha) = self.num_optional(&map, "alpha")? {
                     mesh.material.alpha = alpha.clamp(0.0, 1.0) as f32;
@@ -4112,14 +4128,24 @@ fn material_preset(name: &str) -> Option<Material> {
             0.2
         };
         material.color = if aluminium { [0.91, 0.92, 0.92] } else { [0.75, 0.76, 0.78] };
+        // Edge tints from measured complex IORs (Gulbrandsen's fit).
+        material.edge = if aluminium {
+            [0.97, 0.979, 0.988]
+        } else if has("chrome") {
+            [0.571, 0.556, 0.688]
+        } else {
+            [0.577, 0.54, 0.579]
+        };
     } else if has("gold") || has("brass") {
         material.metallic = 1.0;
         material.roughness = 0.2;
         material.color = if has("brass") { [0.89, 0.72, 0.42] } else { [1.0, 0.78, 0.34] };
+        material.edge = if has("brass") { [0.988, 0.976, 0.843] } else { [0.998, 0.981, 0.751] };
     } else if has("copper") {
         material.metallic = 1.0;
         material.roughness = 0.25;
         material.color = [0.95, 0.64, 0.54];
+        material.edge = [0.996, 0.957, 0.823];
     } else if has("glass") {
         material.roughness = 0.0;
         material.color = [0.98, 0.99, 1.0];
@@ -4130,13 +4156,17 @@ fn material_preset(name: &str) -> Option<Material> {
         material.color = [0.45, 0.8, 0.85];
         material.transmission = 1.0;
         material.ior = 1.33;
+        // The colour is what one metre of the medium lets through.
+        material.depth = 1.0;
     } else if has("plastic") {
         material.roughness = 0.35;
+        material.clearcoat = 0.3;
     } else if has("rubber") {
         material.roughness = 0.9;
         material.color = [0.05, 0.05, 0.05];
     } else if has("ceramic") || has("porcelain") {
         material.roughness = 0.15;
+        material.clearcoat = 0.8;
         material.color = [0.92, 0.91, 0.88];
         // Porcelain lets light a millimetre or two in (Bob's preset).
         material.subsurface = 1.0;
@@ -4150,6 +4180,7 @@ fn material_preset(name: &str) -> Option<Material> {
         material.shader_scale = 6.0;
     } else if has("marble") {
         material.roughness = 0.12;
+        material.clearcoat = 0.6;
         material.color = [0.93, 0.92, 0.9];
         material.shader = "marble".to_string();
         material.color2 = crate::render::sampling::linear_to_srgb(Vec3::new(0.35, 0.36, 0.4));
@@ -4181,6 +4212,7 @@ fn material_preset(name: &str) -> Option<Material> {
         material.shader_scale = 0.3;
     } else if has("fabric") || has("velvet") || has("cloth") {
         material.roughness = 0.95;
+        material.sheen = 1.0;
     } else if has("neon") || has("emit") || has("lamp") {
         material.roughness = 0.4;
     } else {
@@ -4188,6 +4220,7 @@ fn material_preset(name: &str) -> Option<Material> {
     }
     // Bob's constants above are linear; sRGB is what bobeRS stores.
     material.color = crate::render::sampling::linear_to_srgb(Vec3::from(material.color));
+    material.edge = crate::render::sampling::linear_to_srgb(Vec3::from(material.edge));
     Some(material)
 }
 
@@ -5302,6 +5335,78 @@ mod tests {
         assert_eq!(material.metallic, 0.0);
         assert_eq!(material.color, [0.5, 0.6, 0.3]);
         assert!((material.roughness - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn presets_copy_bobs_extra_fields() {
+        // Bob's preset (lang.rt) sets every extra field by field; a preset
+        // that drops one shades differently from his.
+        let preset = |name: &str| {
+            eval_src(&format!("box(1, 1, 1) | mat(\"{name}\")")).unwrap().parts[0].material.clone()
+        };
+        let plastic = preset("plastic");
+        assert!((plastic.roughness - 0.35).abs() < 1e-6);
+        assert!((plastic.clearcoat - 0.3).abs() < 1e-6, "plastic clearcoat {}", plastic.clearcoat);
+        for name in ["ceramic", "porcelain"] {
+            let m = preset(name);
+            assert!((m.roughness - 0.15).abs() < 1e-6, "{name}");
+            assert!((m.clearcoat - 0.8).abs() < 1e-6, "{name} clearcoat {}", m.clearcoat);
+        }
+        assert!((preset("marble").clearcoat - 0.6).abs() < 1e-6);
+        for name in ["fabric", "velvet", "cloth"] {
+            let m = preset(name);
+            assert!((m.roughness - 0.95).abs() < 1e-6, "{name}");
+            assert!((m.sheen - 1.0).abs() < 1e-6, "{name} sheen {}", m.sheen);
+        }
+        let water = preset("water");
+        assert_eq!(water.transmission, 1.0);
+        assert!((water.depth - 1.0).abs() < 1e-6, "water depth {}", water.depth);
+        // An explicit argument still overrides the preset.
+        let out = eval_src("box(1, 1, 1) | mat(\"plastic\", clearcoat=0.9)").unwrap();
+        assert!((out.parts[0].material.clearcoat - 0.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mat_carries_the_absorption_depth() {
+        let out = eval_src("box(1, 1, 1) | mat(depth=0.5, transmission=1)").unwrap();
+        assert!((out.parts[0].material.depth - 0.5).abs() < 1e-6);
+        // A negative depth is no medium.
+        let out = eval_src("box(1, 1, 1) | mat(depth=-2)").unwrap();
+        assert_eq!(out.parts[0].material.depth, 0.0);
+        let out = eval_src("box(1, 1, 1)").unwrap();
+        assert_eq!(out.parts[0].material.depth, 0.0);
+    }
+
+    #[test]
+    fn mat_carries_the_edge_tint() {
+        let out = eval_src("box(1, 1, 1) | mat(edge=(1, 0.5, 0))").unwrap();
+        assert_eq!(out.parts[0].material.edge, [1.0, 0.5, 0.0]);
+        let out = eval_src("box(1, 1, 1) | mat(edge=\"#336699\")").unwrap();
+        assert_eq!(out.parts[0].material.edge, [0.2, 0.4, 0.6]);
+        // Default: none.
+        let out = eval_src("box(1, 1, 1)").unwrap();
+        assert_eq!(out.parts[0].material.edge, [0.0; 3]);
+    }
+
+    #[test]
+    fn metal_presets_carry_bobs_edge_tint() {
+        // Bob's preset edge colours are linear constants (Gulbrandsen's
+        // measured complex IORs); bobeRS stores sRGB and the renderer
+        // linearises, so decode and compare to Bob's numbers.
+        for (name, linear) in [
+            ("steel", [0.577, 0.54, 0.579]),
+            ("chrome", [0.571, 0.556, 0.688]),
+            ("aluminium", [0.97, 0.979, 0.988]),
+            ("gold", [0.998, 0.981, 0.751]),
+            ("brass", [0.988, 0.976, 0.843]),
+            ("copper", [0.996, 0.957, 0.823]),
+        ] {
+            let out = eval_src(&format!("box(1, 1, 1) | mat(\"{name}\")")).unwrap();
+            same_colour(bobe_linear(out.parts[0].material.edge), linear, name);
+        }
+        // A non-metal preset has no edge tint.
+        let out = eval_src("box(1, 1, 1) | mat(\"plastic\")").unwrap();
+        assert_eq!(out.parts[0].material.edge, [0.0; 3]);
     }
 
     /// Bob's colour pipeline (lang.rt `colour`/`lin`): a script gives sRGB and

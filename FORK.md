@@ -87,11 +87,15 @@ cmake involved. The project itself is MIT licensed.
 steps" sections are the full list; the biggest items are:
 
 - The path tracer is close to Bob's but not identical: agx/filmic/standard tone curves fall
-  back to ACES, the metal `edge` grazing tint and `depth=` absorption are not carried, and
-  textures are sampled through UVs where Bob projects them triplanar. The sampler is
-  Owen-scrambled Sobol against Bob's PCG32 and the denoiser is Intel OIDN rather than Bob's
-  own, so noise and exact pixels differ even where the image converges to the same one. Bob's
-  experimental GPU renderers (OptiX, Metal) are not ported.
+  back to ACES, and textures are sampled through UVs where Bob projects them triplanar. The
+  sampler is Owen-scrambled Sobol against Bob's PCG32 and the denoiser is Intel OIDN rather
+  than Bob's own, so noise and exact pixels differ even where the image converges to the
+  same one. Bob's experimental GPU renderers (OptiX, Metal) are not ported. The metal edge
+  tint and the depth medium are carried; material alpha, spot lights, transparent RGBA
+  output, Bob's physical sky and HDRI environments, MIS for analytic lights, emissive
+  triangles and the sky, a smooth dielectric interface for `transmission=`/`ior=` glass,
+  depth of field, bloom and lens effects, a real coat lobe, a sheen lobe and the
+  wear/dirt/anisotropy/roughness-variation/subsurface extras are in.
   Animation is the R6/R15 slice: no IK or physics, because Bob has none either - his
   `@anim` is per-frame script re-evaluation (`t`, `frame`, `frames`, `fps`) and his sources
   have no rig, joint, IK solver or physics step, so there is nothing to port; markers, `CurveAnimation` curves and face

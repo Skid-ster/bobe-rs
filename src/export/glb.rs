@@ -400,6 +400,7 @@ pub fn export_glb_scene_with_skin(
                     if !extensions.is_empty() {
                         entry["extensions"] = Json::Object(extensions);
                     }
+
                     materials.push(entry);
                     material_slots.len() - 1
                 }
@@ -1233,6 +1234,22 @@ mod tests {
         assert_eq!(factor[1].as_f64(), Some(0.0));
         assert_eq!(factor[2].as_f64(), Some(1.0));
         assert_eq!(factor[3].as_f64(), Some(1.0));
+    }
+
+    #[test]
+    fn writes_the_material_alpha() {
+        let translucent = Material { alpha: 0.4, ..Material::default() };
+        let doc = read_glb(&export_glb(&[box_part("box", translucent, None)]));
+        let material = &doc["materials"][0];
+        let factor = material["pbrMetallicRoughness"]["baseColorFactor"].as_array().unwrap();
+        assert_eq!(factor[3].as_f64(), Some(0.4f32 as f64), "{factor:?}");
+        assert_eq!(material["alphaMode"].as_str(), Some("BLEND"));
+        // Fully opaque: alpha one and no blend mode.
+        let doc = read_glb(&export_glb(&[box_part("box", Material::default(), None)]));
+        let material = &doc["materials"][0];
+        let factor = material["pbrMetallicRoughness"]["baseColorFactor"].as_array().unwrap();
+        assert_eq!(factor[3].as_f64(), Some(1.0));
+        assert!(material.get("alphaMode").is_none(), "{material:?}");
     }
 
     #[test]
