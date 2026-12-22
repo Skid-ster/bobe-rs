@@ -6,10 +6,16 @@
 //! reads), optionally written to disk, and the rig GLB with its smooth skin
 //! for Blender.
 //!
-//! It does not talk to Roblox Studio itself. Driving Studio needs a
-//! Studio-side bridge - a plugin inside Studio that receives the clip - and
-//! this crate does not ship one; the written JSON is exactly what such a
-//! bridge consumes.
+//! Driving Studio works through the Studio bridge: this server also keeps a
+//! tiny HTTP mailbox on localhost that the Studio plugin (`studio_bridge/`)
+//! polls. Every clip `pose_clip` builds is published there, so the plugin can
+//! register it as an `Animation` and play it on an R6/R15 rig without any
+//! copy-paste. See [`StudioBridge`].
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{schemars, tool, tool_router, transport::stdio, ServiceExt};
@@ -25,13 +31,244 @@ use crate::{eval, lexer, parser};
 pub struct BobersServer;
 
 /// Serve the MCP protocol on stdin/stdout until the client disconnects.
+///
+/// Also starts the Studio bridge (unless its port is taken).
 pub async fn serve_stdio() -> Result<(), String> {
+    start_bridge();
     let running = BobersServer
         .serve(stdio())
         .await
         .map_err(|error| format!("mcp: initialize: {error}"))?;
     running.waiting().await.map_err(|error| format!("mcp: {error}"))?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Studio bridge: the mailbox the Studio plugin polls
+// ---------------------------------------------------------------------------
+
+/// The port the Studio plugin polls by default (`BOBERS_BRIDGE_PORT` overrides
+/// it; the plugin reads its own `bridgeUrl` plugin setting).
+pub const BRIDGE_PORT: u16 = 7878;
+
+/// The bridge of this process, if the port could be bound. Set once by
+/// [`start_bridge`]; a process without the bridge just writes clip files.
+static BRIDGE: OnceLock<Option<StudioBridge>> = OnceLock::new();
+
+fn bridge() -> Option<&'static StudioBridge> {
+    BRIDGE.get().and_then(Option::as_ref)
+}
+
+/// Start the bridge on `BOBERS_BRIDGE_PORT` (or [`BRIDGE_PORT`]), once per
+/// process. A taken port disables it with a note on stderr instead of failing
+/// the server: the MCP tools still work, only the plugin cannot poll.
+fn start_bridge() {
+    let _ = BRIDGE.set(match StudioBridge::start(bridge_port()) {
+        Ok(bridge) => Some(bridge),
+        Err(error) => {
+            eprintln!("{error} (the Studio bridge is off)");
+            None
+        }
+    });
+}
+
+fn bridge_port() -> u16 {
+    std::env::var("BOBERS_BRIDGE_PORT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(BRIDGE_PORT)
+}
+
+#[derive(Debug, Default)]
+struct BridgeState {
+    /// Bumped by every publish; the plugin plays a clip once per sequence.
+    seq: u64,
+    /// When the latest clip was published (Unix milliseconds): the plugin
+    /// compares it with its own start time, so reloading it does not replay
+    /// an old clip while a clip sent during the reload still plays.
+    published_millis: u128,
+    /// The latest clip JSON, served as `GET /clip`.
+    clip: Option<String>,
+    /// The plugin's latest acknowledgement, opaque JSON.
+    ack: Option<String>,
+    /// Requests served, for `GET /health`.
+    requests: u64,
+}
+
+fn unix_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0)
+}
+
+/// A local HTTP mailbox between `bobers-mcp` and the Studio plugin.
+///
+/// `pose_clip` publishes the clip it built; the plugin polls `GET /clip`
+/// (receiving `{"seq": n, "clip": {...}}`), builds a `KeyframeSequence`,
+/// registers it with `KeyframeSequenceProvider`, plays it on the selected rig
+/// and reports back with `POST /ack`. `GET /health` says whether the bridge
+/// is up and `GET /ack` returns the plugin's last report.
+///
+/// WebSocket was the other candidate: Roblox has no WebSocket client for
+/// plugins, so polling is the simplest transport that needs no copy-paste and
+/// no extra dependency (this is std's `TcpListener` only). A file mailbox was
+/// rejected because plugin file access is not a documented, portable API.
+#[derive(Clone, Debug, Default)]
+pub struct StudioBridge {
+    state: Arc<Mutex<BridgeState>>,
+    port: u16,
+}
+
+impl StudioBridge {
+    /// Bind `127.0.0.1:port` (`0` picks a free port) and serve in the
+    /// background. The thread ends with the process.
+    pub fn start(port: u16) -> Result<Self, String> {
+        let listener = TcpListener::bind(("127.0.0.1", port))
+            .map_err(|error| format!("studio bridge: cannot listen on 127.0.0.1:{port}: {error}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| format!("studio bridge: {error}"))?
+            .port();
+        let bridge = StudioBridge { state: Arc::default(), port };
+        let serving = bridge.clone();
+        std::thread::Builder::new()
+            .name("studio-bridge".into())
+            .spawn(move || serving.accept_loop(listener))
+            .map_err(|error| format!("studio bridge: {error}"))?;
+        Ok(bridge)
+    }
+
+    /// The bound port (`BOBERS_BRIDGE_PORT` or [`BRIDGE_PORT`] unless a test
+    /// bound `0`).
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Hand a clip to the plugin: it becomes the latest `GET /clip` payload
+    /// under a new sequence number and publish time.
+    pub fn publish(&self, clip: &str) -> u64 {
+        let mut state = self.state.lock().expect("bridge state");
+        state.seq += 1;
+        state.published_millis = unix_millis();
+        state.clip = Some(clip.to_string());
+        state.seq
+    }
+
+    /// The latest published sequence number and clip.
+    pub fn latest(&self) -> (u64, Option<String>) {
+        let state = self.state.lock().expect("bridge state");
+        (state.seq, state.clip.clone())
+    }
+
+    /// The plugin's latest acknowledgement.
+    pub fn ack(&self) -> Option<String> {
+        self.state.lock().expect("bridge state").ack.clone()
+    }
+
+    fn accept_loop(&self, listener: TcpListener) {
+        for stream in listener.incoming() {
+            match stream {
+                Ok(stream) => self.handle(stream),
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
+    fn handle(&self, mut stream: TcpStream) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let Some((method, path, body)) = read_request(&mut stream) else { return };
+        let path = path.split('?').next().unwrap_or("/").to_string();
+        {
+            self.state.lock().expect("bridge state").requests += 1;
+        }
+        let (status, body) = match (method.as_str(), path.as_str()) {
+            ("GET", "/clip") => {
+                let state = self.state.lock().expect("bridge state");
+                let clip = state.clip.as_deref().unwrap_or("null");
+                let published = if state.clip.is_some() { state.published_millis } else { 0 };
+                (
+                    "200 OK",
+                    format!("{{\"seq\":{},\"publishedAt\":{},\"clip\":{}}}", state.seq, published, clip),
+                )
+            }
+            ("GET", "/health") => {
+                let state = self.state.lock().expect("bridge state");
+                (
+                    "200 OK",
+                    format!(
+                        "{{\"ok\":true,\"bridge\":\"bobeRS\",\"port\":{},\"seq\":{},\"hasClip\":{},\"requests\":{}}}",
+                        self.port,
+                        state.seq,
+                        state.clip.is_some(),
+                        state.requests
+                    ),
+                )
+            }
+            ("GET", "/ack") => {
+                let ack = self.state.lock().expect("bridge state").ack.clone();
+                ("200 OK", format!("{{\"ack\":{}}}", ack.as_deref().unwrap_or("null")))
+            }
+            ("POST", "/ack") => {
+                let text = String::from_utf8_lossy(&body).into_owned();
+                self.state.lock().expect("bridge state").ack = Some(text);
+                ("200 OK", "{\"ok\":true}".to_string())
+            }
+            _ => ("404 Not Found", "{\"error\":\"not found\"}".to_string()),
+        };
+        respond(&mut stream, status, &body);
+    }
+}
+
+/// Read one HTTP/1.x request: method, path and body (per `Content-Length`).
+fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 2048];
+    let header_end = loop {
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position;
+        }
+        if buffer.len() > 64 * 1024 {
+            return None;
+        }
+        let read = stream.read(&mut chunk).ok()?;
+        if read == 0 {
+            return None;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let mut lines = head.lines();
+    let mut request = lines.next()?.split_whitespace();
+    let method = request.next()?.to_string();
+    let path = request.next()?.to_string();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = buffer[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let read = stream.read(&mut chunk).ok()?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length);
+    Some((method, path, body))
+}
+
+fn respond(stream: &mut TcpStream, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
 }
 
 fn default_rig() -> String {
@@ -308,10 +545,14 @@ pub fn build_clip(args: &ClipArgs) -> Result<Clip, String> {
 }
 
 /// The clip JSON, written to `path` when one is given (its parent made), else
-/// returned.
+/// returned. Either way it is published to the Studio bridge, where the
+/// plugin picks it up.
 pub fn pose_clip(args: &ClipArgs) -> Result<String, String> {
     let clip = build_clip(args)?;
     let text = clip.to_json();
+    if let Some(bridge) = bridge() {
+        bridge.publish(&text);
+    }
     match &args.path {
         Some(path) => {
             if let Some(parent) = std::path::Path::new(path).parent() {
@@ -379,8 +620,9 @@ impl BobersServer {
     /// Build a pose clip.
     #[tool(
         description = "Build an R6/R15 clip from pose keys, markers, curves and face tracks; \
-                       returns Roblox KeyframeSequence JSON, or writes it to `path` (the \
-                       Studio R6 bridge reads that file)."
+                       returns Roblox KeyframeSequence JSON, or writes it to `path`. The clip \
+                       is also published to the local Studio bridge mailbox, where the \
+                       BobersBridge Studio plugin picks it up and plays it on a rig."
     )]
     async fn pose_clip(&self, Parameters(args): Parameters<ClipArgs>) -> Result<String, String> {
         pose_clip(&args)
@@ -502,6 +744,66 @@ mod tests {
             dir: None,
         });
         assert!(build_clip(&args).unwrap_err().contains("no joint `Nope`"));
+    }
+
+    /// One HTTP/1.1 exchange with the bridge: (status line and headers, body).
+    fn http(port: u16, request: &str) -> (String, String) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the bridge listens");
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").expect("a full response");
+        (head.to_string(), body.to_string())
+    }
+
+    #[test]
+    fn the_studio_bridge_serves_the_latest_clip_and_the_plugins_ack() {
+        let bridge = StudioBridge::start(0).expect("a free port");
+        let port = bridge.port();
+        assert_ne!(port, 0, "binding port 0 resolves to the real port");
+
+        // Nothing published yet: the plugin sees a null clip, not an error.
+        let (head, body) = http(port, "GET /clip HTTP/1.1\r\nHost: bridge\r\n\r\n");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["seq"], 0);
+        assert_eq!(value["publishedAt"], 0);
+        assert_eq!(value["clip"], serde_json::Value::Null);
+
+        // The latest publish wins, and the sequence plus publish time tell
+        // the plugin it is new.
+        let clip = r#"{"name":"Wave","rig":"R6","keyframes":[]}"#;
+        assert_eq!(bridge.publish(clip), 1);
+        assert_eq!(bridge.publish(clip), 2);
+        let (_, body) = http(port, "GET /clip HTTP/1.1\r\nHost: bridge\r\n\r\n");
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["seq"], 2);
+        assert!(value["publishedAt"].as_u64().unwrap() > 0, "{body}");
+        assert_eq!(value["clip"]["name"], "Wave");
+        assert_eq!(bridge.latest(), (2, Some(clip.to_string())));
+
+        // The plugin's report round-trips through POST /ack and GET /ack.
+        let ack = r#"{"seq":2,"status":"played","rig":"R6"}"#;
+        let request = format!(
+            "POST /ack HTTP/1.1\r\nHost: bridge\r\nContent-Length: {}\r\n\r\n{ack}",
+            ack.len()
+        );
+        let (_, body) = http(port, &request);
+        assert_eq!(body, "{\"ok\":true}");
+        assert_eq!(bridge.ack().as_deref(), Some(ack));
+        let (_, body) = http(port, "GET /ack HTTP/1.1\r\nHost: bridge\r\n\r\n");
+        assert_eq!(body, format!("{{\"ack\":{ack}}}"));
+
+        // /health proves the bridge is up and counting requests.
+        let (_, health) = http(port, "GET /health HTTP/1.1\r\nHost: bridge\r\n\r\n");
+        assert!(health.contains("\"ok\":true"), "{health}");
+        assert!(health.contains("\"hasClip\":true"), "{health}");
+        // Five requests so far: this health call is the fifth.
+        assert!(health.contains("\"requests\":5"), "{health}");
+
+        // Anything else is a clear 404, not a hang.
+        let (head, _) = http(port, "GET /nope HTTP/1.1\r\nHost: bridge\r\n\r\n");
+        assert!(head.starts_with("HTTP/1.1 404"), "{head}");
     }
 
     #[test]
