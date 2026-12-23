@@ -1287,9 +1287,9 @@ The project itself is MIT licensed.
 ## Next steps
 
 1. **Materials**: Bob's material fields are in - the metal `edge` tint, the `depth=`
-   absorption medium, the coat, the sheen and the
-   wear/dirt/anisotropy/roughness-variation/subsurface extras. The emitter presets' glow
-   and `plank=` are the small bits left.
+   absorption medium, the coat, the sheen, the
+   wear/dirt/anisotropy/roughness-variation/subsurface extras, the emitter presets' glow
+   at strength 5 and `plank=`.
 2. **Renderer depth**: Bob's light shapes (rectangle/square area, cone spot, sphere radius)
    are covered, and the world sun's disk is now both sampled and drawn in camera rays.
 3. **Animation, deeper**: the Studio bridge plays curves (baked into keyframes by
@@ -1300,5 +1300,6 @@ The project itself is MIT licensed.
    Run/Play mode. IK and physics have no Bob counterpart to port (his animation is the
    `@anim` frame sweep), so they are not planned as parity work.
 4. **CLI parity, remaining**: Bob's `faces` is the polygon count while bobeRS reports
-   triangles (the parity harness flags it), and the textual JSON edges (exponent
-   notation, key order).
+   triangles (geometry is a triangle soup by design; the parity harness flags it). The
+   JSON text now matches Bob's: 4 significant digits, decimal rather than exponent
+   notation, and insertion key order.

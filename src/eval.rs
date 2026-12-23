@@ -2255,7 +2255,7 @@ impl Evaluator {
                         "clearcoat_roughness", "sheen_roughness", "sheen_color", "edge",
                         "depth",
                         "texture", "rough_tex", "bump_tex", "tscale", // stored: the maps and their tile size
-                        "bump", "shader", "color2", "scale", "lit", "snow", // stored: the shader
+                        "bump", "shader", "color2", "scale", "lit", "snow", "plank", // stored: the shader
                         "round", // stored: rounded-edge shading radius
                         "wear", "rough_var", // stored: surface finish
                         "aniso", "brush", // stored: brushed-metal grooves
@@ -2437,6 +2437,10 @@ impl Evaluator {
                 }
                 if let Some(snow) = self.num_optional(&map, "snow")? {
                     mesh.material.snow = snow as f32;
+                }
+                // `plank=` is Bob's name for the wood boards' width (the `snow` field).
+                if let Some(plank) = self.num_optional(&map, "plank")? {
+                    mesh.material.snow = plank as f32;
                 }
                 if let Some(round) = self.num_optional(&map, "round")? {
                     mesh.material.round = round.max(0.0) as f32;
@@ -4116,6 +4120,8 @@ fn material_preset(name: &str) -> Option<Material> {
     // Bob's preset constants are linear light (his Material.color is linear);
     // bobeRS stores sRGB, so the finished preset is encoded once at the end.
     let mut material = Material { color: [0.8, 0.8, 0.8], ..Material::default() };
+    // The emitter presets glow in their own colour (Bob: emissive = color).
+    let mut emitter = false;
     if has("steel") || has("chrome") || has("aluminum") || has("aluminium") || has("metal") {
         let aluminium = has("aluminum") || has("aluminium");
         material.metallic = 1.0;
@@ -4214,13 +4220,18 @@ fn material_preset(name: &str) -> Option<Material> {
         material.roughness = 0.95;
         material.sheen = 1.0;
     } else if has("neon") || has("emit") || has("lamp") {
-        material.roughness = 0.4;
+        // Bob's emitter presets: strength 5, glowing in the material's colour.
+        material.emission = 5.0;
+        emitter = true;
     } else {
         return None;
     }
     // Bob's constants above are linear; sRGB is what bobeRS stores.
     material.color = crate::render::sampling::linear_to_srgb(Vec3::from(material.color));
     material.edge = crate::render::sampling::linear_to_srgb(Vec3::from(material.edge));
+    if emitter {
+        material.emissive = material.color;
+    }
     Some(material)
 }
 
@@ -5553,6 +5564,18 @@ mod tests {
             Some(Value::Num(d)) => assert_eq!(*d, 1.0),
             other => panic!("clearance returned {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_emitter_presets_glow_in_their_colour_and_plank_is_snow() {
+        // Bob: the emitter presets set emissive = color and strength 5.
+        let out = eval_src("box(1, 1, 1) | mat(\"neon\")").unwrap();
+        let material = &out.parts[0].material;
+        assert_eq!(material.emission, 5.0);
+        assert_eq!(material.emissive, material.color);
+        // Bob's plank= is the wood boards' width - the same field as snow=.
+        let out = eval_src("box(1, 1, 1) | mat(\"wood\", plank=0.25)").unwrap();
+        assert!((out.parts[0].material.snow - 0.25).abs() < 1e-6);
     }
 
     #[test]

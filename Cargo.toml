@@ -32,7 +32,7 @@ rayon = "1.12.0"
 rmcp = { version = "3.16", default-features = false, features = ["server", "transport-io", "macros"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sobol_burley = "0.5.0"
 tokio = { version = "1", features = ["rt", "macros", "io-std"] }
 # 3MF is a zip of XML: the maintained zip crate, deflate only (stored and

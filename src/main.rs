@@ -498,12 +498,12 @@ fn eval_command(args: &[String], render_command: bool) -> Result<(), String> {
                 let elapsed = started.elapsed().as_secs_f64() * 1000.0;
                 if !batch {
                     if plan.json && !message.is_empty() {
-                        println!("{}", error_json(&plan, &message, elapsed));
+                        println!("{}", json_line(&error_json(&plan, &message, elapsed)));
                     }
                     return Err(if plan.json { String::new() } else { message });
                 }
                 failed = true;
-                println!("{}", error_json(&plan, &message, elapsed));
+                println!("{}", json_line(&error_json(&plan, &message, elapsed)));
             }
         }
     }
@@ -552,7 +552,7 @@ fn eval_run(plan: &Plan, o: &Options, source: &Result<String, String>) -> Result
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         let value =
             output_json(plan, &output, elapsed, eval_ms, &written, render_summary.as_deref());
-        println!("{value}");
+        println!("{}", json_line(&value));
     }
     Ok(())
 }
@@ -1041,6 +1041,116 @@ fn json_number(x: f64, full: bool) -> serde_json::Value {
     }
 }
 
+/// The JSON line as Bob writes it: serde_json prints a small number with ryu
+/// (`1e-7`) where Bob's `Display` writes all its digits (`0.0000001`), so the
+/// exponent forms are rewritten as plain decimals. String contents are left
+/// alone.
+fn json_line(value: &serde_json::Value) -> String {
+    expand_exponents(&value.to_string())
+}
+
+fn expand_exponents(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut in_string = false;
+    while i < b.len() {
+        let c = b[i] as char;
+        if in_string {
+            out.push(c);
+            if c == '\\' && i + 1 < b.len() {
+                out.push(b[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if c == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        let number = c.is_ascii_digit() || (c == '-' && i + 1 < b.len() && b[i + 1].is_ascii_digit());
+        if !number {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        if b[i] == b'-' {
+            i += 1;
+        }
+        while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+            i += 1;
+        }
+        let mut exp = None;
+        if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+            let save = i;
+            i += 1;
+            let mut sign = 1i32;
+            if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+                if b[i] == b'-' {
+                    sign = -1;
+                }
+                i += 1;
+            }
+            let digits = i;
+            let mut e = 0i32;
+            while i < b.len() && b[i].is_ascii_digit() {
+                e = e.saturating_mul(10).saturating_add((b[i] - b'0') as i32);
+                i += 1;
+            }
+            if i > digits {
+                exp = Some(sign * e);
+            } else {
+                i = save;
+            }
+        }
+        match exp {
+            Some(e) => out.push_str(&expand_number(&text[start..i], e)),
+            None => out.push_str(&text[start..i]),
+        }
+    }
+    out
+}
+
+/// `token` is `[-]digits[.digits]e<exp>`: the same value with the point moved.
+fn expand_number(token: &str, exp: i32) -> String {
+    let negative = token.starts_with('-');
+    let unsigned = token.trim_start_matches('-');
+    let mantissa = unsigned.split(['e', 'E']).next().unwrap_or(unsigned);
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (mantissa, ""),
+    };
+    let digits = format!("{int_part}{frac_part}");
+    let point = int_part.len() as i32 + exp;
+    let mut out = if point <= 0 {
+        format!("0.{}{digits}", "0".repeat((-point) as usize))
+    } else if point as usize >= digits.len() {
+        format!("{digits}{}", "0".repeat(point as usize - digits.len()))
+    } else {
+        format!("{}.{}", &digits[..point as usize], &digits[point as usize..])
+    };
+    if out.contains('.') {
+        while out.ends_with('0') {
+            out.pop();
+        }
+        if out.ends_with('.') {
+            out.pop();
+        }
+    }
+    if negative && out != "0" {
+        out.insert(0, '-');
+    }
+    out
+}
+
 /// `[x,y,z]`, Bob's `jv`: compact numbers unless `full`.
 fn json_vec3(v: glam::Vec3, full: bool) -> serde_json::Value {
     serde_json::json!([
@@ -1371,6 +1481,20 @@ mod tests {
         // A closed part has no leak location.
         let box_part = Part { geometry: bobe_rs::geom::box_mesh(1.0, 1.0, 1.0, None), ..part };
         assert!(part_json(&box_part, false).get("open_at").is_none());
+    }
+
+    #[test]
+    fn json_lines_expand_exponents_like_bobs_display() {
+        assert_eq!(expand_exponents(r#"{"a":1e-7}"#), r#"{"a":0.0000001}"#);
+        assert_eq!(expand_exponents(r#"{"a":-2.5e-3}"#), r#"{"a":-0.0025}"#);
+        assert_eq!(expand_exponents(r#"{"a":1.5e3}"#), r#"{"a":1500}"#);
+        assert_eq!(
+            expand_exponents(r#"{"a":1e300}"#),
+            format!(r#"{{"a":1{}}}"#, "0".repeat(300))
+        );
+        // String contents are not touched.
+        assert_eq!(expand_exponents(r#"{"s":"1e-7"}"#), r#"{"s":"1e-7"}"#);
+        assert_eq!(expand_exponents("no numbers"), "no numbers");
     }
 
     #[test]
